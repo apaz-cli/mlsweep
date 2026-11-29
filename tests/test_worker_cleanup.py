@@ -33,25 +33,33 @@ def worker(tmp_path):
     yield from _worker(tmp_path, tmp_path / "scratch")
 
 
-def _worker(tmp_path, scratch):
+def _worker(tmp_path, scratch, env=None, procs=None):
     """Start a worker given *scratch*; yield the scratch dir its hello reports, and
-    a connected socket."""
+    a connected socket.  The process is appended to *procs*, if given."""
     proc = subprocess.Popen(
         [sys.executable, "-m", "mlsweep.worker", "--port", "0",
          "--scratch-dir", str(scratch), "--token", _TOKEN, "--remote-dir", str(tmp_path)],
-        stdout=subprocess.PIPE, text=True,
+        stdout=subprocess.PIPE, text=True, env={**os.environ, **(env or {})},
     )
+    if procs is not None:
+        procs.append(proc)
     try:
         line = proc.stdout.readline()
         assert line.startswith("PORT="), line
-        sock = socket.create_connection(("127.0.0.1", int(line[5:])), timeout=10)
-        sock.sendall(encode(MsgHello(token=_TOKEN, controller_id="test")))
+        proc.port = int(line[5:])
+        sock = _connect(proc.port)
         hello = _recv(sock, MsgWorkerHello)
         yield hello.scratch_dir, sock
         sock.close()
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def _connect(port):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    sock.sendall(encode(MsgHello(token=_TOKEN, controller_id="test")))
+    return sock
 
 
 def _recv(sock, cls):
@@ -88,6 +96,27 @@ def test_cleanup_midrun_keeps_scratch(worker):
     scratch, sock = worker
     run_dir = _make_run_dir(scratch, "exp_1", "run_1")
     _cleanup(sock, "exp_1", "run_1", final=False)
+    assert os.path.isdir(run_dir)
+
+
+def test_cleanup_final_deletes_a_nested_run_dir(worker):
+    """Run ids from option values may hold '/', which nests the run's dir."""
+    scratch, sock = worker
+    run_dir = _make_run_dir(scratch, "exp_1", "lr/0.001")
+    sibling = _make_run_dir(scratch, "exp_1", "lr/0.01")
+    _cleanup(sock, "exp_1", "lr/0.001", final=True)
+    assert not os.path.exists(run_dir)
+    assert os.path.isdir(sibling)
+    _cleanup(sock, "exp_1", "lr/0.01", final=True)
+    # The empty parent the nesting made goes too; the experiment dir stays.
+    assert os.listdir(os.path.join(scratch, "exp_1")) == []
+
+
+def test_cleanup_never_deletes_the_experiment_dir(worker):
+    scratch, sock = worker
+    run_dir = _make_run_dir(scratch, "exp_1", "run_1")
+    for run_id in ("", ".", "run_1/.."):
+        _cleanup(sock, "exp_1", run_id, final=True)
     assert os.path.isdir(run_dir)
 
 
@@ -223,3 +252,101 @@ def test_a_cancelled_run_that_exits_on_sigterm_is_not_killed(worker):
     sock.sendall(encode(MsgCancel(run_id="polite", experiment="e", kill_after=30)))
     result, log = _result_and_log(sock, "polite")
     assert result.exit_code == 7 and "saved" in log
+
+
+def test_a_stop_reaches_the_processes_a_run_started(worker, tmp_path):
+    """A wrapper (torchrun, a shell script) is not the process doing the work.
+    Its children hold the log pipe open, so killing only the wrapper would
+    leave the run in flight forever."""
+    _, sock = worker
+    pidfile = tmp_path / "child.pid"
+    child = ("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+             "time.sleep(120)\n")
+    script = (f"{sys.executable} -c '{child}' & echo $! > {pidfile}; echo ready; wait")
+    sock.sendall(encode(MsgRun(command=["sh", "-c", script], run_id="wrapped", experiment="e")))
+    _started(sock, "wrapped")
+    child_pid = int(pidfile.read_text())
+    sock.sendall(encode(MsgCancel(run_id="wrapped", experiment="e", kill_after=0.5)))
+    result, _ = _result_and_log(sock, "wrapped", timeout=20)
+    assert not result.success
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)
+
+
+# ── A manager that goes away ───────────────────────────────────────────────────
+
+
+def _finish_and_disconnect(tmp_path, grace, *, ack):
+    """Run one job to its result, optionally ack it, then drop the connection.
+    Returns the worker process and its generator, whose close() stops it."""
+    procs = []
+    gen = _worker(tmp_path, tmp_path / "scratch", env={"MLSWEEP_WORKER_UNACKED_GRACE": str(grace)},
+                  procs=procs)
+    _, sock = next(gen)
+    sock.sendall(encode(MsgRun(command=["true"], run_id="done", experiment="e")))
+    result, _ = _result_and_log(sock, "done")
+    assert result.success
+    if ack:
+        _cleanup(sock, "e", "done", final=True)
+    sock.close()
+    return procs[0], gen
+
+
+def test_a_worker_holding_an_unacked_result_waits_for_the_manager(tmp_path):
+    """A manager that restarts before acking a result must still find it in the
+    hello.  Otherwise it would count the run as lost and run it again."""
+    proc, gen = _finish_and_disconnect(tmp_path, 60, ack=False)
+    try:
+        time.sleep(2)
+        assert proc.poll() is None, "the worker exited holding a result"
+        sock = _connect(proc.port)
+        hello = _recv(sock, MsgWorkerHello)
+        assert [(r["experiment"], r["run_id"]) for r in hello.completed] == [("e", "done")]
+        sock.close()
+    finally:
+        gen.close()
+
+
+def test_a_worker_gives_up_on_its_unacked_results_after_the_grace(tmp_path):
+    proc, gen = _finish_and_disconnect(tmp_path, 1, ack=False)
+    try:
+        proc.wait(timeout=20)
+    finally:
+        gen.close()
+
+
+def test_a_worker_with_nothing_held_exits_when_the_manager_leaves(tmp_path):
+    proc, gen = _finish_and_disconnect(tmp_path, 60, ack=True)
+    try:
+        proc.wait(timeout=20)
+    finally:
+        gen.close()
+
+
+def test_cancelling_an_old_attempt_keeps_the_newer_one_waiting_for_it(worker):
+    """After a reconnect the manager cancels a stale report of attempt 1.  The
+    attempt 2 deferred behind it must still run once attempt 1 is gone."""
+    _, sock = worker
+    sock.sendall(encode(MsgRun(command=["sh", "-c", "echo ready; sleep 120"],
+                               run_id="r", experiment="e", attempt=1)))
+    _started(sock, "r")
+    sock.sendall(encode(MsgRun(command=["true"], run_id="r", experiment="e", attempt=2)))
+    sock.sendall(encode(MsgCancel(run_id="r", experiment="e", attempt=1)))
+    results = {}
+    deadline = time.time() + 30
+    while 2 not in results:
+        assert time.time() < deadline, f"attempt 2 never ran; results so far: {results}"
+        msg = decode(read_msg(sock))
+        if isinstance(msg, MsgResult) and msg.run_id == "r":
+            results[msg.attempt] = msg.success
+    assert results == {1: False, 2: True}
+
+
+def test_a_bad_unacked_grace_falls_back_to_the_default(capsys):
+    from mlsweep.worker import _DEFAULT_UNACKED_GRACE, _unacked_grace
+
+    assert _unacked_grace({}) == _DEFAULT_UNACKED_GRACE
+    assert _unacked_grace({"MLSWEEP_WORKER_UNACKED_GRACE": "30"}) == 30.0
+    for bad in ("30m", "-5", "inf", "nan"):
+        assert _unacked_grace({"MLSWEEP_WORKER_UNACKED_GRACE": bad}) == _DEFAULT_UNACKED_GRACE
+        assert "not a number of seconds" in capsys.readouterr().err

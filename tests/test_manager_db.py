@@ -804,6 +804,24 @@ def test_cancel_jobs_leaves_finished_jobs_alone():
     asyncio.run(run())
 
 
+def test_cancel_jobs_handles_a_sweep_with_thousands_of_keys():
+    """One OR term per key overflowed SQLite's expression depth at 1000 keys."""
+    async def run():
+        db = await _init_db()
+        try:
+            await create_experiment(db, experiment_id="exp1", name="t", campaign="test")
+            await insert_jobs_bulk(db, [
+                {"run_id": f"r{i}", "experiment_id": "exp1", "command": ["true"]} for i in range(2500)])
+            keys = [("exp1", f"r{i}") for i in range(2500)] + [("other", "r0")]
+            cancelled = await cancel_jobs(db, keys)
+            assert len(cancelled) == 2500
+            assert all(j.status == "cancelled" for j in cancelled)
+        finally:
+            await db.close()
+
+    asyncio.run(run())
+
+
 def test_requeue_only_touches_jobs_in_flight():
     async def run():
         db = await _init_db()

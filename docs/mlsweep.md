@@ -46,7 +46,7 @@ mlsweep status                             # manager / token / GPUs / result pat
 mlsweep watch EXP_ID                       # live terminal status
 mlsweep ls                                 # experiments grouped by status (`mlsweep ls EXP_ID` lists runs, --all lifts the cap of 20 settled)
 mlsweep ls --finished-since 2h             # runs that finished lately, across the campaign (failures first)
-mlsweep logs EXP_ID RUN_ID                # tail a run's training.log
+mlsweep logs EXP_ID RUN_ID                  # tail a run's training.log (a unique RUN_ID works alone)
 mlsweep metrics --experiment EXP_ID --keys 'val/nll@r(\d+)' --pivot   # reshape keys (--last, --with-dims, 2-group --pivot, --json, --csv)
 mlsweep best --experiment EXP_ID           # top runs by metric (--group-by DIM, --table D1,D2)
 mlsweep fetch --experiment EXP_ID --wait   # block until done, then leaderboard + download
@@ -530,8 +530,10 @@ page's Connect dialog can bring it back. `workers forget` also drops it from tha
 `--pause WORKER` stops it on one worker. Use it to place runs by hand without the scheduler
 filling the GPUs first. Runs already going keep running. A run pinned with
 `reschedule --to` waits until its worker is unpaused, and the pin does not expire during the
-pause. `--unpause WORKER` lifts one worker's pause. `--unpause` on its own lifts every pause,
-the cluster's and each worker's. Pauses are saved across manager restarts. On the System
+pause. `--unpause WORKER` lifts one worker's pause. If the whole cluster is paused, it
+pauses every other known worker by name instead, so only WORKER starts jobs. A worker added
+after that is not paused. `--unpause` on its own lifts every pause, the cluster's and each
+worker's. Pauses are saved across manager restarts. On the System
 page, the Pause scheduling button pauses every worker, and a worker's ⋯ menu pauses that
 worker alone.
 

@@ -1,6 +1,7 @@
 """Sweep math: loading, variation generation, manifest I/O."""
 
 import importlib.util
+import fnmatch
 import itertools
 import json
 import math
@@ -56,7 +57,7 @@ def _load_module(path: str | Path) -> types.ModuleType:
 SWEEP_SETTINGS = frozenset({
     "COMMAND", "OPTIONS", "EXCLUDE", "EXTRA_FLAGS", "GPUS_PER_RUN", "NODES_PER_RUN", "RUN_FROM",
     "SET_DIST_ENV", "METRIC", "GOAL", "OPTIMIZE", "SETUP_COMMAND", "UPLOAD_EXCLUDE",
-    "MAX_RUNTIME", "PRUNE", "METRIC_CHECK", "DESCRIPTION",
+    "MAX_RUNTIME", "PRUNE", "METRIC_CHECK", "WORKERS", "GPU_TYPE", "EXCLUSIVE", "DESCRIPTION",
 })
 
 # The keys each dict setting accepts.
@@ -140,6 +141,9 @@ def sweep_info(mod: types.ModuleType, path: str | Path) -> dict[str, Any]:
         prune=getattr(mod, "PRUNE", None),
         metric_check=getattr(mod, "METRIC_CHECK", True),
         metric=metric, goal=goal, where=str(path),
+        workers=getattr(mod, "WORKERS", None),
+        gpu_type=getattr(mod, "GPU_TYPE", None),
+        exclusive=getattr(mod, "EXCLUSIVE", False),
     )
 
     return {
@@ -167,7 +171,7 @@ def _positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
-# ── Run controls: MAX_RUNTIME, PRUNE, METRIC_CHECK ─────────────────────────────
+# ── Run controls: MAX_RUNTIME, PRUNE, METRIC_CHECK, WORKERS, GPU_TYPE, EXCLUSIVE ─
 #
 # The manager enforces these while a sweep runs, so they are stored on the
 # experiment as one JSON object, ``controls``:
@@ -176,6 +180,10 @@ def _positive_int(value: Any) -> bool:
 #   prune         {metric, goal, strategy, min_steps, every, reduction_factor, n_warmup}
 #   metric_check  {metric, runs}: pause the sweep when its first ``runs``
 #                 finished runs all logged no ``metric``
+#   run_on        {worker pattern: [GPU ids] or null}: the only workers (and
+#                 GPUs on them) its runs may start on; null means every pool GPU
+#   gpu_type      a case-insensitive part of the GPU name its runs need
+#   exclusive     true: a run's GPUs hold no other mlsweep run while it runs
 #
 # The manager also keeps ``note`` in it: why it paused the sweep.
 
@@ -252,9 +260,98 @@ def _check_prune(prune: Any, where: str, metric: str | None, goal: str | None) -
     return out
 
 
+CONTROL_KEYS = frozenset({"max_runtime", "prune", "metric_check", "run_on", "gpu_type", "exclusive"})
+
+
+def parse_run_on(value: Any, where: str = "WORKERS") -> dict[str, list[int] | None]:
+    """A WORKERS setting as stored: each worker pattern to its GPU ids, or None for all of them.
+
+    Takes a pattern, a list of patterns, or a dict of pattern to a GPU id or a
+    list of them (None for all).  Raises ValueError.
+    """
+    if isinstance(value, str):
+        value = [value]
+    if isinstance(value, (list, tuple)):
+        items: list[tuple[Any, Any]] = [(p, None) for p in value]
+    elif isinstance(value, dict):
+        items = list(value.items())
+    else:
+        raise ValueError(f"{where} must be a worker name, a list of them, or a dict of worker name "
+                         "to GPU ids")
+    out: dict[str, list[int] | None] = {}
+    for pattern, gpus in items:
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ValueError(f"{where}: worker names must be non-empty strings, not {pattern!r}")
+        if isinstance(gpus, int) and not isinstance(gpus, bool):
+            gpus = [gpus]
+        if gpus is not None and (
+                not isinstance(gpus, (list, tuple)) or not gpus
+                or not all(isinstance(g, int) and not isinstance(g, bool) and g >= 0 for g in gpus)):
+            raise ValueError(f"{where}: the GPUs of {pattern!r} must be a GPU id, a non-empty list "
+                             "of them, or None for all")
+        out[pattern.strip()] = sorted(set(gpus)) if gpus is not None else None
+    if not out:
+        raise ValueError(f"{where} is empty, so no worker could run the sweep")
+    return out
+
+
+def parse_on_flag(text: str) -> tuple[str, list[int] | None]:
+    """``--on WORKER[=GPU,GPU]`` as (pattern, GPU ids or None).  Raises ValueError."""
+    pattern, sep, gpus = text.partition("=")
+    if not pattern.strip():
+        raise ValueError(f"--on {text!r} names no worker")
+    if not sep:
+        return pattern.strip(), None
+    try:
+        ids = [int(g) for g in gpus.split(",") if g.strip()]
+    except ValueError:
+        raise ValueError(f"--on {text!r}: GPUs go after = as ids, e.g. localhost=0,1") from None
+    if not ids or min(ids) < 0:
+        raise ValueError(f"--on {text!r}: GPUs go after = as ids, e.g. localhost=0,1")
+    return pattern.strip(), sorted(set(ids))
+
+
+def run_on_from_flags(values: Sequence[str]) -> dict[str, list[int] | None]:
+    """WORKERS from ``--on`` flags.  A worker named twice gets the GPUs of both.  Raises ValueError."""
+    out: dict[str, list[int] | None] = {}
+    for text in values:
+        pattern, gpus = parse_on_flag(text)
+        if pattern in out:
+            before = out[pattern]
+            gpus = None if before is None or gpus is None else sorted(set(before) | set(gpus))
+        out[pattern] = gpus
+    return parse_run_on(out, "--on")
+
+
+def worker_matches(pattern: str, worker_id: str, host: str) -> bool:
+    """Whether *pattern* (globs allowed) names the worker: its whole id, its host, or the host without user@."""
+    bare = host.rpartition("@")[2]
+    return any(fnmatch.fnmatchcase(name, pattern) for name in (worker_id, host, bare))
+
+
+def run_on_gpus(run_on: dict[str, list[int] | None], worker_id: str, host: str,
+                gpus: Sequence[int]) -> list[int] | None:
+    """The ones of *gpus* that *run_on* lets a run use on this worker, or None if it names the worker not at all."""
+    allowed: set[int] = set()
+    matched = False
+    for pattern, ids in run_on.items():
+        if worker_matches(pattern, worker_id, host):
+            if ids is None:
+                return list(gpus)
+            matched = True
+            allowed.update(ids)
+    return [g for g in gpus if g in allowed] if matched else None
+
+
+def format_run_on(run_on: dict[str, list[int] | None]) -> str:
+    """*run_on* the way ``--on`` takes it, e.g. ``localhost=0, aaron@*``."""
+    return ", ".join(p if ids is None else f"{p}={','.join(map(str, ids))}" for p, ids in run_on.items())
+
+
 def build_controls(
     *, max_runtime: Any = None, prune: Any = None, metric_check: Any = True,
     metric: str | None = None, goal: str | None = None, where: str = "sweep",
+    workers: Any = None, gpu_type: Any = None, exclusive: Any = False,
 ) -> dict[str, Any] | None:
     """The ``controls`` object for a sweep's settings, or None when it has none.  Raises ValueError."""
     out: dict[str, Any] = {}
@@ -267,6 +364,17 @@ def build_controls(
     if metric_check is not False and metric:
         runs = DEFAULT_METRIC_CHECK_RUNS if metric_check is True else metric_check
         out["metric_check"] = {"metric": metric, "runs": runs}
+    if workers is not None:
+        out["run_on"] = parse_run_on(workers, f"{where}: WORKERS")
+    if gpu_type is not None:
+        if not isinstance(gpu_type, str) or not gpu_type.strip():
+            raise ValueError(f"{where}: GPU_TYPE must be a non-empty str, part of the GPU name "
+                             "nvidia-smi shows (e.g. '5090' or 'H100')")
+        out["gpu_type"] = gpu_type.strip()
+    if not isinstance(exclusive, bool):
+        raise ValueError(f"{where}: EXCLUSIVE must be True or False")
+    if exclusive:
+        out["exclusive"] = True
     return out or None
 
 
@@ -276,7 +384,7 @@ def validate_controls(raw: Any) -> dict[str, Any] | None:
         return None
     if not isinstance(raw, dict):
         raise ValueError("'controls' must be an object")
-    unknown = sorted(set(raw) - {"max_runtime", "prune", "metric_check"})
+    unknown = sorted(set(raw) - CONTROL_KEYS)
     if unknown:
         raise ValueError(f"controls has unknown key(s) {unknown}")
     check = raw.get("metric_check")
@@ -289,6 +397,7 @@ def validate_controls(raw: Any) -> dict[str, Any] | None:
         prune=prune, metric_check=check["runs"] if check else False,
         metric=check["metric"] if check else None,
         goal=prune.get("goal") if isinstance(prune, dict) else None, where="controls",
+        workers=raw.get("run_on"), gpu_type=raw.get("gpu_type"), exclusive=raw.get("exclusive") or False,
     )
 
 
@@ -404,7 +513,15 @@ def validate_options(
                     raise ValueError(
                         f"Dimension {key!r}: continuous dim flags must be a str"
                     )
-                values = _sample_distribution(dist, float(opt["min"]), float(opt["max"]), n_samples)
+                # Sample once per OPTIONS dict: validating it again (lint, then
+                # run, or in the parent after a sweep loaded in the project's
+                # Python) keeps the values, so every pass sees the same runs.
+                drawn = (dist, float(opt["min"]), float(opt["max"]), n_samples)
+                if opt.get("_drawn") == drawn:
+                    values = list(opt["_values"])
+                else:
+                    values = _sample_distribution(dist, float(opt["min"]), float(opt["max"]), n_samples)
+                opt["_drawn"] = drawn
                 if flags_spec is not None:
                     flags_dict: dict[Any, list[str]] = {v: [flags_spec, str(v)] for v in values}
                 else:
@@ -1021,14 +1138,24 @@ def build_job_payloads(
     return jobs
 
 
+def metric_value(data: dict[str, Any], metric: str) -> float | None:
+    """*metric* in one metric row, if it is there and finite.
+
+    A bool is not a value, though Python counts it as an int.  Every reader of
+    a sweep's METRIC (pruning, METRIC_CHECK, best metric, the optimizer) goes
+    through here, so they agree on what was logged.
+    """
+    v = data.get(metric)
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if math.isfinite(v) else None
+
+
 def metric_values(metrics: list[dict[str, Any]] | None, metric: str) -> list[float]:
     """Finite values of *metric* across metric rows, in step order."""
-    return [
-        float(r[metric])
-        for r in (metrics or [])
-        if isinstance(r, dict) and isinstance(r.get(metric), (int, float))
-        and math.isfinite(float(r[metric]))
-    ]
+    vals = (metric_value(r, metric) for r in (metrics or []) if isinstance(r, dict))
+    return [v for v in vals if v is not None]
 
 
 def best_metric(metrics: list[dict[str, Any]] | None, metric: str, goal: str) -> float | None:

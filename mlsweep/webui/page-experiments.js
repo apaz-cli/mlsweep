@@ -347,6 +347,15 @@ function refsHtml(expId, runId) {
 }
 
 // ── Render runs ───────────────────────────────────────────────────────────────
+// A run's Elapsed cell: how long it took, or for a running run with an
+// estimate, the time left (its step progress in the tooltip).
+function runTimeHtml(j) {
+  if (j.status !== "running" || j.eta_seconds == null) return fmtElapsed(j.elapsed);
+  const tip = j.last_step != null && j.total_steps != null
+    ? `Step ${j.last_step.toLocaleString()} of ${j.total_steps.toLocaleString()}, at its average pace so far` : "At its average pace so far";
+  return `<span class="run-eta" title="${escHtml(tip)}">~${fmtEta(j.eta_seconds)} left</span>`;
+}
+
 // An experiment's runs are rows of the experiments table, tagged with
 // data-runs-of so they can be replaced together.
 function runsHtml(expId) {
@@ -360,7 +369,7 @@ function runsHtml(expId) {
       <td class="mono"><span class="job-toggle" id="${escHtml(`job-toggle-${expId}-${j.run_id}`)}">${isOpen ? "▼" : "▶"}</span>${runNameHtml(j)}</td>
       <td${j.reason ? ` title="${escHtml(j.reason)}"` : ""}>${badge(j.status)}</td>
       <td colspan="2">${j.worker_id ? escHtml(j.worker_id.split(":")[0]) : "—"}</td>
-      <td>${fmtElapsed(j.elapsed)}</td>
+      <td>${runTimeHtml(j)}</td>
       <td colspan="3" class="combo-cell mono" title="${comboStr}"><div class="combo-clip">${comboStr}</div></td>
       <td class="refs-cell" data-act="">${refsHtml(expId, j.run_id)}</td>
       <td class="actions-cell" data-act=""><div class="actions">

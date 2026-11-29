@@ -21,7 +21,7 @@ from mlsweep._manager_db import (
     upsert_worker,
 )
 from mlsweep._manager_state import InFlightRun, ManagerState, WorkerConn
-from mlsweep._shared import MsgCancel, MsgCleanup, MsgResult, decode
+from mlsweep._shared import MsgCancel, MsgCleanup, MsgResult, MsgSyncReq, decode
 
 
 def _sent(wc):
@@ -36,11 +36,12 @@ def _result(success=True):
                      exit_code=0 if success else 1)
 
 
-def _node_result(tmp_path, *, success=True, in_flight=True, before=None):
+def _node_result(tmp_path, *, success=True, in_flight=True, before=None, mid_run=False):
     """Run exp1/run1 on w0 (rank 0) and w1 (rank 1), then deliver w1's result.
 
     Each worker's scratch holds the run's training.log and an artifact.
-    *before(out_dir)* runs just before the result is handled.
+    *before(out_dir)* runs just before the result is handled.  With *mid_run*,
+    w1 asks for a mid-run sync instead of sending its result.
     Returns ``(state, w0, w1, out_dir)``.
     """
     out_dir = tmp_path / "out"
@@ -77,7 +78,13 @@ def _node_result(tmp_path, *, success=True, in_flight=True, before=None):
                     job, "w0", nodes={"w0": [0], "w1": [0]})
             if before is not None:
                 before(out_dir)
-            await mw._handle_result(db, state, workers["w1"], _result(success))
+            if mid_run:
+                await mw._handle_sync_req(db, state, workers["w1"],
+                                          MsgSyncReq(run_id="run1", experiment="exp1"))
+                while state.runs[("exp1", "run1")].syncs_pending:
+                    await asyncio.sleep(0.01)
+            else:
+                await mw._handle_result(db, state, workers["w1"], _result(success))
             return state, workers["w0"], workers["w1"], out_dir
         finally:
             writer_task.cancel()
@@ -121,3 +128,12 @@ def test_result_for_a_run_not_in_flight_is_only_acknowledged(tmp_path):
     [ack] = _sent(w1)
     assert isinstance(ack, MsgCleanup) and ack.final is False
     assert not os.path.exists(out_dir)  # nothing synced
+
+
+def test_mid_run_sync_of_a_node_goes_into_its_rank_dir(tmp_path):
+    _, _, w1, out_dir = _node_result(tmp_path, mid_run=True)
+    run_dir = out_dir / "exp1" / "run1"
+    assert (run_dir / "node1" / "training.log").read_text() == "w1 log\n"
+    assert not (run_dir / "training.log").exists()
+    [done] = _sent(w1)
+    assert isinstance(done, MsgCleanup) and done.final is False

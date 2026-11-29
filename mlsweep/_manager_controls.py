@@ -17,12 +17,11 @@ values live in memory and are rebuilt from the stored metrics after a restart.
 from __future__ import annotations
 
 import difflib
-import math
 import statistics
 from dataclasses import dataclass, field
 from typing import Any
 
-from mlsweep._sweep import prune_rungs
+from mlsweep._sweep import metric_value, prune_rungs
 
 # Rungs past this many are never reached in practice; the bound keeps a
 # runaway step counter from looping.
@@ -107,15 +106,6 @@ class PruneTracker:
             return (f"pruned at step {rung}: best {metric} {value:.6g} is outside the best {keep} of "
                     f"{len(population)} runs there (cutoff {cutoff:.6g})")
         return None
-
-
-def metric_value(data: dict[str, Any], metric: str) -> float | None:
-    """*metric* in one metric row, if it is there and finite."""
-    v = data.get(metric)
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return None
-    v = float(v)
-    return v if math.isfinite(v) else None
 
 
 def missing_metric_reason(metric: str, logged: set[str]) -> str:

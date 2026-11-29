@@ -1839,6 +1839,8 @@ class SchedulableJob(NamedTuple):
     run_id: str
     gpus_per_run: int
     nodes_per_run: int
+    priority: int = 0
+    controls: str | None = None  # its experiment's controls JSON, for WORKERS, GPU_TYPE and EXCLUSIVE
 
 
 async def list_schedulable_jobs(
@@ -1861,7 +1863,8 @@ async def list_schedulable_jobs(
     placeholders = _marks(NON_SCHEDULABLE_EXPERIMENT_STATUSES)
     cursor = await db.execute(
         f"""
-        SELECT j.experiment_id, j.run_id, j.gpus_per_run, j.nodes_per_run FROM jobs j
+        SELECT j.experiment_id, j.run_id, j.gpus_per_run, j.nodes_per_run, j.priority, e.controls
+        FROM jobs j
         JOIN experiments e ON j.experiment_id = e.experiment_id
         WHERE j.status = 'pending'
           AND e.status NOT IN ({placeholders})
@@ -2289,9 +2292,17 @@ _CLEAR_DISPATCH = """
 
 
 def _keys_clause(keys: Sequence[tuple[str, str]]) -> tuple[str, tuple[str, ...]]:
-    """WHERE clause matching (experiment_id, run_id) *keys*."""
-    where = " OR ".join("(experiment_id = ? AND run_id = ?)" for _ in keys)
-    return f"({where})", tuple(x for key in keys for x in key)
+    """WHERE clause matching (experiment_id, run_id) *keys*.
+
+    The keys go in as one JSON parameter.  A chain of one OR term per key hits
+    SQLite's expression depth limit (1000) on a large sweep, and one ``?`` per
+    key would hit the bound-variable limit.
+    """
+    where = (
+        "((experiment_id, run_id) IN ("
+        "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)))"
+    )
+    return where, (json.dumps([list(k) for k in keys]),)
 
 
 async def _reopen_experiments(db: aiosqlite.Connection, experiment_ids: set[str]) -> None:
@@ -2566,6 +2577,30 @@ async def list_jobs_by_status(
     if limit is not None:
         sql += " LIMIT ?"
         params.append(limit)
+    return [_row_to_job(r) for r in await _exec_all(db, sql, tuple(params))]
+
+
+async def list_jobs_by_run_id(
+    db: aiosqlite.Connection,
+    run_id: str,
+    experiment_id: str | None = None,
+    campaign: str | None = None,
+) -> list[JobRecord]:
+    """Return jobs named *run_id*, newest first.
+
+    Run IDs are unique only within an experiment, so this finds the same name
+    across experiments.  *experiment_id* and *campaign* each narrow the search
+    when given.
+    """
+    sql = "SELECT * FROM jobs WHERE run_id = ?"
+    params: list[Any] = [run_id]
+    if experiment_id is not None:
+        sql += " AND experiment_id = ?"
+        params.append(experiment_id)
+    if campaign is not None:
+        sql += f" AND {_IN_CAMPAIGN}"
+        params.append(campaign)
+    sql += " ORDER BY submit_time DESC"
     return [_row_to_job(r) for r in await _exec_all(db, sql, tuple(params))]
 
 

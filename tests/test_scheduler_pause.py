@@ -64,13 +64,23 @@ def test_a_job_pinned_to_a_paused_worker_waits_for_it(cluster_factory):
     eid = c.experiment("pin")
     c.submit(eid, "r", 0.1)
     c.post(f"/api/jobs/r/reschedule?experiment_id={eid}", {"worker_id": paused})
-
-    # Unpausing one worker leaves the cluster-wide pause in force.
-    assert c.post("/api/scheduler/unpause", {"worker_id": paused})["paused"] is True
-    c.post("/api/scheduler/pause", {"worker_id": paused})
+    stays(lambda: c.job(eid, "r")["status"] == "pending", 1.0, "the pinned job to wait")
     c.post("/api/scheduler/unpause")  # lifts both pauses at once
     c.wait_statuses(eid, {"done": 1})
     assert c.job(eid, "r")["worker_id"] == paused
+
+
+def test_unpausing_one_worker_under_a_cluster_pause_keeps_the_others_paused(cluster_factory):
+    c = cluster_factory([{"devices": [0], "jobs": 0}, {"devices": [0], "jobs": 0}])
+    freed, other = c.worker_ids
+    c.post("/api/scheduler/pause")
+    settings = c.post("/api/scheduler/unpause", {"worker_id": freed})
+    assert settings["paused"] is False and settings["paused_workers"] == [other]
+
+    eid = c.experiment("unpause_one")
+    c.submit_many(eid, [f"r{i}" for i in range(4)], 0.1)
+    c.wait_statuses(eid, {"done": 4})
+    assert {j["worker_id"] for j in c.jobs(eid).values()} == {freed}
 
 
 def test_a_pin_waits_on_a_paused_worker_while_the_others_are_free(cluster_factory):
@@ -126,8 +136,9 @@ def test_the_cli_pauses_and_unpauses(cluster_factory, capsys):
     assert c.get("/api/scheduler")["paused"] is True
     out = scheduler("--pause", wid)
     assert f"paused workers: {wid}" in out
-    scheduler("--unpause", wid)
-    assert c.get("/api/scheduler") == {"placement": "pack", "paused": True, "paused_workers": []}
+    scheduler("--unpause", wid)  # the only worker, so nothing stays paused
+    assert c.get("/api/scheduler") == {"placement": "pack", "paused": False, "paused_workers": []}
+    scheduler("--pause")
     scheduler("--pause", wid, "--placement", "spread")
     assert json.loads(scheduler("--json")) == {"placement": "spread", "paused": True, "paused_workers": [wid]}
     scheduler("--unpause")

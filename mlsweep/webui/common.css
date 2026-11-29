@@ -107,6 +107,10 @@ nav { background: var(--chrome); border-bottom: 1px solid var(--border); display
 .step-timer b { color: var(--text-strong); font-size: 14px; font-weight: 650; }
 .step-timer .st-late b { color: var(--warn); }
 .step-timer .st-wait { color: var(--text-muted); }
+.step-timer .st-of { color: var(--text-dim); }
+.step-timer .st-bar { display: inline-block; align-self: center; width: 48px; height: 4px; border-radius: 2px; background: var(--surface-3); overflow: hidden; }
+.step-timer .st-bar i { display: block; height: 100%; background: var(--accent); }
+.step-timer .st-none { color: var(--text-muted); cursor: help; }
 
 /* Nav search button (opens the palette) */
 .nav-search-btn { display: flex; align-items: center; gap: 6px; flex-shrink: 0; white-space: nowrap; margin-right: 6px; font: inherit; font-size: 11px; padding: 3px 6px 3px 9px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--text-muted); cursor: pointer; }

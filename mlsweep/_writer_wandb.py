@@ -57,7 +57,7 @@ class WandbRunWriter:
                 run.log(item[2], step=item[1])
             elif kind == "finish":
                 run.summary["elapsed"] = item[2]
-                run.finish(exit_code=0 if item[1] == "ok" else 1)
+                run.finish(exit_code=0 if item[1] == "done" else 1)
                 break
 
     def on_metric(self, step: int, data: dict[str, Any]) -> None:

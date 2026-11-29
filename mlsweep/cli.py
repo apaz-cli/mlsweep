@@ -549,7 +549,7 @@ def _gen_makefile_cmd(argv: list[str]) -> None:
 
 
 def _lint_cmd(argv: list[str]) -> None:
-    from mlsweep._lint import Finding, find_sweep_files, lint_experiments, lint_file
+    from mlsweep._lint import Finding, find_sweep_files, lint_experiments, lint_files
     from mlsweep._shared import _git_root
     from mlsweep.run_sweep import _add_connection_args, _resolve_token, manager_list_experiments
 
@@ -569,7 +569,7 @@ def _lint_cmd(argv: list[str]) -> None:
 
     everything = not args.sweep_files
     files = args.sweep_files or find_sweep_files(_git_root(os.getcwd()) or os.getcwd())
-    report = {path: lint_file(path) for path in files}
+    report = lint_files(files)
     exp_report: dict[str, list[Finding]] = {}
     manager_problem = None
     if everything:

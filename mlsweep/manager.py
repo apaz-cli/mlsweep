@@ -166,7 +166,7 @@ def _check_pid_file(pid_file: Path) -> None:
     if old and old != str(os.getpid()):
         try:
             os.kill(int(old), 0)  # signal 0 just checks existence
-        except (OSError, ValueError):
+        except (OSError, ValueError, OverflowError):  # gone, or not a PID
             pass
         else:
             os.close(fd)

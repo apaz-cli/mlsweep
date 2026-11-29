@@ -288,6 +288,9 @@ class MsgCancel:
     # Seconds after the SIGTERM to SIGKILL what is still running (0 = never).
     # An older worker ignores it and only sends the SIGTERM.
     kill_after: float = 0.0
+    # The newest attempt to stop; earlier ones go too, later ones are kept.
+    # 0 (also from an older manager) stops every attempt.
+    attempt: int = 0
     t: str = "cancel"
 
 

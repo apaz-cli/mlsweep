@@ -14,6 +14,9 @@ before sending MsgShutdown, the worker detects the TCP connection close:
   - If runs are in flight, it keeps them running to completion and exits
     after the last run finishes.  This preserves work already in progress
     even when the controller dies unexpectedly.
+  - Results the controller has not acknowledged keep the worker up for
+    MLSWEEP_WORKER_UNACKED_GRACE seconds (default 1800) first, so a restarted
+    controller can still collect them instead of running those jobs again.
 
 SIGHUP is ignored so brief SSH disconnects do not kill the worker.
 
@@ -41,6 +44,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -70,6 +74,8 @@ from mlsweep._shared import (
     code_fingerprint,
     PROTOCOL_VERSION,
     _resolve_safe_subpath,
+    validate_experiment_dir,
+    validate_run_id,
     decode,
     dist_master_port,
     encode,
@@ -121,7 +127,11 @@ class RunState:
 class ConnState:
     sock: socket.socket
     send_queue: "queue.Queue[bytes | None]"
-    closed: bool = False
+    closed: bool = False  # set by the write thread once it has stopped
+    # Set by the read thread once the manager's side has ended.  The connection
+    # no longer counts as open from then on, though the write thread may still
+    # be draining (see _exit_if_orphaned).
+    ending: bool = False
     # Set once MsgWorkerHello is queued.  The manager drops a connection whose first
     # message is anything else, so stats and run traffic wait for this.
     ready: bool = False
@@ -142,6 +152,29 @@ _connections: list[ConnState] = []
 # sent while the manager is disconnected, or on a connection it has abandoned, would
 # otherwise be lost; these are re-reported in every MsgWorkerHello as ``completed``.
 _unacked_results: dict[RunKey, MsgResult] = {}
+# How long a worker with no manager connected and nothing in flight stays up
+# for a manager to collect its unacknowledged results (see _exit_if_orphaned).
+_DEFAULT_UNACKED_GRACE = 1800.0
+
+
+def _unacked_grace(env: Mapping[str, str] = os.environ) -> float:
+    """MLSWEEP_WORKER_UNACKED_GRACE in seconds, or the default if it is unset or not a number."""
+    raw = env.get("MLSWEEP_WORKER_UNACKED_GRACE")
+    if raw is None:
+        return _DEFAULT_UNACKED_GRACE
+    try:
+        grace = float(raw)
+    except ValueError:
+        grace = -1.0
+    if not 0 <= grace < float("inf"):
+        print(f"MLSWEEP_WORKER_UNACKED_GRACE={raw!r} is not a number of seconds; "
+              f"using {_DEFAULT_UNACKED_GRACE:g}", file=sys.stderr, flush=True)
+        return _DEFAULT_UNACKED_GRACE
+    return grace
+
+
+_UNACKED_GRACE = _unacked_grace()
+_orphaned_at: float | None = None  # when the current wait began (time.monotonic())
 _shutdown_event = threading.Event()
 # Signalled when an IPC connection is attributed to its run or closes.
 _ipc_cond = threading.Condition(_lock)
@@ -414,16 +447,49 @@ def _read_thread(conn: ConnState) -> None:
             continue
         _handle_msg(msg, conn)
 
-    # Connection closed — signal write thread to drain and exit
-    conn.send_queue.put(None)
-    # If no runs are in flight and no other controller connection is open, shut down so
-    # the worker exits when the controller disconnects.  (A manager that reconnected
-    # closes its stale connection afterwards; that must not stop the worker.)
+    # Connection closed.  Signal the write thread to drain and exit.
     with _lock:
-        others = any(c is not conn and not c.closed for c in _connections)
-        no_work = not _in_flight and not others
-    if no_work:
+        conn.ending = True
+    conn.send_queue.put(None)
+    _exit_if_orphaned()
+
+
+def _exit_if_orphaned(*, keep_results: bool = True) -> None:
+    """Shut down once no manager is connected and no run is in flight.
+
+    Called when a connection ends and when a run ends.  A connection counts as
+    open until its read thread sets ``ending``, not until its write thread has
+    drained, so a run that ends in between still sees it gone.  (A manager that
+    reconnected closes its stale connection afterwards, and that must not stop
+    the worker.)
+
+    While results the manager never acknowledged are held (*keep_results*),
+    the worker waits ``_UNACKED_GRACE`` seconds for a manager to connect and
+    collect them from the hello.  Exiting at once would drop them, and a
+    restarted manager would count those runs as lost and run them again.
+    """
+    global _orphaned_at
+    with _lock:
+        if _in_flight or any(not c.ending and not c.closed for c in _connections):
+            return
+        if keep_results and _unacked_results:
+            _orphaned_at = time.monotonic()
+            orphaned_at = _orphaned_at
+        else:
+            orphaned_at = None
+    if orphaned_at is None:
         _shutdown_event.set()
+        return
+
+    def give_up() -> None:
+        with _lock:
+            stale = _orphaned_at != orphaned_at  # a later disconnect restarted the wait
+        if not stale:
+            _exit_if_orphaned(keep_results=False)
+
+    timer = threading.Timer(_UNACKED_GRACE, give_up)
+    timer.daemon = True
+    timer.start()
 
 
 # ── Message handlers ───────────────────────────────────────────────────────────
@@ -488,6 +554,9 @@ def _end_run(rs: RunState, result: MsgResult) -> None:
     _send_run_msg(encode(result))
     if waiting is not None:
         _start_run(waiting)
+    else:
+        # The last run of a worker whose manager went away has ended.
+        _exit_if_orphaned()
 
 
 def _download_file(url: str, dest: str, timeout: int = 300) -> None:
@@ -601,6 +670,25 @@ def _find_venv(cwd: str) -> str | None:
         if base and os.path.isdir(os.path.join(base, ".venv", "bin")):
             return os.path.join(base, ".venv")
     return None
+
+
+def _add_mlsweep_shim(env: dict[str, str], venv_dir: str, scratch_dir: str) -> None:
+    """Let a run in the project's own *venv_dir* import this worker's mlsweep, if the venv has none.
+
+    The shim (see ``_env.make_shim``) goes last on PYTHONPATH and only when the
+    venv lacks mlsweep, so a version the project installs itself is never
+    shadowed. The venv is left untouched. The default env gets the same link
+    through a ``.pth`` file instead, since mlsweep owns that venv.
+
+    The shim is shared by all runs, in the worker's *scratch_dir*.  Inside a
+    run's own scratch it would be synced to the manager with the run's
+    outputs.  Dot-prefixed, so no experiment's directory can have its name.
+    """
+    if _env.has_mlsweep(venv_dir):
+        return
+    shim = _env.make_shim(os.path.join(scratch_dir, ".mlsweep-shim"))
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (existing + os.pathsep if existing else "") + shim
 
 
 def _auto_env_enabled() -> bool:
@@ -745,12 +833,15 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
 
     # Activate a venv: .venv in the cwd, then in remote_dir, else a default env
     # built from the project's dependency files.
-    venv_dir = _find_venv(cwd) or _default_env(rs, workspace or cwd)
+    project_venv = _find_venv(cwd)
+    venv_dir = project_venv or _default_env(rs, workspace or cwd)
     if venv_dir is not None:
         _old_path = base_env.get("PATH", os.environ.get("PATH", ""))
         base_env["PATH"] = os.path.join(venv_dir, "bin") + os.pathsep + _old_path
         base_env["VIRTUAL_ENV"] = venv_dir
         base_env.pop("PYTHONHOME", None)
+    if project_venv is not None:
+        _add_mlsweep_shim(base_env, project_venv, _scratch_dir)
 
     # Pre-compute dist env values if SET_DIST_ENV is requested
     _dist_base: dict[str, str] = {}
@@ -791,15 +882,14 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
                 stderr=subprocess.STDOUT if rank == 0 else subprocess.DEVNULL,
                 env=rank_env,
                 cwd=cwd,
+                # Its own process group, so a stop reaches what it starts too
+                # (torchrun's ranks, a shell script's python).
+                start_new_session=True,
             )
             procs.append(proc)
             pids.append(proc.pid)
     except OSError as exc:
-        for p in procs:
-            try:
-                p.kill()
-            except OSError:
-                pass
+        _signal_ranks([p.pid for p in procs], signal.SIGKILL)
         raise RuntimeError(f"could not start {msg.command[0]!r}: {exc}") from exc
 
     # A cancel that raced with the spawn found no pids to signal; honour it now.
@@ -807,7 +897,7 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
         rs.pids = pids
         cancelled = rs.cancelled
     if cancelled:
-        _signal_pids(pids)
+        _signal_ranks(pids, signal.SIGTERM)
 
     _send_run_msg(encode(MsgStarted(run_id=msg.run_id, experiment=msg.experiment,
                                     attempt=rs.attempt, pid=pids[0])))
@@ -851,9 +941,9 @@ def _run_thread(
         print(f"[worker] ERROR in run {state.run_id}: {exc}", file=sys.stderr, flush=True)
         _append_log(state, f"[mlsweep] lost track of the run: {exc}\n".encode())
         _close_log(state)
+        _signal_ranks([p.pid for p in procs], signal.SIGKILL)
         for p in procs:
             try:
-                p.kill()
                 p.wait()
             except OSError:
                 pass
@@ -919,40 +1009,67 @@ def _handle_cleanup(msg: MsgCleanup, conn: ConnState) -> None:
         current = _in_flight.get(key)
         newer_in_flight = current is not None and not same_attempt(msg.attempt, current.attempt)
     if msg.final and msg.experiment and not newer_in_flight:
-        try:
-            exp_dir = _resolve_safe_subpath(_scratch_dir, msg.experiment)
-            run_dir = _resolve_safe_subpath(exp_dir, msg.run_id)
-        except ValueError:
-            run_dir = ""
-        else:
-            # Only remove when run_dir is a single component directly under
-            # exp_dir (guards against path traversal in the message fields).
-            if os.path.dirname(run_dir) != exp_dir or not os.path.isdir(run_dir):
-                run_dir = ""
-        if run_dir:
-            shutil.rmtree(run_dir, ignore_errors=True)
+        _remove_run_dir(msg.experiment, msg.run_id)
     if not conn.closed:
         conn.send_queue.put(encode(MsgCleaned(run_id=msg.run_id, experiment=msg.experiment)))
 
 
-def _signal_pids(pids: list[int]) -> None:
+def _remove_run_dir(experiment: str, run_id: str) -> None:
+    """Delete a run's scratch dir, and the parents a nested run_id made if now empty.
+
+    Both names come from the message, so they are checked to stay inside the
+    scratch dir.  A run_id with ``/`` (from sweep option values) is nested.
+    """
+    try:
+        exp_dir = _resolve_safe_subpath(_scratch_dir, validate_experiment_dir(experiment))
+        run_dir = _resolve_safe_subpath(exp_dir, validate_run_id(run_id))
+    except ValueError:
+        return
+    if run_dir == exp_dir or not os.path.isdir(run_dir):
+        return
+    shutil.rmtree(run_dir, ignore_errors=True)
+    parent = os.path.dirname(run_dir)
+    while parent != exp_dir and os.path.commonpath([parent, exp_dir]) == exp_dir:
+        try:
+            os.rmdir(parent)  # only succeeds while empty
+        except OSError:
+            break
+        parent = os.path.dirname(parent)
+
+
+def _signal_ranks(pids: list[int], sig: int) -> None:
+    """Send *sig* to each rank's process group.
+
+    Each rank leads its own group, so this reaches the processes it started,
+    even after the rank itself has exited.
+    """
     for pid in pids:
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.killpg(pid, sig)
         except OSError:
             pass
+
+
+def _cancel_covers(cancel_attempt: int, attempt: int) -> bool:
+    """Whether a cancel for *cancel_attempt* stops *attempt* (0 is unknown and matches)."""
+    return not cancel_attempt or not attempt or attempt <= cancel_attempt
 
 
 def _handle_cancel(msg: MsgCancel) -> None:
     """Cancel a run: SIGTERM its processes, or stop it before they start.
 
-    A newer attempt waiting for the run is dropped too: the manager cancels
-    the attempt it currently tracks, and earlier ones are already taken back.
+    The cancel stops ``msg.attempt`` and any earlier attempt, since the
+    manager has already taken those back.  A later attempt waiting for the
+    run is kept.  That happens when the manager cancels a stale report of
+    the old attempt after a reconnect.
     """
+    key = (msg.experiment, msg.run_id)
     with _lock:
-        _deferred.pop((msg.experiment, msg.run_id), None)
-        state = _in_flight.get((msg.experiment, msg.run_id))
-        if state is None:
+        waiting = _deferred.get(key)
+        if waiting is not None and _cancel_covers(msg.attempt, waiting.attempt):
+            del _deferred[key]
+        state = _in_flight.get(key)
+        if state is None or not _cancel_covers(msg.attempt, state.attempt):
             return
         state.cancelled = True
         pids = list(state.pids)
@@ -962,7 +1079,7 @@ def _handle_cancel(msg: MsgCancel) -> None:
             os.killpg(setup_proc.pid, signal.SIGTERM)
         except OSError:
             pass
-    _signal_pids(pids)
+    _signal_ranks(pids, signal.SIGTERM)
     if msg.kill_after > 0:
         timer = threading.Timer(msg.kill_after, _kill_if_still_running, args=((msg.experiment, msg.run_id), state))
         timer.daemon = True
@@ -981,11 +1098,7 @@ def _kill_if_still_running(key: RunKey, state: RunState) -> None:
             os.killpg(setup_proc.pid, signal.SIGKILL)
         except OSError:
             pass
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    _signal_ranks(pids, signal.SIGKILL)
 
 
 def _handle_replay(msg: MsgReplay, conn: ConnState) -> None:
@@ -1072,7 +1185,8 @@ def _claim_scratch_dir(base: str, port: int) -> str:
     starts with a dot, so it can never be an experiment's directory in *base*.
     """
     global _scratch_claim
-    for root in (base, os.path.join(base, f".worker-{port}")):
+    own = os.path.join(base, f".worker-{port}")
+    for root in (base, own):
         os.makedirs(root, exist_ok=True)
         claim = open(os.path.join(root, ".worker.lock"), "w")
         try:
@@ -1082,7 +1196,7 @@ def _claim_scratch_dir(base: str, port: int) -> str:
             continue
         _scratch_claim = claim
         return root
-    raise RuntimeError(f"another worker holds {base} and {root}")
+    raise RuntimeError(f"another worker holds {base} and {own}")
 
 
 def _ipc_socket_path(port: int) -> str:
@@ -1605,6 +1719,11 @@ def main() -> None:
 
 
     except KeyboardInterrupt:
+        # The ranks have their own process groups, so the terminal's SIGINT
+        # missed them.  Stop them as it would have.
+        with _lock:
+            pids = [pid for rs in _in_flight.values() for pid in rs.pids]
+        _signal_ranks(pids, signal.SIGTERM)
         sys.exit(130)
 
 if __name__ == "__main__":

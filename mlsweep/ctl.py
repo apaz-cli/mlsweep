@@ -52,6 +52,7 @@ from mlsweep.run_sweep import (
     manager_note,
     build_leaderboard,
     manager_cancel_job,
+    manager_find_runs,
     manager_get_experiment_summary,
     manager_get_job_logs,
     awaits_more_runs,
@@ -629,11 +630,37 @@ def _ls_finished(manager: str, token: str, campaign: str | None, args: argparse.
 # ── logs ───────────────────────────────────────────────────────────────────────
 
 
+def _resolve_run_experiment(manager: str, token: str, run_id: str, campaign: str | None) -> str:
+    """The one experiment in *campaign* that has *run_id*, or exit with a hint.
+
+    Run IDs repeat across experiments, so only a unique name can stand alone;
+    anything else names the candidates and asks for the experiment.
+    """
+    jobs = manager_find_runs(manager, token, run_id, campaign=campaign)
+    if jobs is None:
+        sweep_print(f"{_RED}Could not look up run {run_id} on the manager.{_RESET}")
+        sys.exit(1)
+    experiments = list(dict.fromkeys(str(j["experiment_id"]) for j in jobs if j.get("experiment_id")))
+    if len(experiments) == 1:
+        return experiments[0]
+    if not experiments:
+        hint = "Give EXP RUN, or use --all-campaigns to search every campaign." if campaign else \
+            "Check the run ID, or give EXP RUN."
+        sweep_print(f"{_RED}No run{_RESET} {run_id} in {_campaign_label(campaign)}. {hint}")
+        sys.exit(1)
+    names = ", ".join(experiments)
+    sweep_print(f"{_RED}Error:{_RESET} run {run_id} is in {len(experiments)} experiments: {names}. "
+                f"Give EXP RUN, or RUN --experiment EXP.")
+    sys.exit(1)
+
+
 def logs_cmd(argv: list[str]) -> None:
     parser = _common_parser(
         "mlsweep logs",
-        "Print a run's training log: `mlsweep logs EXP RUN`, or `mlsweep logs RUN --experiment EXP`.")
-    parser.add_argument("ids", nargs="+", metavar="[EXP] RUN", help="Experiment ID and run ID")
+        "Print a run's training log: `mlsweep logs RUN` when the name is unique in the campaign, "
+        "or `mlsweep logs EXP RUN` (also `--experiment EXP`).")
+    parser.add_argument("ids", nargs="+", metavar="[EXP] RUN",
+                        help="Run ID, optionally preceded by its experiment ID")
     parser.add_argument("--experiment", help="Experiment ID (instead of giving it first)")
     parser.add_argument("--tail", type=int, default=None, help="Show only the last N lines")
     parser.add_argument("--follow", action="store_true", help="Follow new output")
@@ -641,13 +668,15 @@ def logs_cmd(argv: list[str]) -> None:
     args = parser.parse_args(argv)
     if len(args.ids) == 2 and not args.experiment:
         args.experiment, args.run = args.ids
-    elif len(args.ids) == 1 and args.experiment:
+    elif len(args.ids) == 1:
         args.run = args.ids[0]
     else:
-        parser.error("give EXP RUN, or RUN --experiment EXP")
+        parser.error("give RUN, or EXP RUN")
     if args.json and args.follow:
         parser.error("--follow streams text; it can't be used with --json")
     manager, token, campaign = _connect(args, args.experiment)
+    if not args.experiment:
+        args.experiment = _resolve_run_experiment(manager, token, args.run, campaign)
 
     text = manager_get_job_logs(manager, token, args.experiment, args.run, campaign=campaign)
     if text is None:
@@ -1484,7 +1513,9 @@ def controls_cmd(argv: list[str]) -> None:
 
     parser = _common_parser(
         "mlsweep controls",
-        "Show or change an experiment's run controls (MAX_RUNTIME, PRUNE, METRIC_CHECK) while it runs.",
+        "Show or change an experiment's run controls (MAX_RUNTIME, PRUNE, METRIC_CHECK) and where its "
+        "runs may start (WORKERS, GPU_TYPE, EXCLUSIVE) while it runs. A change of where runs start "
+        "applies to runs that start from now on.",
     )
     parser.add_argument("experiment", help="Experiment ID")
     parser.add_argument("--max-runtime", default=None, metavar="DURATION|off",
@@ -1494,6 +1525,14 @@ def controls_cmd(argv: list[str]) -> None:
                         help='A PRUNE dict as JSON, e.g. \'{"strategy": "asha", "min_steps": 500}\', or off')
     parser.add_argument("--metric-check", default=None, metavar="N|on|off",
                         help="Pause if the first N finished runs never log the metric (on = 2)")
+    parser.add_argument("--on", action="append", default=None, metavar="WORKER[=GPUS]|off",
+                        help="Start runs only on WORKER (id or host, globs allowed), and only on GPUS "
+                             "there if given, e.g. localhost=0. Repeat for more workers; replaces "
+                             "the list. off lets runs start anywhere.")
+    parser.add_argument("--gpu-type", default=None, metavar="NAME|off",
+                        help="Start runs only on GPUs whose name contains NAME; off removes it")
+    parser.add_argument("--exclusive", action=argparse.BooleanOptionalAction, default=None,
+                        help="Give each run its GPUs to itself (--no-exclusive lets runs share them)")
     parser.add_argument("--json", action="store_true", help="Print the controls as JSON")
     args = parser.parse_args(argv)
     manager, token, campaign = _connect(args, args.experiment)
@@ -1518,6 +1557,19 @@ def controls_cmd(argv: list[str]) -> None:
             body["metric_check"] = int(mc)
         else:
             parser.error("--metric-check must be a positive number, on or off")
+    if args.on is not None:
+        if args.on == ["off"]:
+            body["run_on"] = None
+        else:
+            from mlsweep._sweep import run_on_from_flags
+            try:
+                body["run_on"] = run_on_from_flags(args.on)
+            except ValueError as e:
+                parser.error(str(e))
+    if args.gpu_type is not None:
+        body["gpu_type"] = None if args.gpu_type == "off" else args.gpu_type
+    if args.exclusive is not None:
+        body["exclusive"] = args.exclusive
 
     status, view = _http_request("PATCH" if body else "GET", url, token, json_data=body or None)
     if status != 200 or not isinstance(view, dict):

@@ -898,6 +898,53 @@ def manager_set_experiment_status(
     return None
 
 
+def _find_runs_by_listing(
+    manager: str,
+    token: str,
+    run_id: str,
+    campaign: str | None,
+) -> list[dict[str, Any]] | None:
+    """Find *run_id* by listing each experiment's jobs (for an older manager)."""
+    experiments = manager_list_experiments(manager, token, campaign=campaign, quiet=True)
+    if experiments is None:
+        return None
+
+    def look(exp: dict[str, Any]) -> list[dict[str, Any]] | None:
+        eid = str(exp["experiment_id"])
+        path = _with_campaign(f"/api/experiments/{quote(eid)}/jobs", campaign)
+        status, resp = _http_request("GET", _manager_url(manager, path), token, timeout=10, quiet=True)
+        if status != 200 or not isinstance(resp, list):
+            return None
+        return [j for j in resp if j.get("run_id") == run_id]
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        found = list(pool.map(look, experiments))
+    if any(rows is None for rows in found):
+        return None
+    return [job for rows in found if rows is not None for job in rows]
+
+
+def manager_find_runs(
+    manager: str,
+    token: str,
+    run_id: str,
+    campaign: str | None = None,
+) -> list[dict[str, Any]] | None:
+    """Every job named *run_id* on the manager (only *campaign*'s unless None).
+
+    Run IDs repeat across experiments, so this is how a command resolves a run
+    name that was given without its experiment.  Managers older than the
+    ``/api/runs`` lookup are searched experiment by experiment instead.
+    """
+    path = _with_campaign(f"/api/runs?run_id={quote(run_id)}", campaign)
+    status, resp = _http_request("GET", _manager_url(manager, path), token, timeout=10, quiet=True)
+    if status == 200 and isinstance(resp, list):
+        return resp
+    if status == 404:
+        return _find_runs_by_listing(manager, token, run_id, campaign)
+    return None
+
+
 def manager_get_job_logs(
     manager: str,
     token: str,
@@ -1384,6 +1431,9 @@ def _ws_stream_url(manager: str, experiment_id: str, token: str, campaign: str |
     return _with_campaign(f"{ws_url}/ws/experiments/{experiment_id}?token={token}", campaign)
 
 
+_FINISHED_STATUSES = ("done", "failed", "xfailed", "cancelled", "pruned")
+
+
 def _stream_status_live(
     manager: str,
     token: str,
@@ -1452,25 +1502,29 @@ def _stream_status_live(
             run_id = event.get("run_id", "")
 
             if event_type in ("job_updated", "run_result", "job_done"):
+                previous = job_status.get(run_id, {}).get("status", "")
                 # run_result is the current manager event; job_done is the canonical name
                 if event_type in ("run_result", "job_done"):
                     success = event.get("success", False)
-                    status = "done" if success else "failed"
+                    status = "done" if success else (event.get("status") or "failed")
                 else:
-                    status = event.get("status", "")
+                    # A reason-only update (a stop on its way, a missing metric)
+                    # leaves the run's status as it was.
+                    status = event.get("status") or previous
                 job_status[run_id] = {
                     "status": status,
                     "elapsed": event.get("elapsed"),
                     "exit_code": event.get("exit_code"),
                 }
-                if status in ("done", "failed", "cancelled"):
+                if status in _FINISHED_STATUSES and previous not in _FINISHED_STATUSES:
                     done_jobs += 1
 
                 # ── Feed writer on_finish ──
-                if writer_factory is not None and run_id and run_id in run_writers:
+                # Once per attempt: a retry that logs again gets a fresh writer.
+                if writer_factory is not None and status in _FINISHED_STATUSES and run_id in run_writers:
+                    writer = run_writers.pop(run_id)
                     try:
-                        elapsed = event.get("elapsed", 0.0)
-                        run_writers[run_id].on_finish(status, elapsed)
+                        writer.on_finish(status, event.get("elapsed") or 0.0)
                     except Exception as e:
                         sweep_print(f"  {_YELLOW}WARN{_RESET}  Writer on_finish failed for {run_id}: {e}")
 
@@ -1516,12 +1570,8 @@ def _stream_status_live(
 
     # ── Finish writers ──
     if writer_factory is not None:
-        # Finish any writers that haven't been finished yet
-        for rid, w in run_writers.items():
-            if rid in job_status:
-                js = job_status[rid]
-                if js["status"] in ("done", "failed", "cancelled"):
-                    continue  # already called on_finish above
+        # The writers still here are of runs that had not finished.
+        for w in run_writers.values():
             try:
                 w.on_finish("unknown", 0.0)
             except Exception:
@@ -1564,6 +1614,8 @@ def _render_status_table(
         "dispatched": f"{_YELLOW}→{_RESET}",
         "pending": f"{_DIM_COLORS[0]}○{_RESET}",
         "cancelled": f"{_YELLOW}✕{_RESET}",
+        "pruned": f"{_YELLOW}✂{_RESET}",
+        "xfailed": f"{_DIM_COLORS[0]}✗{_RESET}",
     }
 
     for run_id, info in sorted_jobs[:max_display]:
@@ -1675,9 +1727,54 @@ def _skip_rules(options: dict[str, Any]) -> dict[str, Any]:
     return rules
 
 
+def _with_placement_flags(controls: dict[str, Any] | None, args: argparse.Namespace) -> dict[str, Any] | None:
+    """*controls* with ``--on``, ``--gpu-type`` and ``--exclusive`` in place of the sweep's own.  Raises ValueError."""
+    from mlsweep._sweep import run_on_from_flags, validate_controls
+
+    if args.on is None and args.gpu_type is None and args.exclusive is None:
+        return controls
+    out = dict(controls or {})
+    if args.on is not None:
+        out["run_on"] = run_on_from_flags(args.on)
+    if args.gpu_type is not None:
+        out["gpu_type"] = args.gpu_type
+    if args.exclusive is not None:
+        out["exclusive"] = args.exclusive
+    return validate_controls(out)
+
+
+def unmatched_placement(controls: dict[str, Any] | None, workers: list[dict[str, Any]]) -> str | None:
+    """Why no connected worker can take a run under WORKERS and GPU_TYPE now, or None if one can."""
+    from mlsweep._sweep import format_run_on, run_on_gpus
+
+    controls = controls or {}
+    run_on = controls.get("run_on")
+    gpu_type = str(controls.get("gpu_type") or "").lower()
+    if not run_on and not gpu_type:
+        return None
+    for w in workers:
+        if w.get("status") != "connected":
+            continue
+        gpus = [g for g in w.get("gpus") or [] if isinstance(g, int)]
+        if run_on:
+            allowed = run_on_gpus(run_on, str(w.get("worker_id")), str(w.get("host")), gpus)
+            if allowed is None:
+                continue
+            gpus = allowed
+        if gpu_type:
+            stats = w.get("gpu_stats") or {}
+            gpus = [g for g in gpus if gpu_type in str((stats.get(str(g)) or {}).get("name", "")).lower()]
+        if gpus:
+            return None
+    wanted = " and ".join(part for part in (
+        f"WORKERS {format_run_on(run_on)}" if run_on else "",
+        f"GPU_TYPE {controls.get('gpu_type')!r}" if gpu_type else "") if part)
+    return f"no connected worker has a GPU that fits {wanted}, so the runs wait until one does"
+
+
 def describe_controls(controls: dict[str, Any] | None) -> list[str]:
     """One line per run control the manager will enforce."""
-    from mlsweep._sweep import format_duration
+    from mlsweep._sweep import format_duration, format_run_on
 
     if not controls:
         return []
@@ -1699,6 +1796,12 @@ def describe_controls(controls: dict[str, Any] | None) -> list[str]:
     if check:
         out.append(f"the sweep pauses if its first {check['runs']} finished run(s) all log no "
                    f"{check['metric']!r} (METRIC_CHECK)")
+    if controls.get("run_on"):
+        out.append(f"runs start only on {format_run_on(controls['run_on'])} (WORKERS)")
+    if controls.get("gpu_type"):
+        out.append(f"runs start only on GPUs named like {controls['gpu_type']!r} (GPU_TYPE)")
+    if controls.get("exclusive"):
+        out.append("each run has its GPUs to itself (EXCLUSIVE)")
     return out
 
 
@@ -1707,16 +1810,16 @@ def _load_and_lint(sweep_file: str, as_json: bool = False) -> dict[str, Any]:
 
     With *as_json*, an error exits with ``{"error", "exit_code", "findings"}``.
     """
-    from mlsweep._lint import Finding, lint_module
-    from mlsweep._sweep import _load_module, sweep_info
+    from mlsweep._sweep import sweep_info
+    from mlsweep._sweep_eval import load_sweeps
 
-    try:
-        mod = _load_module(sweep_file)
-    except Exception as e:
-        sweep_print(f"{_RED}Error: cannot load {sweep_file}: {e!r}{_RESET}")
-        sys.exit(1)
     # A missing description is reported after submitting, when --description is known.
-    findings: list[Finding] = lint_module(mod, sweep_file, check_description=False)
+    [loaded] = load_sweeps([sweep_file], check_description=False)
+    mod = loaded.module
+    if mod is None:
+        sweep_print(f"{_RED}Error: cannot load {sweep_file}: {loaded.error}{_RESET}")
+        sys.exit(1)
+    findings = loaded.findings
     for f in findings:
         color = _RED if f.severity == "error" else _YELLOW
         sweep_print(f"{color}{f.severity}:{_RESET} {f.message}")
@@ -2121,6 +2224,17 @@ def _main() -> None:
         help="Cap on this sweep's simultaneously-running jobs across the whole "
              "cluster (0 = unlimited). Use it to take only a slice of a shared cluster. "
              "In a Bayesian sweep it is also how many trials run at once (default: n_initial).")
+    parser.add_argument(
+        "--on", action="append", default=None, metavar="WORKER[=GPUS]",
+        help="Start this sweep's runs only on WORKER (its id or host, globs allowed), and only on "
+             "GPUS there if given, e.g. --on localhost=0. Repeat for more workers. Replaces WORKERS.")
+    parser.add_argument(
+        "--gpu-type", default=None, metavar="NAME",
+        help="Start runs only on GPUs whose name contains NAME, e.g. 5090. Replaces GPU_TYPE.")
+    parser.add_argument(
+        "--exclusive", action=argparse.BooleanOptionalAction, default=None,
+        help="Give each run its GPUs to itself: it waits for GPUs with no other run, and no other "
+             "run joins them. Replaces EXCLUSIVE.")
     parser.add_argument("--color", action="store_true",
                         help="Enable ANSI color in human-readable output (default: off)")
     parser.add_argument("--json", action="store_true",
@@ -2160,6 +2274,11 @@ def _main() -> None:
 
     # ── Load and lint the sweep ─────────────────────────────────────────────
     info = _load_and_lint(args.sweep_file, as_json=args.json)
+    try:
+        info["controls"] = _with_placement_flags(info.get("controls"), args)
+    except ValueError as e:
+        sweep_print(f"{_RED}Error: {e}{_RESET}")
+        sys.exit(1)
     sweep_name = info["name"]
     options = info["options"]
     command = info["command"]
@@ -2394,6 +2513,13 @@ def _main() -> None:
     )
     if not created:
         sys.exit(1)
+    workers = None
+    if (info.get("controls") or {}).get("run_on") or (info.get("controls") or {}).get("gpu_type"):
+        workers = manager_list_workers(manager, token)
+    if workers is not None:
+        why = unmatched_placement(info.get("controls"), workers)
+        if why:
+            sweep_print(f"  {_YELLOW}warning:{_RESET} {why}.")
     if not created.get("note"):  # an --append keeps the description the experiment already had
         sweep_print(f"  {_YELLOW}warning:{_RESET} {experiment_id} has no description. Add one with: "
                     f"mlsweep rename {experiment_id} --description \"...\"")

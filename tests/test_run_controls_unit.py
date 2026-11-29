@@ -2,7 +2,8 @@
 
 import pytest
 
-from mlsweep._manager_controls import PruneTracker, metric_value, missing_metric_reason
+from mlsweep._manager_controls import PruneTracker, missing_metric_reason
+from mlsweep._sweep import metric_value
 from mlsweep._sweep import (
     build_controls,
     format_duration,

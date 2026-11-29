@@ -15,13 +15,16 @@ dependencies = [
     "aiohttp>=3.14.5",
     "aiosqlite >= 0.17",
     "optuna>=3.0",
+    # The manager runs `python -m pip` to build or fetch the wheel it ships to
+    # remote workers, and venvs made by uv (`uv tool install`) have no pip.
+    "pip",
 ]
 
 [project.optional-dependencies]
 wandb = ["wandb"]
 tensorboard = ["tensorboard"]
 all = ["wandb", "tensorboard"]
-test = ["torch", "pytest", "pytest-xdist", "paramiko"]
+test = ["torch", "pytest", "pytest-xdist", "pytest-cov", "paramiko"]
 
 [project.scripts]
 mlsweep = "mlsweep.cli:main"
@@ -58,6 +61,20 @@ markers = [
     "gpu: tests that require GPU hardware",
     "xdist_group(name): run on the same xdist worker as the rest of the group",
 ]
+
+# `pytest -n 16 --cov` measures the managers, workers and CLIs the tests start
+# as well: "subprocess" makes every Python child process record its own data.
+[tool.coverage.run]
+source = ["mlsweep"]
+parallel = true
+concurrency = ["thread", "multiprocessing"]
+patch = ["subprocess", "_exit"]
+sigterm = true
+
+[tool.coverage.report]
+skip_empty = true
+# Code snapshots copy the package into run workspaces; those copies are not the source.
+omit = ["*/workspace/mlsweep/*"]
 
 [tool.pyright]
 typeCheckingMode = "standard"

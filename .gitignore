@@ -16,3 +16,8 @@ wandb/**
 **/.pytest_cache/**
 **/mlsweep_downloads/**
 
+
+# pytest --cov
+.coverage
+.coverage.*
+htmlcov/

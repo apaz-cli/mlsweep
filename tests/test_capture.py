@@ -587,7 +587,7 @@ def test_capture_disabled_on_manager(tmp_path):
     import urllib.error
     import urllib.request
 
-    from tests.conftest import _start_manager, _teardown_manager
+    from conftest import _start_manager, _teardown_manager
 
     proc, server, url = _start_manager(tmp_path, with_worker=False, extra_args=("--no-capture",))
     try:

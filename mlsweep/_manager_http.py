@@ -83,6 +83,7 @@ from mlsweep._manager_db import (
     list_campaigns,
     list_experiments_with_counts,
     list_jobs_by_experiment,
+    list_jobs_by_run_id,
     snapshot_file_counts,
     list_jobs_by_status,
     list_jobs_since,
@@ -110,7 +111,7 @@ from mlsweep._manager_workers import (
     validate_worker_host,
     worker_id_for,
 )
-from mlsweep._sweep import build_controls, spec_singular_dims, validate_controls
+from mlsweep._sweep import CONTROL_KEYS, build_controls, spec_singular_dims, validate_controls
 from mlsweep._shared import (
     _dir_size,
     _resolve_safe_subpath,
@@ -161,7 +162,25 @@ def _json_dumps(obj: Any) -> str:
             return o.isoformat()
         raise TypeError(f"Object of type {type(o).__name__} is not JSON serializable")
 
-    return json.dumps(obj, default=_default)
+    try:
+        return json.dumps(obj, default=_default, allow_nan=False)
+    except ValueError:
+        # A metric logged as NaN or inf.  Bare NaN is not JSON, and the
+        # browser's JSON.parse would drop the whole event or row over it.
+        return json.dumps(_finite(obj), default=_default, allow_nan=False)
+
+
+def _finite(obj: Any) -> Any:
+    """*obj* with NaN and infinite floats replaced by None."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _finite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_finite(v) for v in obj]
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        return _finite(dataclasses.asdict(obj))
+    return obj
 
 
 def _json_response(data: Any, *, status: int = 200) -> web.Response:
@@ -1075,8 +1094,12 @@ async def handle_patch_controls(request: web.Request) -> web.Response:
       A new spec compares runs afresh from their stored metrics.
     * ``metric_check``: true, or how many finished runs to judge by.  Turning it on
       again after it fired checks again.
+    * ``run_on``: the workers runs may start on, as WORKERS takes them.
+    * ``gpu_type``: part of the GPU name runs need.
+    * ``exclusive``: true to give each run its GPUs to itself.
 
-    Returns the controls as they now are.
+    The last three apply to runs that start from now on.  Returns the
+    controls as they now are.
     """
     db: aiosqlite.Connection = request.config_dict[DB_KEY]
     state: ManagerState = request.config_dict[STATE_KEY]
@@ -1084,7 +1107,7 @@ async def handle_patch_controls(request: web.Request) -> web.Response:
     body = await _json_body(request)
     if not isinstance(body, dict):
         return _error_response("body must be an object")
-    unknown = sorted(set(body) - {"max_runtime", "prune", "metric_check"})
+    unknown = sorted(set(body) - CONTROL_KEYS)
     if unknown:
         return _error_response(f"unknown field(s) {unknown}")
     async with state.lock:
@@ -1092,7 +1115,7 @@ async def handle_patch_controls(request: web.Request) -> web.Response:
         if exp is None:
             return _not_found("experiment")
         current: dict[str, Any] = json.loads(exp.controls) if exp.controls else {}
-        merged = {k: current.get(k) for k in ("max_runtime", "prune")}
+        merged = {k: current.get(k) for k in ("max_runtime", "prune", "run_on", "gpu_type", "exclusive")}
         merged.update({k: v for k, v in body.items() if k in merged})
         check = current.get("metric_check")
         metric_check: Any = check["runs"] if check else False
@@ -1102,6 +1125,7 @@ async def handle_patch_controls(request: web.Request) -> web.Response:
             controls = build_controls(
                 max_runtime=merged["max_runtime"], prune=merged["prune"], metric_check=metric_check,
                 metric=exp.metric, goal=exp.goal, where="controls",
+                workers=merged["run_on"], gpu_type=merged["gpu_type"], exclusive=merged["exclusive"] or False,
             ) or {}
         except ValueError as exc:
             return _error_response(str(exc))
@@ -1379,6 +1403,25 @@ async def handle_list_jobs(request: web.Request) -> web.Response:
     code_files = await snapshot_file_counts(db, (j.artifact_id for j in jobs))
     return _json_response([{**dataclasses.asdict(j), "code_files": code_files.get(j.artifact_id or "")}
                            for j in jobs])
+
+
+@routes.get("/api/runs")
+async def handle_find_runs(request: web.Request) -> web.Response:
+    """Find runs by ID, across experiments and statuses.
+
+    Query params:
+      - run_id: required, the run ID to find
+      - experiment_id: only runs in this experiment
+      - campaign: only runs of experiments in this campaign
+    """
+    db: aiosqlite.Connection = request.config_dict[DB_KEY]
+    run_id = request.query.get("run_id")
+    if not run_id:
+        return _error_response("'run_id' is required")
+    jobs = await list_jobs_by_run_id(
+        db, run_id, experiment_id=request.query.get("experiment_id"), campaign=request.query.get("campaign")
+    )
+    return _json_response([dataclasses.asdict(j) for j in jobs])
 
 
 @routes.post("/api/jobs")
@@ -2119,7 +2162,7 @@ async def handle_get_job_metrics(request: web.Request) -> web.Response:
     rows = await get_metrics_for_run(db, run_id, experiment_id)
     if not rows:
         return _not_found("metrics")
-    jsonl = "\n".join(json.dumps(row) for row in rows)
+    jsonl = "\n".join(_json_dumps(row) for row in rows)
     return web.Response(text=jsonl, content_type="text/plain")
 
 
@@ -2218,7 +2261,8 @@ async def handle_zip_experiment_metrics(request: web.Request) -> web.StreamRespo
             for job in jobs:
                 rows = await get_metrics_for_run(db, job.run_id, experiment_id)
                 if rows:
-                    jsonl = "\n".join(json.dumps(row) for row in rows)
+                    # Like the metrics endpoint: NaN and inf as null, so each line is JSON.
+                    jsonl = "\n".join(_json_dumps(row) for row in rows)
                     zf.writestr(f"{job.run_id}.jsonl", jsonl)
 
     return await _serve_temp_zip(fill, f"{experiment_id[:16]}-metrics.zip")
@@ -2701,7 +2745,8 @@ def _enrich_worker(wr: WorkerRecord, state: ManagerState) -> dict[str, Any]:
     # and the jobs pinned to start here next.
     now = time.time()
     d["gpu_runs"] = {
-        str(g): [{"run_id": r.run_id, "experiment_id": r.experiment_id, "eta_seconds": r.eta_seconds(now)}
+        str(g): [{"run_id": r.run_id, "experiment_id": r.experiment_id, "eta_seconds": r.eta_seconds(now),
+                  "last_step": r.last_step, "total_steps": r.total_steps}
                  for r in runs]
         for g, runs in state.runs_by_gpu(wr.worker_id).items()
     }
@@ -3070,16 +3115,24 @@ async def handle_unpause_scheduler(request: web.Request) -> web.Response:
     """Start scheduling again, on one worker or everywhere.
 
     Accepts JSON: {"worker_id": str} to unpause one worker, or no body to
-    lift every pause (the cluster's and each worker's).  Pins made during
-    the pause start counting toward their expiry again from now.
+    lift every pause (the cluster's and each worker's).  Unpausing one
+    worker while the whole cluster is paused turns the cluster pause into a
+    pause of each other known worker, so only that one starts jobs.  A
+    worker added after that is not paused.  Pins made during the pause start
+    counting toward their expiry again from now.
     """
+    db: aiosqlite.Connection = request.config_dict[DB_KEY]
     state: ManagerState = request.config_dict[STATE_KEY]
     target = await _pause_target(request)
     if isinstance(target, web.Response):
         return target
+    known = {w.worker_id for w in await list_workers(db)} if target else set()
     async with state.lock:
         resumed = {target} if target else set(state.paused_workers)
         if target:
+            if state.paused:
+                state.paused = False
+                state.paused_workers |= known | set(state.workers)
             state.paused_workers.discard(target)
         else:
             state.paused = False

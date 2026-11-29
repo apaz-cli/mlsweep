@@ -75,6 +75,11 @@ body.dragging-run .gpu-tile.st-pool { border-style: dashed; border-color: var(--
 .rc-meta { grid-column: 1; font-size: 9.5px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .rc-menu { grid-column: 2; grid-row: 1 / span 2; align-self: center; border: 0; background: none; color: var(--text-dim); cursor: pointer; font-size: 13px; padding: 0 3px; border-radius: 3px; line-height: 1; }
 .rc-menu:hover { background: var(--btn-hover); color: var(--text-strong); }
+.rc-eta { color: var(--text-label); }
+.rc-prog { grid-column: 1 / span 2; height: 2px; margin: 2px 0 0; border-radius: 1px; background: var(--surface-3); overflow: hidden; }
+.rc-prog i { display: block; height: 100%; background: var(--ok); }
+.gt-free { font-size: 10px; color: var(--text-dim); padding: 0 2px; font-variant-numeric: tabular-nums; }
+.gt-free.unknown { color: var(--text-muted); cursor: help; }
 .sel-bar { display: flex; align-items: center; gap: 6px; padding: 5px 8px; border: 1px solid var(--accent-border); border-radius: 4px; background: var(--accent-soft); font-size: 11px; color: var(--accent-text); }
 .sel-bar > span { font-weight: 600; margin-right: auto; }
 .btn-link.danger { color: var(--bad); }

@@ -26,7 +26,6 @@ from mlsweep._sweep import (
     OPTIMIZE_KEYS,
     PRUNE_KEYS,
     SWEEP_SETTINGS,
-    _load_module,
     count_expected,
     generate_variations,
     sweep_info,
@@ -244,8 +243,11 @@ def lint_experiments(experiments: list[dict[str, Any]]) -> dict[str, list[Findin
 
 def lint_file(path: str | Path) -> list[Finding]:
     """Every finding for the sweep file at *path*."""
-    try:
-        mod = _load_module(path)
-    except Exception as exc:
-        return [Finding("error", f"cannot load: {exc!r}")]
-    return lint_module(mod, path)
+    return lint_files([str(path)])[str(path)]
+
+
+def lint_files(paths: list[str]) -> dict[str, list[Finding]]:
+    """Every finding for each sweep file in *paths*, each loaded in its project's Python."""
+    from mlsweep._sweep_eval import load_sweeps
+    return {x.path: x.findings if x.module is not None else [Finding("error", f"cannot load: {x.error}")]
+            for x in load_sweeps(paths)}

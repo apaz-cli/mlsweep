@@ -289,6 +289,49 @@ def _teardown_manager(proc):
         proc.wait()
 
 
+def _local_worker_pids(tmp_path) -> list[int]:
+    """Live worker processes a manager started for *tmp_path* (their scratch is under it)."""
+    needle = f"--scratch-dir {tmp_path / 'scratch'}"
+    pids = []
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        try:
+            with open(f"/proc/{d}/cmdline", "rb") as f:
+                cmd = f.read().replace(b"\0", b" ").decode(errors="replace")
+            with open(f"/proc/{d}/stat") as f:
+                zombie = f.read().rsplit(")", 1)[1].split()[0] == "Z"
+        except OSError:
+            continue
+        if "mlsweep.worker" in cmd and needle in cmd and not zombie:
+            pids.append(int(d))
+    return pids
+
+
+def _stop_local_workers(tmp_path, timeout: float = 10.0) -> None:
+    """Stop the workers a test's manager left running.
+
+    A local worker outlives its manager on purpose (its runs survive a manager
+    restart), so without this each test leaves one behind.  SIGTERM lets it
+    exit normally, which also lets ``pytest --cov`` save its coverage.
+    """
+    pids = _local_worker_pids(tmp_path)
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.time() + timeout
+    while pids and time.time() < deadline:
+        time.sleep(0.05)
+        pids = [p for p in pids if p in _local_worker_pids(tmp_path)]
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
 # ---------------------------------------------------------------------------
 # Fixtures
 # ---------------------------------------------------------------------------
@@ -300,6 +343,7 @@ def manager_server(tmp_path):
     proc, server, url = _start_manager(tmp_path, with_worker=False)
     yield server, url
     _teardown_manager(proc)
+    _stop_local_workers(tmp_path)
 
 
 @pytest.fixture
@@ -308,6 +352,7 @@ def manager_with_worker(tmp_path):
     proc, server, url = _start_manager(tmp_path, with_worker=True)
     yield server, url
     _teardown_manager(proc)
+    _stop_local_workers(tmp_path)
 
 
 @pytest.fixture
@@ -319,3 +364,4 @@ def manager_with_two_workers(tmp_path):
     proc, server, url = _start_manager(tmp_path, n_local_workers=2)
     yield server, url
     _teardown_manager(proc)
+    _stop_local_workers(tmp_path)

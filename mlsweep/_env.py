@@ -116,6 +116,37 @@ def _build(venv_dir: str, spec: EnvSpec, project_dir: str, run: RunCmd) -> None:
              "--disable-pip-version-check", *spec.install], project_dir)
 
 
+def make_shim(shim: str) -> str:
+    """Make *shim* a directory whose only entry links to this mlsweep package, and return it.
+
+    Putting it on another interpreter's ``sys.path`` makes ``import mlsweep`` work there
+    without exposing the rest of this environment (aiohttp, optuna and so on). Only
+    modules that use the standard library alone can be imported that way, which
+    covers ``mlsweep.logger`` and the sweep loading in ``mlsweep._sweep_eval``.
+    Safe to repeat and to run concurrently: the link is put in place with a rename.
+    """
+    import mlsweep
+    pkg = os.path.dirname(os.path.abspath(mlsweep.__file__))
+    os.makedirs(shim, exist_ok=True)
+    link = os.path.join(shim, "mlsweep")
+    if os.path.realpath(link) != os.path.realpath(pkg):
+        tmp = f"{link}.{os.getpid()}.{threading.get_ident()}.tmp"
+        os.symlink(pkg, tmp)
+        os.replace(tmp, link)
+    return shim
+
+
+def has_mlsweep(venv_dir: str) -> bool:
+    """Whether the venv at *venv_dir* has mlsweep installed (a regular or editable install)."""
+    import glob
+    for site in glob.glob(os.path.join(venv_dir, "lib", "python*", "site-packages")):
+        if (glob.glob(os.path.join(site, "mlsweep-*.dist-info"))
+                or glob.glob(os.path.join(site, "mlsweep-*.egg-info"))
+                or os.path.exists(os.path.join(site, "mlsweep.egg-link"))):
+            return True
+    return False
+
+
 def _link_mlsweep(venv_dir: str) -> None:
     """Make the worker's own mlsweep importable in *venv_dir*, so ``MLSweepLogger`` works there.
 
@@ -125,15 +156,8 @@ def _link_mlsweep(venv_dir: str) -> None:
     run concurrently on one venv: each file is put in place with a rename, so no run sees it half made.
     """
     import glob
-    import mlsweep
-    pkg = os.path.dirname(os.path.abspath(mlsweep.__file__))
-    shim = os.path.join(venv_dir, "mlsweep-shim")
-    os.makedirs(shim, exist_ok=True)
-    link = os.path.join(shim, "mlsweep")
+    shim = make_shim(os.path.join(venv_dir, "mlsweep-shim"))
     tmp_suffix = f".{os.getpid()}.{threading.get_ident()}.tmp"
-    if os.path.realpath(link) != os.path.realpath(pkg):
-        os.symlink(pkg, link + tmp_suffix)
-        os.replace(link + tmp_suffix, link)
     for site in glob.glob(os.path.join(venv_dir, "lib", "python*", "site-packages")):
         pth = os.path.join(site, "zz-mlsweep-shim.pth")
         if not os.path.isfile(pth) or open(pth).read().strip() != shim:

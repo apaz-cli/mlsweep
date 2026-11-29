@@ -28,19 +28,21 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Coroutine, Iterator, Sequence
 
 import aiosqlite
 
-from mlsweep._manager_controls import PruneTracker, metric_value, missing_metric_reason
+from mlsweep._manager_controls import PruneTracker, missing_metric_reason
 from mlsweep._manager_optimizer import advance_optimizers_locked, give_up_locked
 from mlsweep._manager_db import RunEvent, list_due_moves
 from mlsweep._shared import _resolve_safe_subpath, validate_run_id
 from mlsweep._manager_db import (
     MISSING_METRIC_REASON,
+    JobNodeRecord,
     JobRecord,
     JobStatus,
     SchedulableJob,
@@ -63,7 +65,7 @@ from mlsweep._manager_db import (
     parse_metric_rows,
     running_jobs_started_before,
 )
-from mlsweep._sweep import format_duration
+from mlsweep._sweep import format_duration, metric_value, run_on_gpus
 from mlsweep._manager_state import (
     PIN_TTL_SECONDS, InFlightRun, ManagerState, Pin, Placement, RunKey, WorkerConn,
 )
@@ -1076,7 +1078,8 @@ async def _handle_worker_hello(
         completed = {(r["experiment"], r["run_id"]): r for r in msg.completed if current(r)}
         for r in msg.resuming:
             if not current(r):
-                _send(wc, MsgCancel(run_id=r["run_id"], experiment=r["experiment"]))
+                _send(wc, MsgCancel(run_id=r["run_id"], experiment=r["experiment"],
+                                    attempt=r.get("attempt", 0)))
         for r in msg.completed:
             if not current(r):
                 _send(wc, MsgCleanup(run_id=r["run_id"], experiment=r["experiment"],
@@ -1125,7 +1128,7 @@ async def _handle_worker_hello(
             print(f"  {_GREEN}RESUME{_RESET} {wc.host}: {n_resumed} run(s) still active")
 
     for result in results:
-        await _handle_result(db, state, wc, result)
+        await _handle_result_off_loop(db, state, wc, result)
     state.request_schedule()
 
 
@@ -1240,7 +1243,8 @@ async def _handle_metric(
     await state.db_writer.insert_metric(run.job_key, run.attempt, msg.step, msg.data)
     state.broadcast(run.experiment_id, {
         "type": "metric", "run_id": run.run_id, "step": msg.step, "data": msg.data,
-        "step_seconds": msg.step_seconds,
+        "step_seconds": msg.step_seconds, "total_steps": run.total_steps,
+        "eta_seconds": run.eta_seconds(run.last_progress),
     })
     why = _apply_metric_controls(state, run, msg.step, msg.data)
     if why is not None:
@@ -1252,24 +1256,41 @@ async def _handle_metric(
 async def _handle_sync_req(
     db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgSyncReq,
 ) -> None:
-    """Copy a running run's artifacts to the manager, off the read loop."""
+    """Copy a running run's artifacts to the manager, off the read loop.
+
+    A node of a multi-node run syncs into its own ``nodeN`` subdir, as its
+    result does.
+    """
     async with state.lock:
         run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
-        # Two sync calls for one run would rsync into the same directory at once.
-        if run is None or run.sync_inflight:
+        # A second sync request from this node while one runs adds nothing.
+        if run is None or wc.worker_id in run.syncs_pending:
             return
-        run.sync_inflight = True
+        run.syncs_pending.add(wc.worker_id)
+        subdir = _node_subdir(await list_job_nodes(db, run.run_id, run.experiment_id)
+                              if run.multinode else [], wc.worker_id)
+
+    def result_came() -> bool:
+        # The node's result syncs everything this sync would.  The worker also
+        # takes any MsgCleanup for the run as the result's acknowledgement, so
+        # none may be sent while the result is still being handled.
+        return wc.worker_id in run.results_pending or _find_run(
+            state, wc, run.experiment_id, run.run_id, run.attempt) is not run
 
     async def sync() -> None:
         try:
-            await _run_rsync(state, wc, run.experiment_id, run.run_id)
-            # final=False because the run is still executing; the worker keeps its scratch.
-            _send(wc, MsgCleanup(run_id=run.run_id, experiment=run.experiment_id,
-                                 attempt=run.attempt, final=False))
+            async with state.sync_lock(run.key):
+                if result_came():
+                    return
+                await _run_rsync(state, wc, run.experiment_id, run.run_id, subdir)
+            if not result_came():
+                # final=False because the run is still executing; the worker keeps its scratch.
+                _send(wc, MsgCleanup(run_id=run.run_id, experiment=run.experiment_id,
+                                     attempt=run.attempt, final=False))
         finally:
-            run.sync_inflight = False
+            run.syncs_pending.discard(wc.worker_id)
 
-    asyncio.create_task(sync())
+    _start_task(sync(), "MsgSyncReq", wc)
 
 
 async def _handle_result(
@@ -1283,7 +1304,8 @@ async def _handle_result(
 
     A result for a run not in flight on *wc* (cancelled, requeued or deleted,
     before or during the sync), or for an earlier attempt of it, is only
-    acknowledged.
+    acknowledged.  A copy of a result already being handled (re-sent in a
+    hello) is dropped; the first copy's handling acknowledges it.
     """
     async with state.lock:
         run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
@@ -1291,73 +1313,91 @@ async def _handle_result(
             _send(wc, MsgCleanup(run_id=msg.run_id, experiment=msg.experiment,
                                  attempt=msg.attempt, final=False))
             return
+        if wc.worker_id in run.results_pending:
+            return
+        run.results_pending.add(wc.worker_id)
         eid, rid = run.experiment_id, run.run_id
         run.nodes[wc.worker_id] = []  # frees this node's GPUs
         if run.multinode and not msg.success:
             # The other nodes would wait on this one forever; stop them.
             for wid in run.nodes:
                 if wid != wc.worker_id and (peer := state.workers.get(wid)) is not None:
-                    _send(peer, MsgCancel(run_id=rid, experiment=eid))
+                    _send(peer, MsgCancel(run_id=rid, experiment=eid, attempt=run.attempt))
         nodes = await list_job_nodes(db, rid, eid) if run.multinode else []
     state.request_schedule()
 
-    # Copy the node's outputs to the manager and fill in what the live stream missed.
-    subdir = None
-    if nodes:
-        rank = next((n.node_rank for n in nodes if n.worker_id == wc.worker_id), 0)
-        subdir = f"node{rank}"
-    synced = await _run_rsync(state, wc, eid, rid, subdir)
-    if synced and wc.worker_id == run.primary:
-        await _store_log_tail(state, run, subdir)
-    primary_dir = _run_output_dir(state, eid, rid, "node0" if run.multinode else None)
-    extra = await asyncio.to_thread(_read_metric_rows, primary_dir / "metrics.jsonl")
+    try:
+        # Copy the node's outputs to the manager and fill in what the live stream missed.
+        subdir = _node_subdir(nodes, wc.worker_id)
+        async with state.sync_lock(run.key):  # a mid-run sync must not delete what this one copies
+            synced = await _run_rsync(state, wc, eid, rid, subdir)
+            if synced and wc.worker_id == run.primary:
+                await _store_log_tail(state, run, subdir)
+                # Only a file this sync just copied is this attempt's.  The output dir is
+                # per run, not per attempt, so after a failed sync it can hold an
+                # earlier attempt's metrics.
+                run.synced_metrics = await asyncio.to_thread(
+                    _read_metric_rows, _run_output_dir(state, eid, rid, subdir) / "metrics.jsonl")
 
-    async with state.lock:
-        if _find_run(state, wc, eid, rid, msg.attempt) is not run:
-            _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=synced))
-            return
-        if nodes:
-            await state.db_writer.mark_job_node_result(rid, eid, wc.worker_id, msg.success, msg.elapsed)
-            del run.nodes[wc.worker_id]
-            remaining, success, elapsed = await multinode_progress(db, rid, eid)
-            finished = remaining == 0
-        else:
-            finished, success, elapsed = True, msg.success, msg.elapsed
-
-        if finished:
-            del state.runs[run.key]
-            await state.db_writer.pack_metrics(run.job_key, run.attempt, extra)
-            # A run the manager stopped ends as what it stopped it for, however it exited.
-            status, reason = run.ending if run.ending is not None else (None, None)
-            if status is not None:
-                success = False
-            def finished_event(job: JobRecord | None) -> RunEvent:
-                ended_as = status or (job.status if job is not None else ("done" if success else "failed"))
-                return RunEvent(
-                    eid, rid, "finished", "manager",
-                    f"{ended_as}, exit {msg.exit_code}, after {format_duration(elapsed or 0)}"
-                    + (f": {reason}" if reason else ""), run.attempt)
-            await state.db_writer.finish_job(
-                rid, eid, success=success, exit_code=msg.exit_code, elapsed=elapsed,
-                status=status, reason=reason, history=finished_event,
-            )
+        async with state.lock:
+            if _find_run(state, wc, eid, rid, msg.attempt) is not run:
+                _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=synced))
+                return
             if nodes:
-                await state.db_writer.delete_job_nodes(rid, eid)
-            # A pruned run ran fine, so for skip rules it is a success.
-            xfailed = await state.db_writer.apply_result_rules(eid, rid, success or status == "pruned")
-            state.broadcast(eid, {
-                "type": "job_done", "run_id": rid, "worker_id": wc.worker_id,
-                "success": success, "elapsed": elapsed, "exit_code": msg.exit_code,
-                "xfailed": xfailed, **({"status": status, "reason": reason} if status else {}),
-            })
-            check = state.controls.get(eid, {}).get("metric_check")
-            if success and check and not run.metric_seen:
-                await _check_run_metric_locked(db, state, eid, rid, check)
-            await _check_experiments_complete_locked(db, state, {eid})
-    state.request_schedule()
-    # The outputs are safe on the manager; the worker may delete its scratch.
-    if synced:
-        _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=True))
+                await state.db_writer.mark_job_node_result(rid, eid, wc.worker_id, msg.success, msg.elapsed)
+                del run.nodes[wc.worker_id]
+                remaining, success, elapsed = await multinode_progress(db, rid, eid)
+                finished = remaining == 0
+            else:
+                finished, success, elapsed = True, msg.success, msg.elapsed
+
+            if finished:
+                del state.runs[run.key]
+                await state.db_writer.pack_metrics(run.job_key, run.attempt, run.synced_metrics)
+                # A run the manager stopped ends as what it stopped it for, however it exited.
+                status, reason = run.ending if run.ending is not None else (None, None)
+                if status is not None:
+                    success = False
+                def finished_event(job: JobRecord | None) -> RunEvent:
+                    ended_as = status or (job.status if job is not None else ("done" if success else "failed"))
+                    return RunEvent(
+                        eid, rid, "finished", "manager",
+                        f"{ended_as}, exit {msg.exit_code}, after {format_duration(elapsed or 0)}"
+                        + (f": {reason}" if reason else ""), run.attempt)
+                await state.db_writer.finish_job(
+                    rid, eid, success=success, exit_code=msg.exit_code, elapsed=elapsed,
+                    status=status, reason=reason, history=finished_event,
+                )
+                if nodes:
+                    await state.db_writer.delete_job_nodes(rid, eid)
+                # A pruned run ran fine, so for skip rules it is a success.
+                xfailed = await state.db_writer.apply_result_rules(eid, rid, success or status == "pruned")
+                state.broadcast(eid, {
+                    "type": "job_done", "run_id": rid, "worker_id": wc.worker_id,
+                    "success": success, "elapsed": elapsed, "exit_code": msg.exit_code,
+                    "xfailed": xfailed, **({"status": status, "reason": reason} if status else {}),
+                })
+                check = state.controls.get(eid, {}).get("metric_check")
+                if success and check and not run.metric_seen:
+                    await _check_run_metric_locked(db, state, eid, rid, check)
+                await _check_experiments_complete_locked(db, state, {eid})
+        state.request_schedule()
+        # The outputs are safe on the manager; the worker may delete its scratch.
+        if synced:
+            _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=True))
+    finally:
+        run.results_pending.discard(wc.worker_id)
+
+
+def _node_subdir(nodes: Sequence[JobNodeRecord], worker_id: str) -> str | None:
+    """The subdir of the run's output dir that *worker_id*'s node syncs into.
+
+    *nodes* are the run's ``job_nodes`` rows, none for a single-node run,
+    which syncs into the output dir itself.
+    """
+    if not nodes:
+        return None
+    return f"node{next((n.node_rank for n in nodes if n.worker_id == worker_id), 0)}"
 
 
 def _run_output_dir(state: ManagerState, experiment_id: str, run_id: str, subdir: str | None = None) -> Path:
@@ -1433,13 +1473,43 @@ async def _handle_heartbeat(
         run.last_progress = time.time()
 
 
+# Tasks handling messages off the read loop.  Held so they are not garbage collected.
+_handler_tasks: set[asyncio.Task[None]] = set()
+
+
+def _start_task(coro: Coroutine[Any, Any, None], what: str, wc: WorkerConn) -> None:
+    """Run *coro* in its own task, logging it if it fails (it handles *what* from *wc*)."""
+    async def run() -> None:
+        try:
+            await coro
+        except Exception as e:
+            print(f"  {_RED}ERROR{_RESET} handling {what} from {wc.host}: {e!r}")
+            traceback.print_exc()
+
+    task = asyncio.create_task(run())
+    _handler_tasks.add(task)
+    task.add_done_callback(_handler_tasks.discard)
+
+
+async def _handle_result_off_loop(
+    db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgResult,
+) -> None:
+    """Handle a result in its own task, so the read loop goes on.
+
+    Its sync can take minutes for a run with large outputs.  Meanwhile the
+    worker's other runs keep sending logs, metrics and heartbeats.  Read
+    inline, those would wait, and the runs would look stalled.
+    """
+    _start_task(_handle_result(db, state, wc, msg), "MsgResult", wc)
+
+
 _HANDLERS: dict[type, Any] = {
     MsgHeartbeat: _handle_heartbeat,
     MsgStarted: _handle_started,
     MsgLog: _handle_log,
     MsgMetric: _handle_metric,
     MsgSyncReq: _handle_sync_req,
-    MsgResult: _handle_result,
+    MsgResult: _handle_result_off_loop,
     MsgPong: _handle_pong,
     MsgGpuStats: _handle_gpu_stats,
     MsgGpuHealth: _handle_gpu_health,
@@ -1474,7 +1544,7 @@ def _detach_locked(state: ManagerState, keys: Sequence[RunKey]) -> None:
         for wid in run.nodes:
             wc = state.workers.get(wid)
             if wc is not None and wc.status != "dead":
-                _send(wc, MsgCancel(run_id=run.run_id, experiment=run.experiment_id))
+                _send(wc, MsgCancel(run_id=run.run_id, experiment=run.experiment_id, attempt=run.attempt))
 
 
 async def cancel_runs_locked(
@@ -1700,7 +1770,7 @@ def stop_runs_locked(
             wc = state.workers.get(wid)
             if wc is not None and wc.status != "dead":
                 _send(wc, MsgCancel(run_id=run.run_id, experiment=run.experiment_id,
-                                    kill_after=STOP_GRACE_SECONDS))
+                                    kill_after=STOP_GRACE_SECONDS, attempt=run.attempt))
         state.broadcast(run.experiment_id, {"type": "job_updated", "run_id": run.run_id, "reason": reason})
         stopping.append(run)
     return stopping
@@ -2192,6 +2262,13 @@ async def _schedule_pass_locked(db: aiosqlite.Connection, state: ManagerState) -
 
     Nothing starts while scheduling is paused, and nothing starts on a paused
     worker.  A job pinned to a paused worker waits for it to be unpaused.
+
+    A sweep's WORKERS and GPU_TYPE narrow the GPUs its jobs may use.  An
+    EXCLUSIVE job starts only on GPUs with no other run, and its GPUs take no
+    other job while it runs.  An exclusive job that does not fit reserves the
+    GPUs that would empty soonest: jobs of lower priority are kept off them,
+    so they drain and it can start.  Jobs of its own priority or higher still
+    use them, so the hardware stays busy.  A pin by hand overrides all of this.
     """
     if state.paused:
         return
@@ -2217,18 +2294,27 @@ async def _schedule_pass_locked(db: aiosqlite.Connection, state: ManagerState) -
     topos = {wc.worker_id: _parse_topo_wire(wc.topo) for wc in connected}
     running: dict[str, int] = {}
     on_worker = {wc.worker_id: 0 for wc in connected}
+    limits = _placement_limits(state, pending)
+    held: set[tuple[str, int]] = set()  # GPUs of running exclusive jobs
     for run in state.runs.values():
         running[run.experiment_id] = running.get(run.experiment_id, 0) + 1
-        for wid in run.nodes:
+        exclusive = limits.get(run.experiment_id, {}).get("exclusive")
+        for wid, gpus in run.nodes.items():
             if wid in on_worker:
                 on_worker[wid] += 1
+            if exclusive:
+                held.update((wid, g) for g in gpus)
+    reserved: dict[tuple[str, int], int] = {}  # GPU → priority of the exclusive job waiting for it
 
-    # Occupancy only grows during a pass, so a shape that did not fit never will.
-    no_fit: set[tuple[int, int]] = set()
+    # Occupancy, held GPUs and reservations only grow during a pass, so a job
+    # that did not fit never will, nor will another like it.
+    no_fit: set[tuple[Any, ...]] = set()
     for job in pending:
         cap = caps.get(job.experiment_id, 0)
         if cap and running.get(job.experiment_id, 0) >= cap:
             continue
+        lim = limits.get(job.experiment_id, {})
+        exclusive = bool(lim.get("exclusive")) and job.gpus_per_run > 0
         pin = state.pins.get((job.experiment_id, job.run_id))
         if pin is not None and pin.worker_id in state.paused_workers:
             continue
@@ -2240,20 +2326,118 @@ async def _schedule_pass_locked(db: aiosqlite.Connection, state: ManagerState) -
             if not await _dispatch_locked(state, job, placements):
                 continue
             del state.pins[(job.experiment_id, job.run_id)]
-            _book(placements, occupancy, on_worker)
+            _book(placements, occupancy, on_worker, held if exclusive else None)
             running[job.experiment_id] = running.get(job.experiment_id, 0) + 1
             continue
-        shape = (job.gpus_per_run, job.nodes_per_run)
-        if shape in no_fit:
+        kind = (job.gpus_per_run, job.nodes_per_run,
+                job.experiment_id if lim else None, job.priority if reserved else None)
+        if kind not in no_fit:
+            pools = _job_pools(job, lim, connected, occupancy, held, reserved, exclusive=exclusive)
+            placements = _place(job, connected, occupancy, on_worker, topos, state.placement, pools=pools)
+            if placements is not None:
+                if await _dispatch_locked(state, job, placements):
+                    _book(placements, occupancy, on_worker, held if exclusive else None)
+                    running[job.experiment_id] = running.get(job.experiment_id, 0) + 1
+                continue
+            no_fit.add(kind)
+        if exclusive:
+            _reserve(job, lim, connected, occupancy, topos, reserved)
+
+
+def _placement_limits(state: ManagerState, pending: Sequence[SchedulableJob]) -> dict[str, dict[str, Any]]:
+    """Each experiment's WORKERS, GPU_TYPE and EXCLUSIVE, by experiment id (those that set any)."""
+    keys = ("run_on", "gpu_type", "exclusive")
+    out: dict[str, dict[str, Any]] = {}
+    for eid, controls in state.controls.items():
+        lim = {k: controls[k] for k in keys if controls.get(k)}
+        if lim:
+            out[eid] = lim
+    # state.controls has only running and paused experiments; a completed one's retries come here.
+    for job in pending:
+        if job.experiment_id in out or not job.controls:
             continue
-        placements = _place(job, connected, occupancy, on_worker, topos, state.placement)
-        if placements is None:
-            no_fit.add(shape)
+        try:
+            controls = json.loads(job.controls)
+        except ValueError:
             continue
-        if not await _dispatch_locked(state, job, placements):
+        lim = {k: controls[k] for k in keys if isinstance(controls, dict) and controls.get(k)}
+        if lim:
+            out[job.experiment_id] = lim
+    return out
+
+
+def _allowed_gpus(wc: WorkerConn, lim: dict[str, Any]) -> list[int] | None:
+    """The pool GPUs of *wc* that WORKERS and GPU_TYPE (*lim*) allow, or None if WORKERS leaves out *wc*."""
+    gpus = wc.usable_gpus
+    run_on = lim.get("run_on")
+    if run_on:
+        allowed = run_on_gpus(run_on, wc.worker_id, wc.host, gpus)
+        if allowed is None:
+            return None
+        gpus = allowed
+    gpu_type = str(lim.get("gpu_type") or "").lower()
+    if gpu_type:
+        gpus = [g for g in gpus if gpu_type in str(wc.gpu_stats.get(g, {}).get("name", "")).lower()]
+    return gpus
+
+
+def _job_pools(
+    job: SchedulableJob,
+    lim: dict[str, Any],
+    workers: list[WorkerConn],
+    occupancy: dict[str, dict[int, int]],
+    held: set[tuple[str, int]],
+    reserved: dict[tuple[str, int], int],
+    *,
+    exclusive: bool,
+) -> dict[str, list[int]] | None:
+    """The GPUs *job* may take on each worker it may use, or None when nothing narrows them."""
+    if not lim and not held and not reserved:
+        return None
+    pools: dict[str, list[int]] = {}
+    for wc in workers:
+        gpus = _allowed_gpus(wc, lim)
+        if gpus is None:
             continue
-        _book(placements, occupancy, on_worker)
-        running[job.experiment_id] = running.get(job.experiment_id, 0) + 1
+        wid = wc.worker_id
+        pools[wid] = [g for g in gpus
+                      if (wid, g) not in held and reserved.get((wid, g), job.priority) <= job.priority
+                      and not (exclusive and occupancy[wid][g])]
+    return pools
+
+
+def _reserve(
+    job: SchedulableJob,
+    lim: dict[str, Any],
+    workers: list[WorkerConn],
+    occupancy: dict[str, dict[int, int]],
+    topos: dict[str, dict[tuple[int, int], int]],
+    reserved: dict[tuple[str, int], int],
+) -> None:
+    """Hold back, from jobs of lower priority, the GPUs an exclusive *job* would get soonest.
+
+    On each worker it may use, the job's GPU count of its least busy GPUs not
+    yet reserved; then the workers whose GPUs hold the fewest runs, one per node.
+    """
+    n = job.gpus_per_run
+    offers: list[tuple[int, WorkerConn, list[int]]] = []
+    for wc in workers:
+        gpus = _allowed_gpus(wc, lim)
+        if gpus is None:
+            continue
+        occ = occupancy[wc.worker_id]
+        free = sorted((g for g in gpus if (wc.worker_id, g) not in reserved), key=lambda g: occ[g])
+        if len(free) < n:
+            continue
+        level = occ[free[n - 1]]
+        group = closest_gpu_group(free[:n] + [g for g in free[n:] if occ[g] == level], n, topos[wc.worker_id])
+        offers.append((sum(occ[g] for g in group), wc, group))
+    if len(offers) < max(1, job.nodes_per_run):
+        return
+    offers.sort(key=lambda o: o[0])
+    for _, wc, group in offers[:max(1, job.nodes_per_run)]:
+        for g in group:
+            reserved[(wc.worker_id, g)] = job.priority
 
 
 def _pinned_placement(
@@ -2275,12 +2459,18 @@ def _book(
     placements: list[tuple[WorkerConn, list[int]]],
     occupancy: dict[str, dict[int, int]],
     on_worker: dict[str, int],
+    held: set[tuple[str, int]] | None = None,
 ) -> None:
-    """Count a dispatched job's *placements* in the pass's occupancy tallies."""
+    """Count a dispatched job's *placements* in the pass's occupancy tallies.
+
+    *held* is given for an exclusive job: its GPUs take no other job.
+    """
     for wc, gpus in placements:
         on_worker[wc.worker_id] += 1
         for g in gpus:
             occupancy[wc.worker_id][g] += 1
+            if held is not None:
+                held.add((wc.worker_id, g))
 
 
 def _place(
@@ -2290,19 +2480,25 @@ def _place(
     on_worker: dict[str, int],
     topos: dict[str, dict[tuple[int, int], int]],
     placement: Placement,
+    *,
+    pools: dict[str, list[int]] | None = None,
 ) -> list[tuple[WorkerConn, list[int]]] | None:
     """Choose a worker and GPUs for each node of *job*, or ``None`` if it does not fit.
 
     Each worker offers its best GPU group.  The offers are ranked by how busy
     their GPUs are, then by how busy the whole worker is.  "spread" takes the
-    least busy and "pack" the busiest.  Ties keep connection order.
+    least busy and "pack" the busiest.  Ties keep connection order.  With
+    *pools*, only the workers in it are used, and only the GPUs it lists.
     """
     spread = placement == "spread"
     offers: list[tuple[tuple[int, float], WorkerConn, list[int]]] = []
     for wc in workers:
+        if pools is not None and wc.worker_id not in pools:
+            continue
         occ = occupancy[wc.worker_id]
         gpus = _find_gpu_group(wc, job.gpus_per_run, topos[wc.worker_id],
-                               occupancy=occ, spread=spread)
+                               occupancy=occ, spread=spread,
+                               pool=pools[wc.worker_id] if pools is not None else None)
         if gpus is None:
             continue
         gpu_load = max((occ[g] for g in gpus), default=0)
@@ -2395,18 +2591,20 @@ def _find_gpu_group(
     *,
     occupancy: dict[int, int],
     spread: bool,
+    pool: list[int] | None = None,
 ) -> list[int] | None:
     """Find *gpus_needed* GPUs on *wc* with room for another job, or ``None``.
 
     Per-GPU packing is bounded by the worker's ``max_jobs_per_gpu`` (0 =
     unlimited).  Takes the least busy GPUs when *spread*, otherwise the
     busiest, and among GPUs equally suitable prefers topologically close ones.
-    CPU-only jobs (``gpus_needed == 0``) get ``[]``.
+    CPU-only jobs (``gpus_needed == 0``) get ``[]``.  *pool* narrows the
+    GPUs to choose from (default: the worker's usable GPUs).
     """
     if gpus_needed == 0:
         return []
     cap = wc.max_jobs_per_gpu
-    free = [g for g in wc.usable_gpus if cap <= 0 or occupancy[g] < cap]
+    free = [g for g in (wc.usable_gpus if pool is None else pool) if cap <= 0 or occupancy[g] < cap]
     if len(free) < gpus_needed:
         return None
     # Sorting is stable, so GPUs at the same load stay in device order.
@@ -2420,6 +2618,52 @@ def _find_gpu_group(
 # ===============================================================================
 # Artifact sync and SSH reverse tunnels
 # ===============================================================================
+
+
+@contextlib.contextmanager
+def _private_ssh_agent(ssh_key: str) -> Iterator[str]:
+    """Run an ssh-agent holding only *ssh_key*; yield its socket path.
+
+    parsync has no option for an identity file.  It does try the agent first,
+    so this is how a worker's ``ssh_key`` reaches it.  The user's own ssh
+    config and agent are left alone.  The agent is stopped on exit.
+    """
+    if shutil.which("ssh-agent") is None or shutil.which("ssh-add") is None:
+        raise RuntimeError("ssh-agent and ssh-add are needed to sync with ssh_key")
+    tmp = tempfile.mkdtemp(prefix="mlsweep-agent-")
+    sock = os.path.join(tmp, "agent.sock")
+    agent = subprocess.Popen(
+        ["ssh-agent", "-D", "-a", sock],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while not os.path.exists(sock):
+            if agent.poll() is not None or time.monotonic() > deadline:
+                raise RuntimeError("ssh-agent did not start")
+            time.sleep(0.02)
+        added = subprocess.run(
+            ["ssh-add", "-q", os.path.expanduser(ssh_key)],
+            stdin=subprocess.DEVNULL, capture_output=True,
+            env={**os.environ, "SSH_AUTH_SOCK": sock, "SSH_ASKPASS_REQUIRE": "never"},
+            timeout=10,
+        )
+        if added.returncode != 0:
+            raise RuntimeError(
+                f"ssh-add {ssh_key} failed: {added.stderr.decode(errors='replace').strip()}")
+        yield sock
+    finally:
+        agent.terminate()
+        try:
+            agent.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            agent.kill()
+            agent.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# The files a run writes at the top of its scratch dir, beside artifacts/.
+_RUN_FILES = ("metrics.jsonl", "training.log")
 
 
 def _rsync_sync(
@@ -2444,29 +2688,48 @@ def _rsync_sync(
             except OSError as e:
                 ok = False
                 print(f"  {_YELLOW}WARN{_RESET}  parsync failed for {run_id}: {e}")
-        for fname in ("metrics.jsonl", "training.log"):
+        for fname in _RUN_FILES:
             src_f = os.path.join(remote_scratch, fname)
             dst_f = os.path.join(local_run_dir, fname)
-            if src_f != dst_f and os.path.isfile(src_f):
-                try:
+            if src_f == dst_f:
+                continue
+            try:
+                if os.path.isfile(src_f):
                     shutil.copy2(src_f, dst_f)
-                except OSError as e:
-                    ok = False
-                    print(f"  {_YELLOW}WARN{_RESET}  copy {fname} failed for {run_id}: {e}")
+                elif os.path.exists(dst_f):
+                    os.remove(dst_f)  # an earlier attempt's
+            except OSError as e:
+                ok = False
+                print(f"  {_YELLOW}WARN{_RESET}  copy {fname} failed for {run_id}: {e}")
     else:
+        # parsync never deletes, so drop the run's own files first.  Otherwise
+        # an attempt that never wrote one would leave an earlier attempt's in
+        # place.  The worker holds the current copies.  (Never when both paths
+        # are the same, as with an ssh alias for this machine.)
+        if os.path.realpath(local_run_dir) != os.path.realpath(remote_scratch):
+            for fname in _RUN_FILES:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(os.path.join(local_run_dir, fname))
         env = os.environ.copy()
         if password:
             env["PARSYNC_SSH_PASSWORD"] = password
-        result = subprocess.run(
-            [
-                parsync_bin(),
-                "-rlu",
-                f"{worker_host}:{remote_scratch}/",
-                f"{local_run_dir}/",
-            ],
-            capture_output=True,
-            env=env,
-        )
+        with contextlib.ExitStack() as stack:
+            if ssh_key:
+                try:
+                    env["SSH_AUTH_SOCK"] = stack.enter_context(_private_ssh_agent(ssh_key))
+                except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+                    print(f"  {_YELLOW}WARN{_RESET}  parsync failed for {run_id}: {e}")
+                    return False
+            result = subprocess.run(
+                [
+                    parsync_bin(),
+                    "-rlu",
+                    f"{worker_host}:{remote_scratch}/",
+                    f"{local_run_dir}/",
+                ],
+                capture_output=True,
+                env=env,
+            )
         if result.returncode != 0:
             ok = False
             print(

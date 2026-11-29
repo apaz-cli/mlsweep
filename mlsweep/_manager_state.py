@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
@@ -53,7 +54,10 @@ class InFlightRun:
     nodes: dict[str, list[int]] = field(default_factory=dict)  # worker_id → GPU ids
     log_end: int = 0  # training.log is stored up to this byte offset
     replay_requested: bool = False
-    sync_inflight: bool = False  # an artifact rsync for a mid-run sync is running
+    syncs_pending: set[str] = field(default_factory=set)  # workers whose mid-run sync is running
+    # Workers whose result for this run is being handled.  A worker re-sends an
+    # unacknowledged result in its next hello, which can arrive mid-handling.
+    results_pending: set[str] = field(default_factory=set)
     last_progress: float = 0.0  # epoch seconds of the last log/metric/start event
     last_step: int | None = None  # newest metric step this session
     last_step_time: float = 0.0  # epoch seconds when last_step first arrived here
@@ -62,6 +66,9 @@ class InFlightRun:
     first_step: int | None = None  # first metric step this session, and when it arrived
     first_step_time: float = 0.0
     metric_seen: bool = False  # it logged its sweep's METRIC_CHECK metric this session
+    # (step, json) rows of the primary's metrics.jsonl, read after its result's sync
+    # succeeded; they fill in steps the live stream missed when the run is packed.
+    synced_metrics: list[tuple[int, str]] = field(default_factory=list)
     # Set when the manager is stopping the run (pruned, timed out): the status and
     # reason its job gets once the worker's result arrives, and when the stop began.
     ending: tuple[JobStatus, str] | None = None
@@ -236,12 +243,29 @@ class ManagerState:
         self.prune: dict[str, Any] = {}  # experiment id → PruneTracker
         self.subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
         self.lock: asyncio.Lock = asyncio.Lock()
+        # One lock per run output dir, held around each sync into it and the reads
+        # after it.  See ``sync_lock``.
+        self._sync_locks: weakref.WeakValueDictionary[RunKey, asyncio.Lock] = (
+            weakref.WeakValueDictionary())
         self.schedule_event: asyncio.Event = asyncio.Event()
         self.shutdown_event: asyncio.Event = asyncio.Event()
 
     def request_schedule(self) -> None:
         """Ask the scheduler task for a pass.  Safe to call from anywhere, any time."""
         self.schedule_event.set()
+
+    def sync_lock(self, key: RunKey) -> asyncio.Lock:
+        """The lock for syncs into run *key*'s output dir.
+
+        A sync first deletes the run's metrics.jsonl and training.log there, so
+        two at once could delete what the other just copied.  It is keyed by run,
+        not by attempt, because every attempt syncs into the same dir.  It lasts
+        while anyone holds it.
+        """
+        lock = self._sync_locks.get(key)
+        if lock is None:
+            lock = self._sync_locks[key] = asyncio.Lock()
+        return lock
 
     # ── In-flight helpers ─────────────────────────────────────────────────
 

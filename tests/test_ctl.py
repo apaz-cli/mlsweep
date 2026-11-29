@@ -749,6 +749,30 @@ def test_a_running_runs_total_steps_reaches_the_jobs_listing(manager_with_worker
     assert 0 < job["eta_seconds"] < 95 * 0.2 * 3  # 95 steps left at about 0.2 s each
 
 
+def test_the_metric_event_carries_total_steps_and_the_estimate(manager_with_worker):
+    import asyncio
+
+    import aiohttp
+
+    _, url = manager_with_worker
+    _mk_exp(url, "eta_ws")
+
+    async def first_timed_metric():
+        async with aiohttp.ClientSession() as http:
+            ws = await http.ws_connect(url.replace("http://", "ws://") + f"/ws/experiments/eta_ws?token={_TOKEN}")
+            _api_post(url, _TOKEN, "/api/jobs", {"run_id": "r1", "experiment_id": "eta_ws", "gpus_per_run": 0,
+                                                 "command": [sys.executable, "-c", _COUNTS_DOWN]})
+            async with asyncio.timeout(60):
+                while True:
+                    evt = await ws.receive_json()
+                    if evt.get("type") == "metric" and evt.get("eta_seconds") is not None:
+                        return evt
+
+    evt = asyncio.run(first_timed_metric())
+    assert evt["total_steps"] == 100
+    assert 0 < evt["eta_seconds"] < 100 * 0.2 * 3
+
+
 _QUIET = """
 import sys, time
 from mlsweep.logger import MLSweepLogger
@@ -995,6 +1019,81 @@ def test_logs_no_log_exits_nonzero(manager_server, capsys):
     with pytest.raises(SystemExit):
         ctl.logs_cmd(_base(url, server) + ["r1", "--experiment", "e"])
     assert "No log found" in capsys.readouterr().out
+
+
+def test_find_runs_falls_back_to_listing_for_an_older_manager():
+    import http.server
+
+    seen = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen.append(self.path)
+            if self.path == "/api/experiments?campaign=alpha":
+                body = [{"experiment_id": "e_one"}, {"experiment_id": "e_two"}]
+            elif self.path == "/api/experiments/e_one/jobs?campaign=alpha":
+                body = [{"run_id": "other", "experiment_id": "e_one"}]
+            elif self.path == "/api/experiments/e_two/jobs?campaign=alpha":
+                body = [{"run_id": "wanted", "experiment_id": "e_two"}]
+            else:
+                return self._send(404, {"error": "not found"})
+            self._send(200, body)
+
+        def _send(self, status, body):
+            data = json.dumps(body).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        found = run_sweep.manager_find_runs(url, "token", "wanted", campaign="alpha")
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert found == [{"run_id": "wanted", "experiment_id": "e_two"}]
+    assert any("/api/experiments/e_one/jobs" in path for path in seen)
+
+
+def test_logs_resolves_a_unique_run_name(manager_server, capsys):
+    server, url = manager_server
+    _mk_exp(url, "e_one")
+    _mk_exp(url, "e_two")
+    _mk_job(url, "e_two", "r_unique")
+    with pytest.raises(SystemExit):
+        ctl.logs_cmd(_base(url, server) + ["r_unique"])
+    # Reaching the log lookup means the run name found its experiment.
+    assert "No log found for r_unique in e_two" in capsys.readouterr().out
+
+
+def test_logs_asks_for_the_experiment_when_a_run_name_repeats(manager_server, capsys):
+    server, url = manager_server
+    for eid in ("e_one", "e_two"):
+        _mk_exp(url, eid)
+        _mk_job(url, eid, "r_same")
+    with pytest.raises(SystemExit) as exc:
+        ctl.logs_cmd(_base(url, server) + ["r_same"])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "run r_same is in 2 experiments" in out
+    assert "e_one" in out and "e_two" in out and "Give EXP RUN" in out
+
+
+def test_logs_unknown_run_name_names_the_search_scope(manager_server, capsys):
+    server, url = manager_server
+    _mk_exp(url, "e")
+    with pytest.raises(SystemExit) as exc:
+        ctl.logs_cmd(_base(url, server) + ["nope"])
+    assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert "No run nope in campaign test" in out and "--all-campaigns" in out
 
 
 def test_status_json(manager_server, capsys):

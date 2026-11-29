@@ -518,6 +518,16 @@ function fmtElapsed(s, empty = "—") {
   return `${sec}s`;
 }
 
+// A rough time left, for an estimate: "<1m", "18m", "2h05m".  Minutes are
+// rounded up, so a countdown reaches "<1m" only in its last minute.
+function fmtEta(s) {
+  if (s == null) return "—";
+  if (s < 60) return "<1m";
+  const m = Math.ceil(s / 60);
+  if (m < 60) return `${m}m`;
+  return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
+}
+
 // A run's display name: its label, or its run ID if it has none.
 function runDisplayName(j) {
   return j.label || j.run_id;

@@ -320,6 +320,29 @@ def test_insert_job(manager_server):
     assert data["status"] == "pending"
 
 
+def test_find_runs_searches_every_status_and_campaign(manager_server):
+    _, url = manager_server
+    for eid, campaign in (("e_run_a", "alpha"), ("e_run_b", "beta")):
+        _api_post(url, _TOKEN, "/api/experiments", {"campaign": campaign, "experiment_id": eid})
+        _api_post(url, _TOKEN, "/api/jobs", {
+            "run_id": "shared", "experiment_id": eid, "command": ["echo"],
+        })
+    _api_put(url, _TOKEN, "/api/jobs/shared/status", {
+        "experiment_id": "e_run_b", "status": "done", "exit_code": 0,
+    })
+
+    # Run IDs repeat across experiments, so the lookup names every holder, including
+    # a finished one (the default pending filter does not apply with run_id).
+    both = _api_get(url, _TOKEN, "/api/runs?run_id=shared")
+    assert {j["experiment_id"] for j in both} == {"e_run_a", "e_run_b"}
+
+    alpha = _api_get(url, _TOKEN, "/api/runs?run_id=shared&campaign=alpha")
+    assert [j["experiment_id"] for j in alpha] == ["e_run_a"]
+    one = _api_get(url, _TOKEN, "/api/runs?run_id=shared&experiment_id=e_run_b")
+    assert [j["experiment_id"] for j in one] == ["e_run_b"]
+    assert _api_get(url, _TOKEN, "/api/runs?run_id=missing") == []
+
+
 def test_insert_jobs_bulk(manager_server):
     _, url = manager_server
     _api_post(url, _TOKEN, "/api/experiments", {"campaign": "test", "experiment_id": "e_bulk"})

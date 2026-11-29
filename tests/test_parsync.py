@@ -134,13 +134,18 @@ def ssh_localhost(tmp_path_factory: pytest.TempPathFactory):
         f"    StrictHostKeyChecking no\n"
         f"    UserKnownHostsFile /dev/null\n"
         f"    BatchMode yes\n"
+        # Same server, but no IdentityFile: only a key handed over some other
+        # way (the worker's ssh_key) can log in.
+        f"Host nokey.localhost\n"
+        f"    HostName 127.0.0.1\n"
+        f"    Port {port}\n"
     )
     (ssh_dir / "known_hosts").write_text("")  # avoid warnings
 
     old_home = os.environ.get("HOME")
     os.environ["HOME"] = str(tmp)
 
-    yield
+    yield key_path
 
     # Teardown
     os.environ["HOME"] = old_home or ""
@@ -219,3 +224,19 @@ def test_parsync_skips_existing_files(tmp_path: Path, ssh_localhost: None) -> No
         timeout=30,
     )
     assert (dst / "a.txt").read_text() == "existing"
+
+
+def test_rsync_sync_logs_in_with_the_workers_ssh_key(tmp_path: Path, ssh_localhost: Path) -> None:
+    """parsync has no identity-file flag, so the worker's ssh_key must still reach it."""
+    from mlsweep._manager_workers import _rsync_sync
+
+    fetch_parsync()
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "metrics.jsonl").write_text("{}\n")
+    host = f"{getpass.getuser()}@nokey.localhost"
+    # The server only accepts the fixture's fresh key, so no agent the user
+    # already runs can log in here.
+    assert not _rsync_sync(host, str(src), str(tmp_path / "without"), "r")
+    assert _rsync_sync(host, str(src), str(tmp_path / "with"), "r", ssh_key=str(ssh_localhost))
+    assert (tmp_path / "with" / "metrics.jsonl").read_text() == "{}\n"

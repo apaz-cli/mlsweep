@@ -15,10 +15,14 @@ But first, let's install it, and add the logging.
 Install mlsweep on the machine that will run the manager:
 
 ```sh
+uv tool install 'mlsweep[all]'
+# or
 pip install 'mlsweep[all]'
 ```
 
 That's it. Remote workers get mlsweep bootstrapped automatically over SSH, no install needed.
+
+`uv tool install` (or pipx) puts the `mlsweep` commands in their own environment, apart from your project's. Sweep files still load in your project's Python. mlsweep uses the active virtualenv, or else the nearest `.venv` above the sweep file, so a sweep file can import numpy or your own modules. To import `mlsweep.logger` in your own code, add mlsweep to the project as well (`uv add mlsweep` or `pip install mlsweep`).
 
 You don't need to run the manager, client, or worker on separate machines. By default they all run on the same machine. The single `mlsweep` command gives you all of them (`mlsweep manager` / `mlsweep run` / `mlsweep worker`), and the individual `mlsweep_manager` / `mlsweep_run` / `mlsweep_worker` binaries still work.
 
@@ -40,7 +44,7 @@ with MLSweepLogger() as logger:
             logger.sync()
 ```
 
-`MLSweepLogger` is only active when your script is launched by a worker. It checks for `MLSWEEP_WORKER_SOCKET`, which the worker sets. Run your script directly and it's a no-op. The worker always has mlsweep available (bootstrapped or from your venv), so the logger just works.
+`MLSweepLogger` is only active when your script is launched by a worker. It checks for `MLSWEEP_WORKER_SOCKET`, which the worker sets. Run your script directly and it's a no-op, though the import still needs mlsweep installed in your project. Runs launched by a worker can always import it. If your project's `.venv` doesn't have mlsweep, the worker adds its own copy to the end of `PYTHONPATH`.
 
 If your script doesn't use the logger at all that's fine too, mlsweep still dispatches the job and captures stdout/stderr to `training.log`. You just won't get metrics plots.
 
@@ -162,7 +166,7 @@ mlsweep status                                       # manager / token / GPUs / 
 mlsweep watch EXP_ID                                 # live terminal status
 mlsweep ls                                           # experiments grouped by status (`mlsweep ls EXP_ID` lists runs, --all lifts the cap of 20 settled)
 mlsweep ls --finished-since 2h                       # runs that finished lately, across the campaign
-mlsweep logs RUN_ID --experiment EXP_ID              # tail a run's training.log
+mlsweep logs RUN_ID                                  # tail a run's training.log (add --experiment EXP_ID if the name repeats)
 mlsweep metrics --experiment EXP_ID --keys REGEX     # runs' logged metrics (--last, --agg, --step, --x/--at, --pivot, --json, --csv)
 mlsweep best --experiment EXP_ID                     # top runs by metric (--group-by DIM, --table D1,D2)
 mlsweep fetch --experiment EXP_ID --wait             # block until done, then leaderboard + download
@@ -277,7 +281,7 @@ mlsweep manager / run / worker / lint / gen_makefile
 # monitor
 mlsweep watch EXP_ID                 mlsweep fetch --experiment EXP_ID
 mlsweep best  --experiment EXP_ID    mlsweep ls [EXP_ID]
-mlsweep logs RUN_ID --experiment EXP_ID    mlsweep status
+mlsweep logs EXP_ID RUN_ID           mlsweep status
 
 # control
 mlsweep cancel EXP --running         mlsweep retry EXP --failed

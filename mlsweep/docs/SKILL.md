@@ -97,6 +97,7 @@ These declare `OPTIMIZE = {"method": "bayes", "metric": ..., "goal": ..., "budge
 mlsweep run sweeps/my_sweep.py --validate       # list all combos, no submission
 mlsweep run sweeps/my_sweep.py                  # submit (--note TEXT, --max-concurrent N, --experiment NAME)
 mlsweep run sweeps/my_sweep.py --stream         # submit + live status, stays attached
+mlsweep run sweeps/timing.py --on localhost=0 --exclusive --priority 10   # only that GPU, alone (WORKERS, GPU_TYPE, EXCLUSIVE)
 
 # monitor
 mlsweep status                                  # manager, token and workers (its GPU list is this machine's)
@@ -108,7 +109,7 @@ mlsweep wait <id> --until started --timeout 600 # smoke test: every run has logg
 mlsweep wait --until any-done --since <cursor> --json  # every run that finishes in the campaign
 mlsweep watch <id>                              # live terminal status
 mlsweep watch <id> --events                     # one JSON event per line (alias: --json)
-mlsweep logs <id> <run_id>                      # tail a run's training.log
+mlsweep logs <id> <run_id>                      # tail a run's training.log (a unique <run_id> works alone)
 
 # results
 mlsweep best --experiment <id>                  # top runs by metric (--group-by DIM, --table D1,D2, --json)

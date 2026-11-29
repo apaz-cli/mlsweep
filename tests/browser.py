@@ -3,6 +3,11 @@
 Speaks the Chrome DevTools Protocol over the stdlib WebSocket client in
 ``mlsweep.run_sweep``, so the tests need no extra packages.  ``find_chromium``
 returns None when no browser is installed; callers skip in that case.
+
+With ``$MLSWEEP_JS_COVERAGE`` set to a directory, each browser records V8's
+precise coverage of the dashboard's JavaScript and writes it there before
+every ``goto`` and on ``close``, since a page's scripts are gone once it
+navigates.  ``tests/js_coverage.py`` merges the files into a report.
 """
 
 import itertools
@@ -32,10 +37,17 @@ def find_chromium():
     return None
 
 
-class Browser:
-    """One headless browser with one page, driven synchronously."""
+_coverage_seq = itertools.count()
 
-    def __init__(self, binary):
+
+class Browser:
+    """One headless browser with one page, driven synchronously.
+
+    *coverage_dir* (default ``$MLSWEEP_JS_COVERAGE``) turns on JS coverage.
+    """
+
+    def __init__(self, binary, coverage_dir=None):
+        self._coverage_dir = coverage_dir or os.environ.get("MLSWEEP_JS_COVERAGE") or None
         self._profile = tempfile.mkdtemp(prefix="mlsweep-chrome-")
         port = _find_free_port()
         self._proc = subprocess.Popen(
@@ -63,6 +75,25 @@ class Browser:
         self._ids = itertools.count(1)
         self.call("Page.enable")
         self.call("Runtime.enable")
+        if self._coverage_dir:
+            self.call("Profiler.enable")
+            self.call("Profiler.startPreciseCoverage", callCount=True, detailed=True)
+
+    def save_coverage(self):
+        """Write the coverage since the last save (V8 resets its counts on each take)."""
+        if not self._coverage_dir:
+            return
+        try:
+            scripts = self.call("Profiler.takePreciseCoverage")["result"]
+        except RuntimeError:
+            return
+        scripts = [s for s in scripts if s["url"].startswith("http")]
+        if not scripts:
+            return
+        os.makedirs(self._coverage_dir, exist_ok=True)
+        path = os.path.join(self._coverage_dir, f"{os.getpid()}-{next(_coverage_seq)}.json")
+        with open(path, "w") as f:
+            json.dump(scripts, f)
 
     def call(self, method, **params):
         """Send one CDP command and return its result (events are skipped)."""
@@ -114,11 +145,16 @@ class Browser:
             self.eval("window.__mlsweepOldPage = true")
         except RuntimeError:
             pass
+        self.save_coverage()
         self.call("Page.navigate", url=url)
         self.wait_for(f"!window.__mlsweepOldPage && location.href.startsWith({json.dumps(url.split('?')[0])}) "
                       "&& document.readyState === 'complete'")
 
     def close(self):
+        try:
+            self.save_coverage()
+        except Exception:
+            pass
         try:
             self._ws.close()
         except Exception:

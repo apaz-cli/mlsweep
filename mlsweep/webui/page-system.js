@@ -346,16 +346,39 @@ function elapsedSince(iso) {
   return fmtElapsed(s);
 }
 
+// "18m left", or "" without an estimate (the script never set total_steps).
+function etaText(r) {
+  return r.eta_seconds != null ? `~${fmtEta(r.eta_seconds)} left` : "";
+}
+
+// When a busy GPU frees up: the latest of its runs' estimates, once every run
+// has one.  Empty when none has an estimate, so scripts that never set
+// total_steps add no noise.
+function gpuFreeHtml(runs) {
+  const etas = runs.map(r => r.eta_seconds).filter(e => e != null);
+  if (!etas.length) return "";
+  const missing = runs.length - etas.length;
+  if (missing) {
+    return `<div class="gt-free unknown" title="${missing} of its runs ha${missing === 1 ? "s" : "ve"} no estimate: the script did not pass total_steps= to MLSweepLogger">free time unknown</div>`;
+  }
+  return `<div class="gt-free" title="When its last run ends, at each run's average pace so far">free in ~${fmtEta(Math.max(...etas))}</div>`;
+}
+
 function runChip(w, r) {
   const j = jobOf(r.experiment_id, r.run_id);
   const name = j ? runNameHtml(j) : escHtml(r.run_id);
   const live = w.status === "connected";
+  const eta = etaText(r);
+  const pct = r.total_steps && r.last_step != null ? Math.min(100, Math.max(0, 100 * r.last_step / r.total_steps)) : null;
+  const progress = r.last_step != null && r.total_steps != null
+    ? `\nStep ${r.last_step.toLocaleString()} of ${r.total_steps.toLocaleString()}` : "";
   return `<div class="run-chip${j?.status === "dispatched" ? " starting" : ""}" data-act="" ${live ? 'draggable="true"' : ""}
       data-exp="${escHtml(r.experiment_id)}" data-run="${escHtml(r.run_id)}"
-      title="${escHtml(r.run_id)} · ${escHtml(r.experiment_id)}${live ? "\nDrag onto another GPU to restart it there" : ""}">
+      title="${escHtml(r.run_id)} · ${escHtml(r.experiment_id)}${progress}${live ? "\nDrag onto another GPU to restart it there" : ""}">
     <span class="rc-name">${name}</span>
-    <span class="rc-meta">${escHtml(r.experiment_id)}${j?.start_time ? " · " + elapsedSince(j.start_time) : j?.status === "dispatched" ? " · starting" : ""}</span>
+    <span class="rc-meta">${escHtml(r.experiment_id)}${j?.start_time ? " · " + elapsedSince(j.start_time) : j?.status === "dispatched" ? " · starting" : ""}${eta ? ` · <span class="rc-eta">${eta}</span>` : ""}</span>
     <button class="rc-menu btn-menu" aria-haspopup="true" title="Its pages, requeue or cancel (drag the chip to move it)" ${act("toggleChipMenu", w.worker_id, r.experiment_id, r.run_id)}>⋯</button>
+    ${pct != null ? `<span class="rc-prog"><i style="width:${pct.toFixed(1)}%"></i></span>` : ""}
   </div>`;
 }
 
@@ -411,6 +434,7 @@ function gpuTile(w, g) {
       ${pins.map(p => `<div class="run-chip pinned" title="Starts here next">
           <span class="rc-name">${escHtml(p.run_id)}</span><span class="rc-meta">next here</span></div>`).join("")}
       ${!runs.length && !pins.length ? `<div class="gt-empty">${st === "pool" ? "idle" : st === "out" ? "not used" : ""}</div>` : ""}
+      ${runs.length > 1 ? gpuFreeHtml(runs) : ""}
     </div>
   </div>`;
 }

@@ -17,7 +17,7 @@ and, for pairs that don't fit a tree, [`EXCLUDE`](#exclude-predicate-static-filt
 
 ## Sweep File Format
 
-Every sweep file must define `COMMAND` and `OPTIONS`, and may optionally define `EXCLUDE`, `EXTRA_FLAGS`, `GPUS_PER_RUN`, `NODES_PER_RUN`, `SET_DIST_ENV`, `RUN_FROM`, `UPLOAD_EXCLUDE`, `SETUP_COMMAND`, `DESCRIPTION`, and the [run controls](#run-controls) `MAX_RUNTIME`, `PRUNE` and `METRIC_CHECK`:
+Every sweep file must define `COMMAND` and `OPTIONS`, and may optionally define `EXCLUDE`, `EXTRA_FLAGS`, `GPUS_PER_RUN`, `NODES_PER_RUN`, `SET_DIST_ENV`, `RUN_FROM`, `UPLOAD_EXCLUDE`, `SETUP_COMMAND`, `DESCRIPTION`, the [run controls](#run-controls) `MAX_RUNTIME`, `PRUNE` and `METRIC_CHECK`, and the [placement settings](#where-runs-start) `WORKERS`, `GPU_TYPE` and `EXCLUSIVE`:
 
 ```python
 COMMAND = ["python", "train.py"]
@@ -42,8 +42,15 @@ MAX_RUNTIME = "2h"    # stop and fail a run that runs longer
 PRUNE = {"strategy": "asha", "min_steps": 500}  # stop runs that fall behind
 METRIC_CHECK = True   # (default) pause if the first runs never log METRIC
 
+# Optional placement, enforced by the scheduler (see Where Runs Start)
+WORKERS = {"localhost": [0]}  # start runs only on these workers and GPUs
+GPU_TYPE = "5090"     # only on GPUs whose name contains this
+EXCLUSIVE = True      # each run gets its GPUs to itself
+
 def EXCLUDE(combo: dict) -> bool: ...
 ```
+
+A sweep file is ordinary Python, so it can import what your project uses. It loads in your project's interpreter, which is the active virtualenv, or else the nearest `.venv` at or above the sweep file. When neither exists, or it is the environment mlsweep is installed in, the file loads in mlsweep's own Python. The project's Python must be 3.10 or newer. Settings come back to mlsweep as plain values (numpy scalars and arrays become floats, ints and lists), so keep them to str, numbers, bool, None, lists, tuples and dicts.
 
 ### `DESCRIPTION`
 
@@ -556,6 +563,66 @@ METRIC_CHECK = True    # (default) judge by the first 2 finished runs
 METRIC_CHECK = 5       # judge by the first 5
 METRIC_CHECK = False   # don't check
 ```
+
+## Where Runs Start
+
+Three settings limit where the scheduler starts a sweep's runs. Use them to keep
+a sweep on the GPUs you may use on a shared cluster, or to time runs on hardware
+nobody else is using. Like the run controls, they are stored on the experiment,
+apply to grid and Bayesian sweeps, and survive a manager restart. They narrow
+each worker's pool, so a drained or unhealthy GPU stays out of use. A run pinned
+by hand (`mlsweep reschedule --to`, or a drag on the System page) goes where it
+was put regardless.
+
+```python
+WORKERS = "localhost"                         # any pool GPU on this worker
+WORKERS = ["localhost", "aaron@*"]            # on any of these
+WORKERS = {"localhost": [0], "big-box": None} # GPU 0 on localhost, any GPU on big-box
+GPU_TYPE = "5090"                             # GPUs whose name contains "5090" (any case)
+EXCLUSIVE = True                              # no other run on a run's GPUs
+```
+
+A worker name matches a worker's id (`localhost:ephemeral:0`), its host
+(`aaron@95.133.252.99`) or the host without the user (`95.133.252.99`), and may
+use `*` and `?` globs. `mlsweep workers` lists the ids. `GPU_TYPE` is matched
+against the name `nvidia-smi` (or `rocm-smi`) reports, which the System page shows
+on each GPU. A GPU whose stats have not arrived yet does not match. With both settings, a
+run needs a GPU that passes both. A multi-node run applies them on every node.
+If no connected worker has such a GPU, `mlsweep run` warns, and the runs wait
+until one does.
+
+An `EXCLUSIVE` run starts only on GPUs with no other run on them, and no other
+run starts on its GPUs until it ends. That keeps a wall-time measurement clean of
+other mlsweep jobs. It does not see processes mlsweep didn't start.
+
+On a busy worker a GPU may never empty by itself, since the scheduler keeps
+filling it. So an exclusive run that is waiting reserves the GPUs that would
+empty soonest, and the scheduler keeps runs of lower priority off them until
+they drain. Runs of the same priority or higher still use them, so the cluster
+stays busy. To have a timing sweep get its GPUs promptly, give it a higher
+priority (`mlsweep run --priority 10`). At the same priority as the rest of the
+queue, it runs when a GPU happens to empty.
+
+`mlsweep run` takes the same settings as flags, which replace the sweep file's:
+
+```bash
+mlsweep run timing.py --on localhost=0 --exclusive --priority 10
+mlsweep run sweep.py --on localhost --on 'aaron@*=4,5' --gpu-type 5090
+mlsweep run sweep.py --no-exclusive          # ignore EXCLUSIVE = True this once
+```
+
+`mlsweep controls EXP` changes them while the sweep runs. The change applies to
+runs that start from then on.
+
+```bash
+mlsweep controls EXP --on localhost=0,1      # replaces the list; off lets runs start anywhere
+mlsweep controls EXP --gpu-type 4090         # or off
+mlsweep controls EXP --no-exclusive          # or --exclusive
+```
+
+Over HTTP they are the `run_on`, `gpu_type` and `exclusive` fields of
+`PATCH /api/experiments/{id}/controls`. An `--append` that declares any run
+control or placement setting replaces all of them, as for the run controls.
 
 ## Bayesian Mode
 
@@ -1253,7 +1320,7 @@ Your project's code is uploaded with each sweep, but its Python environment is n
 
 Each run gets an environment from the first of:
 
-1. `.venv/` in the run's working directory, then in the worker's `remote_dir`.
+1. `.venv/` in the run's working directory, then in the worker's `remote_dir`. If that venv has no mlsweep, the worker appends its own copy to `PYTHONPATH` so `mlsweep.logger` imports. The venv itself is not changed.
 2. A default env the worker builds from the project's dependency files, the same ones `pip install .` reads:
    - `pyproject.toml` with a `[project]` table
    - `requirements.txt`
