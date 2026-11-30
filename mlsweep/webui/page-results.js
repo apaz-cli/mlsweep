@@ -55,7 +55,9 @@ let _loadSeq        = 0;
 // ── Tab management (from visualize.py verbatim) ───────────────────────────────
 
 function renderTab(name) {
-  if (!DATA) return;
+  const noMetrics = !!DATA && !DATA.metricNames.length;
+  document.getElementById("main").classList.toggle("no-metrics", noMetrics);
+  if (!DATA || noMetrics) return;
   if (name !== "optimization" && !METRIC_CACHE[metric]) return;
   dirtyTabs.delete(name);
   if (name === "curves") buildCurvesChart();
@@ -425,10 +427,25 @@ function runLink(page, hash) {
 }
 
 function renderRunBar() {
-  const bar = document.getElementById("run-bar");
   const r = selectedRun && activeTab === "curves" && DATA ? DATA.runs.find(x => x.hash === selectedRun) : null;
-  bar.style.display = r ? "" : "none";
-  if (!r) { MLStepTimer.tick(); return; }
+  document.getElementById("exp-bar").hidden = !!r;
+  document.getElementById("run-bar-main").hidden = !r;
+  if (r) renderRunSummary(r); else renderExpSummary();
+  MLStepTimer.tick();
+}
+
+// The bar's page buttons: the same entries, order and counts as the View menu.
+function viewButtons(items) {
+  return items.filter(it => it && it.label).map(it => {
+    const count = it.count != null ? `<span class="rb-c">${escHtml(it.count)}</span>` : "";
+    const title = it.title ? ` title="${escHtml(it.title)}"` : "";
+    return it.href && !it.disabled
+      ? `<a class="btn-link" href="${escHtml(MLCampaign.href(it.href))}"${title}>${escHtml(it.label)}${count}</a>`
+      : `<span class="btn-link disabled"${title}>${escHtml(it.label)}${count}</span>`;
+  }).join("");
+}
+
+function renderRunSummary(r) {
   const color = document.getElementById("chart-curves").data?.[_chartRunHashes.indexOf(r.hash)]?.line?.color || "#888";
   const job = JOBS.get(r.hash);
   const pills = orderedComboEntries(r.combo, null).map(([k, v]) =>
@@ -436,17 +453,40 @@ function renderRunBar() {
     + `<span class="rb-k">${escHtml(k)}</span>=${escHtml(v)}</button>`).join("");
   document.getElementById("run-bar-main").innerHTML =
     `<span class="color-swatch" style="background:${escHtml(color)}"></span>`
-    + `<span class="rb-name" title="${escHtml(r.hash)}" ${mlEntityAttrs(DATA.experiment, r.hash, { title: r.name, skip: "results", codeFiles: JOBS.get(r.hash)?.code_files })}>${escHtml(r.name)}</span>`
+    + `<span class="rb-name" title="${escHtml(r.hash)}" ${mlEntityAttrs(DATA.experiment, r.hash, { title: r.name, skip: "results", codeFiles: job?.code_files })}>${escHtml(r.name)}</span>`
     + (job ? `<span${job.reason ? ` title="${escHtml(job.reason)}"` : ""}>${badge(job.status)}</span>` : "")
     + `<span class="rb-pills">${pills}</span>`;
   document.getElementById("run-bar-links").innerHTML =
-    `<a class="btn-link" href="${escHtml(runLink("logs", r.hash))}">Logs</a>`
-    + `<a class="btn-link" href="${escHtml(runLink("files", r.hash))}">Artifacts</a>`
-    + `<a class="btn-link" href="${escHtml(runLink("code", r.hash))}" title="The code this run used">Code</a>`
+    viewButtons(MLViews.runItems(DATA.experiment, r.hash, { skip: "results", codeFiles: job?.code_files }))
     + `<button class="btn-link" title="Hide this run from the charts" ${act("hideRun", r.hash)}>Hide</button>`
     + `<button class="btn-link" title="Clear the highlight (Esc)" ${act("setSelectedRun", null)}>✕</button>`;
-  MLStepTimer.tick();
 }
+
+// No run highlighted: the experiment's status and run counts by status (the
+// name and the chart's status line are fixed elements beside them), and its
+// other pages.
+const COUNT_ORDER = ["running", "dispatched", "pending", "done", "failed", "xfailed", "cancelled", "pruned"];
+function renderExpSummary() {
+  const countsEl = document.getElementById("exp-bar-counts");
+  const hintEl = document.getElementById("exp-bar-hint");
+  const links = document.getElementById("run-bar-links");
+  const expId = LOADED_EXP;
+  if (!expId || !DATA) {
+    countsEl.innerHTML = hintEl.textContent = links.innerHTML = "";
+    return;
+  }
+  const exp = ALL_EXPS.find(e => e.experiment_id === expId);
+  const counts = {};
+  for (const j of JOBS.values()) counts[j.status] = (counts[j.status] || 0) + 1;
+  const statuses = Object.keys(counts).sort((a, b) =>
+    (COUNT_ORDER.indexOf(a) + 1 || 99) - (COUNT_ORDER.indexOf(b) + 1 || 99));
+  countsEl.innerHTML = (exp?.status ? badge(exp.status) : "")
+    + statuses.map(st => badge(st, `${counts[st]} ${st}`)).join("");
+  hintEl.textContent = _chartRunHashes.length && activeTab === "curves" ? "Click a curve to highlight its run" : "";
+  links.innerHTML = viewButtons(MLViews.expItems(expId, { skip: "results" }))
+    + `<a class="btn-link" href="${escHtml(authURL(`/api/experiments/${encodeURIComponent(expId)}/metrics.zip`))}" title="Download all of this experiment's metrics as a zip">Metrics ↓</a>`;
+}
+MLViews.onChange(renderRunBar);
 
 function hiddenNote() {
   return hiddenRuns.size
@@ -925,6 +965,7 @@ let LOADED_EXP = null;  // experiment whose data is shown
 // when it is still listed, else selects *prefer* or the first one.
 function _updateExperimentList(experiments, prefer) {
   ALL_EXPS = experiments;
+  MLViews.setExperiments(experiments);
   MLCampaign.fill(document.getElementById("campaign-sel"), ALL_EXPS);
   const exps = MLCampaign.filter(ALL_EXPS);
   const sel = document.getElementById("experiment-sel");
@@ -942,8 +983,10 @@ function clearExperiment() {
   DATA = null; METRIC_CACHE = {}; LIVE_RUNS = new Set();
   _pendingMetrics = {}; _rafPending = false;
   purgeCharts();
+  document.getElementById("main").classList.remove("no-metrics");
   ["metric-sel", "color-by", "filters"].forEach(id => { document.getElementById(id).innerHTML = ""; });
-  document.getElementById("exp-dl-metrics").style.display = "none";
+  JOBS = new Map(); selectedRun = null;
+  renderRunBar();
   const el = document.getElementById("exp-name");
   el.classList.remove("loading");
   el.textContent = "No experiments in this campaign";
@@ -1231,21 +1274,21 @@ function connectWS(expId, { reconnecting = false } = {}) {
     }
 
     else if (evt.type === "experiment_done" || evt.type === "status_updated") {
-      const el = document.getElementById("exp-name");
-      if (el) el.textContent = expId + (evt.status ? ` (${evt.status})` : " (done)");
+      const exp = ALL_EXPS.find(e => e.experiment_id === expId);
+      if (exp && evt.status) { exp.status = evt.status; renderRunBar(); }
     }
   };
 }
 
 function rememberJobs(jobs) {
   for (const j of jobs) { JOBS.set(j.run_id, j); MLStepTimer.seed(j); }
-  if (selectedRun) renderRunBar();
+  renderRunBar();
 }
 
 function setJobStatus(runId, status) {
   const j = JOBS.get(runId);
   if (j) j.status = status;
-  if (runId === selectedRun) renderRunBar();
+  if (!selectedRun || runId === selectedRun) renderRunBar();
 }
 
 // combo is stored as a JSON string in the DB; parse it.
@@ -1335,10 +1378,6 @@ async function loadExperiment(expId) {
   document.getElementById("nav-files").href = pageHref("files.html", { experiment: expId });
   MLCampaign.linkNav();
 
-  const dlBtn = document.getElementById("exp-dl-metrics");
-  dlBtn.href = authURL(`/api/experiments/${encodeURIComponent(expId)}/metrics.zip`);
-  dlBtn.style.display = "";
-
   expNameEl.classList.add("loading");
   expNameEl.textContent = "Fetching data…";
   hideDescription();
@@ -1351,10 +1390,12 @@ async function loadExperiment(expId) {
   selectedRun = expId === INIT_EXP && !loadExperiment._done ? (INIT_RUN || null) : null;
   loadExperiment._done = true;
   hiddenRuns = new Set(); JOBS = new Map(); MLStepTimer.clear();
+  renderRunBar();
   _flushGen += 1;
   _pendingMetrics = {}; _rafPending = false;
   dirtyTabs.add("curves"); dirtyTabs.add("sensitivity"); dirtyTabs.add("optimization");
   purgeCharts();
+  document.getElementById("main").classList.remove("no-metrics");
 
   try {
     const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}/jobs`);

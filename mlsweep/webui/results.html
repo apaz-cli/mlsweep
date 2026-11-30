@@ -21,17 +21,27 @@ body { display: flex;
 
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 12px; gap: 8px; }
 
+/* Plotly sizes its SVG to the element's border box, so the plot runs 2px past
+   the inside of the border and paints over it; clip it to the border instead. */
+.chart-pane, .opt-scatter-panel, #opt-bestsofar { overflow: hidden; }
+/* An experiment with no metrics yet shows a message where the charts go. */
+#main.no-metrics .chart-pane { display: none !important; }
+#no-metrics { flex: 1; display: none; align-items: center; justify-content: center;
+              border: 1px solid var(--border); border-radius: 6px; background: var(--plot-bg);
+              color: var(--text-muted); font-size: 13px; }
+#main.no-metrics #no-metrics { display: flex; }
 .chart-pane { flex: 1; min-height: 0; border: 1px solid var(--border);
               border-radius: 6px; background: var(--plot-bg); }
 
-h1 { font-size: 13px; font-weight: 700; color: var(--text-strong); }
-/* The experiment's name: hovering it reveals its description, clicking edits it.
-   The dotted underline is the only cue that there is something behind it. */
-.exp-name { font-size: 10px; color: var(--text-muted); word-break: break-all; margin-top: 2px;
+/* The experiment's name, at the left of the bar: hovering it reveals its
+   description, clicking edits it.  The dotted underline is the only cue that
+   there is something behind it. */
+.exp-name { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--text-strong);
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; flex-shrink: 1;
             cursor: pointer; text-decoration: underline dotted var(--border-input);
             text-underline-offset: 2px; }
 .exp-name.has-note { text-decoration-color: var(--text-dim); }
-.exp-name:hover { color: var(--text); }
+.exp-name:hover { color: var(--accent-text); }
 .exp-name:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 .exp-name.loading { cursor: default; text-decoration: none; }
 
@@ -105,11 +115,14 @@ select:focus { outline: none; border-color: var(--accent); }
               color: var(--radio-checked-color); text-shadow: .35px 0 0 currentColor, -.35px 0 0 currentColor; }
 
 #statusbar { display: flex; align-items: center; gap: 8px; }
-#status { font-size: 11px; color: var(--text-muted); }
+#status { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 
 /* Highlighted run (curves tab) */
-#run-bar { display: flex; align-items: center; gap: 10px; padding: 5px 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); min-height: 36px; }
-#run-bar-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; overflow: hidden; }
+/* Always shown, at a fixed height, so the chart below never moves: it names the
+   highlighted run, or summarizes the experiment when none is highlighted. */
+#run-bar { display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); height: 36px; flex-shrink: 0; box-sizing: border-box; }
+#exp-bar, #run-bar-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; overflow: hidden; }
+#exp-bar[hidden], #run-bar-main[hidden] { display: none; }
 .rb-name { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--text-strong); white-space: nowrap; }
 .rb-pills { display: flex; gap: 4px; flex-wrap: nowrap; overflow: hidden; }
 .rb-pill { font-size: 11px; padding: 1px 7px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--radio-bg); color: var(--text); cursor: pointer; white-space: nowrap; font-family: var(--font-mono); }
@@ -117,6 +130,11 @@ select:focus { outline: none; border-color: var(--accent); }
 .rb-pill .rb-k { color: var(--text-dim); }
 .rb-pill:hover .rb-k { color: inherit; }
 #run-bar-links { display: flex; gap: 4px; flex-shrink: 0; }
+.rb-counts { display: flex; gap: 4px; flex-wrap: nowrap; overflow: hidden; }
+.rb-muted { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+.btn-link .rb-c { margin-left: 4px; color: var(--text-dim); }
+.btn-link.disabled { opacity: 0.5; cursor: default; }
+.btn-link.disabled:hover { background: var(--btn-bg); }
 .link-btn { border: 0; background: none; padding: 0; font: inherit; color: var(--accent-text); cursor: pointer; }
 .link-btn:hover { text-decoration: underline; }
 /* "only" on a filter value, shown on hover */
@@ -128,7 +146,7 @@ select:focus { outline: none; border-color: var(--accent); }
 .opt-scatter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; padding: 8px 0 0; }
 .opt-scatter-panel { height: 220px; border: 1px solid var(--border); border-radius: 6px; background: var(--plot-bg); }
 #chart-optimization { display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; background: transparent; border: none; gap: 8px; padding: 0; }
-#opt-minimize-label { font-size: 11px; color: var(--text-label); cursor: pointer; display: none; align-items: center; gap: 4px; }
+#opt-minimize-label { font-size: 11px; color: var(--text-label); cursor: pointer; display: none; align-items: center; gap: 4px; white-space: nowrap; }
 </style>
 <script src="chrome.js"></script>
 <script src="dialog.js"></script>
@@ -145,11 +163,6 @@ select:focus { outline: none; border-color: var(--accent); }
 <!-- Visualization layout (literal copy from visualize.py HTML) -->
 <div id="viz-layout">
 <div id="sidebar">
-  <div>
-    <h1>Sweep Visualizer</h1>
-    <div class="exp-name loading" id="exp-name" tabindex="0">Fetching data…</div>
-  </div>
-
   <div class="section">
     <div class="section-title">Campaign</div>
     <select id="campaign-sel"></select>
@@ -159,7 +172,6 @@ select:focus { outline: none; border-color: var(--accent); }
     <div class="section-title">Experiment</div>
     <div class="row">
       <select id="experiment-sel"></select>
-      <a class="icon-btn" id="exp-dl-metrics" href="#" style="display:none" title="Download all experiment metrics"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6.5" y1="1" x2="6.5" y2="9"/><polyline points="3,6 6.5,9.5 10,6"/><line x1="1.5" y1="12" x2="11.5" y2="12"/></svg></a>
       <button class="icon-btn" id="refresh-experiments" title="Refresh experiment list">&#8635;</button>
     </div>
   </div>
@@ -197,17 +209,23 @@ select:focus { outline: none; border-color: var(--accent); }
       <button class="tab" data-tab="optimization">Optimization</button>
     </div>
     <div id="statusbar">
-      <div id="status"></div>
       <label id="opt-minimize-label">
         <input type="checkbox" id="opt-minimize" checked> minimize
       </label>
     </div>
   </div>
-  <div id="run-bar" style="display:none">
-    <div id="run-bar-main"></div>
+  <div id="run-bar">
+    <div id="exp-bar">
+      <span class="exp-name loading" id="exp-name" tabindex="0">Fetching data…</span>
+      <span id="exp-bar-counts" class="rb-counts"></span>
+      <span id="status"></span>
+      <span id="exp-bar-hint" class="rb-muted"></span>
+    </div>
+    <div id="run-bar-main" hidden></div>
     <span class="step-timer" id="run-bar-timer" style="display:none"></span>
     <div id="run-bar-links"></div>
   </div>
+  <div id="no-metrics">No metrics logged yet</div>
   <div id="chart-curves" class="chart-pane"></div>
   <div id="chart-sensitivity" class="chart-pane" style="display:none"></div>
   <div id="chart-optimization" class="chart-pane" style="display:none">
