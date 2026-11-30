@@ -27,7 +27,7 @@ import aiosqlite
 from aiohttp import web
 
 from mlsweep._manager_state import PLACEMENTS, ManagerState
-from mlsweep._shared import DEFAULT_SCRATCH_DIR
+from mlsweep._shared import DEFAULT_SCRATCH_DIR, atomic_write
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -249,16 +249,7 @@ async def _async_main(args: argparse.Namespace) -> None:
         token = token_file.read_text().strip()
     else:
         token = token_hex(16)
-    import tempfile as _tempfile
-    _tmp_fd, _tmp_path = _tempfile.mkstemp(dir=token_file.parent)
-    try:
-        os.write(_tmp_fd, token.encode())
-        os.close(_tmp_fd)
-        os.chmod(_tmp_path, 0o600)
-        os.replace(_tmp_path, str(token_file))
-    except Exception:
-        os.unlink(_tmp_path)
-        raise
+    atomic_write(token_file, token.encode(), mode=0o600)
 
     # ── Database ──────────────────────────────────────────────────────────
     db_path = args.db or os.path.join(str(mlsweep_dir), "manager.db")

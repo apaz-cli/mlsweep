@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, NoReturn
 
-from mlsweep._jsonout import emit, emit_line
+from mlsweep._jsonout import emit
 from mlsweep._shared import _BLUE, _BOLD, _BRIGHT_BLUE, _CYAN, _DIM, _GREEN, _MAGENTA, _RED, _RESET, _YELLOW
 from mlsweep._shared import NON_SCHEDULABLE_EXPERIMENT_STATUSES, validate_campaign
 from mlsweep.run_sweep import (
@@ -41,7 +41,6 @@ from mlsweep.run_sweep import (
     _with_campaign,
     _leaderboard_header,
     _leaderboard_row,
-    _campaign_argv,
     _combo_str,
     _manager_token,
     _parse_combo,

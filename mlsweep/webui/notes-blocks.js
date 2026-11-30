@@ -118,14 +118,7 @@ async function nbFetchBlock(kind, spec) {
   const key = kind + "\n" + spec;
   const hit = NB_CACHE.get(key);
   if (hit && Date.now() - hit.at < NB_CACHE_MS) return hit.data;
-  const r = await apiFetch("/api/notes/block", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kind, spec }),
-  });
-  let body = null;
-  try { body = await r.json(); } catch { body = null; }
-  if (!r.ok) throw new Error((body && body.error) || `HTTP ${r.status}`);
+  const body = await apiJSON("/api/notes/block", "POST", { kind, spec });
   NB_CACHE.set(key, { at: Date.now(), data: body });
   return body;
 }
@@ -410,7 +403,7 @@ function nbCodeBox(data) {
   code.append(inner);
   gutter.textContent = data.lines.map((_, i) => String(data.start + i)).join("\n");
   const text = data.lines.join("\n");
-  const mode = typeof modeForPath === "function" ? modeForPath(data.path) : null;
+  const mode = modeForPath(data.path);
   if (mode && typeof CodeMirror !== "undefined" && CodeMirror.runMode) CodeMirror.runMode(text, mode, inner);
   else inner.textContent = text;
   table.append(gutter, code);
@@ -651,12 +644,7 @@ async function evResolve(refs) {
   });
   if (!missing.length) return;
   try {
-    const r = await apiFetch("/api/notes/evidence", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refs: missing }),
-    });
-    const body = await r.json();
-    if (!r.ok) throw new Error((body && body.error) || `HTTP ${r.status}`);
+    const body = await apiJSON("/api/notes/evidence", "POST", { refs: missing });
     for (const [ref, data] of Object.entries(body.results || {})) EV_CACHE.set(ref, { at: Date.now(), data });
   } catch (e) {
     for (const ref of missing) EV_CACHE.set(ref, { at: Date.now(), data: { ok: false, error: e.message } });

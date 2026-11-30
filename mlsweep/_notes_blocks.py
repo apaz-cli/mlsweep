@@ -15,12 +15,12 @@ evaluates it against its metrics database, which makes the block a live query
 rather than a pasted image.
 
 An inline ``[0.42](mlsweep:EXP/RUN/val_loss@20000)`` ties a number in prose to
-the metric it came from.  ``resolve_evidence`` fetches that value so the tab
+the metric it came from.  ``resolve_evidence_many`` fetches that value so the tab
 can check the number and offer the curve.
 
 Building a series or a table is pure once the rows are loaded, so the builders
 can be tested without a manager.  Only ``select_runs``, ``load_rows`` and
-``resolve_evidence`` touch the database.
+``resolve_evidence_many`` touch the database.
 """
 
 from __future__ import annotations
@@ -979,25 +979,10 @@ def pick_evidence(rows: Sequence[dict[str, Any]], metric: str, at: str) -> dict[
     return {"ok": True, "value": value, "step": step, "exact": False}
 
 
-async def resolve_evidence(db: Connection, ref: str) -> dict[str, Any]:
-    """Check one ``mlsweep:`` reference against the logged metrics."""
-    try:
-        experiment, run, metric, at = parse_evidence_ref(ref)
-    except SpecError as exc:
-        return {"ok": False, "ref": ref, "error": str(exc)}
-    job = await get_job(db, run, experiment)
-    if job is None:
-        return {"ok": False, "ref": ref, "error": f"no run `{run}` in `{experiment}`"}
-    rows = parse_metric_rows(await metric_rows_for_run(db, run, experiment))
-    picked = pick_evidence(rows, metric, at)
-    return {"ref": ref, "experiment": experiment, "run": run, "metric": metric,
-            "at": at, "status": job.status, **picked}
-
-
 async def resolve_evidence_many(db: Connection, refs: Sequence[str]) -> dict[str, dict[str, Any]]:
     """Resolve references in one batch, loading each run's rows only once."""
     out: dict[str, dict[str, Any]] = {}
-    cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    cache: dict[tuple[str, str], tuple[JobRecord | None, list[dict[str, Any]]]] = {}
     for ref in refs:
         try:
             experiment, run, metric, at = parse_evidence_ref(ref)
@@ -1006,12 +991,14 @@ async def resolve_evidence_many(db: Connection, refs: Sequence[str]) -> dict[str
             continue
         key = (experiment, run)
         if key not in cache:
-            cache[key] = parse_metric_rows(await metric_rows_for_run(db, run, experiment))
-        job = await get_job(db, run, experiment)
+            found = await get_job(db, run, experiment)
+            rows = parse_metric_rows(await metric_rows_for_run(db, run, experiment)) if found else []
+            cache[key] = (found, rows)
+        job, rows = cache[key]
         if job is None:
             out[ref] = {"ok": False, "ref": ref, "error": f"no run `{run}` in `{experiment}`"}
             continue
-        picked = pick_evidence(cache[key], metric, at)
+        picked = pick_evidence(rows, metric, at)
         out[ref] = {"ref": ref, "experiment": experiment, "run": run, "metric": metric,
                     "at": at, "status": job.status, **picked}
     return out

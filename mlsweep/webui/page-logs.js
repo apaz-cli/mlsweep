@@ -159,7 +159,7 @@ async function selectJob(job) {
 
   logRunIdEl.innerHTML = runNameHtml(job);
   mlTagEntity(logRunIdEl, job.experiment_id, job.run_id,
-    { title: job.label || job.run_id, skip: "logs", codeFiles: job.code_files });
+    { title: runDisplayName(job), skip: "logs", codeFiles: job.code_files });
   setBadge(job.status);
   logHeader.style.display = "";
   logWrap.style.display   = "flex";
@@ -291,15 +291,10 @@ jobListEl.addEventListener("contextmenu", e => {
   const job = item && jobsData.find(j => j.run_id === item.dataset.runId);
   if (!job || mlNativeMenuWanted(e, item)) return;
   mlContextMenu(e, [
-    { title: job.label || job.run_id },
+    { title: runDisplayName(job) },
     job.run_id === currentRunId ? null : { label: "Show logs", run: () => selectJob(job) },
-    { label: "Download log", run: () => {
-      const a = Object.assign(document.createElement("a"), {
-        href: authURL(`/api/experiments/${encodeURIComponent(job.experiment_id)}/jobs/${encodeURIComponent(job.run_id)}/logs`),
-        download: `${job.run_id}.log`,
-      });
-      a.click();
-    } },
+    { label: "Download log", run: () => downloadURL(
+      `/api/experiments/${encodeURIComponent(job.experiment_id)}/jobs/${encodeURIComponent(job.run_id)}/logs`, `${job.run_id}.log`) },
     { label: "Rename…", run: async () => {
       const label = await mlRenameRun(job.experiment_id, job.run_id, job.label);
       if (label !== undefined) setJobLabel(job.run_id, label);
@@ -520,7 +515,7 @@ refreshBtn.addEventListener("click", async () => {
 });
 
 // Refresh job list periodically to pick up newly submitted jobs.
-setInterval(() => { if (currentExpId) loadJobs(currentExpId); }, 15000);
+setInterval(() => { if (currentExpId && !document.hidden) loadJobs(currentExpId); }, 15000);
 
 // The step timer shows while the selected run is running.
 MLStepTimer.mount(document.getElementById("step-timer"), () => {

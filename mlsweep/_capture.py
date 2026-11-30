@@ -66,7 +66,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from mlsweep._notes import atomic_write
+from mlsweep._shared import atomic_write
 from mlsweep._shared import _mlsweep_dir
 
 # ── event schema ──────────────────────────────────────────────────────────────

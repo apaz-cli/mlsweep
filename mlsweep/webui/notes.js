@@ -8,16 +8,6 @@
 // ── API ─────────────────────────────────────────────────────────────
 const _qp = new URLSearchParams(location.search);
 
-async function api(path, opts = {}) {
-  const r = await apiFetch(path, opts);
-  let body = null;
-  try { body = await r.json(); } catch { body = null; }
-  if (!r.ok) { const e = new Error((body && body.error) || `HTTP ${r.status}`); e.status = r.status; e.body = body; throw e; }
-  return body;
-}
-function apiJSON(path, method, data) {
-  return api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
-}
 const q = encodeURIComponent;
 const TREE_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
 function rawURL(path, extra = "") { return authURL(`/api/notes/raw?path=${q(path)}${extra}`); }

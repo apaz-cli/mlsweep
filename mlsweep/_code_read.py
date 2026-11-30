@@ -18,7 +18,7 @@ import sys
 from typing import Any
 from urllib.parse import quote
 
-from mlsweep._trace_view import DEFAULT_BUDGET, take_within_budget
+from mlsweep._trace_view import take_within_budget
 
 _OPEN_RANGE_RE = re.compile(r"^L?(\d+)-$")
 

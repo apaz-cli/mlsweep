@@ -126,10 +126,6 @@ function browseRunFiles(runId) {
   loadBrowse(runId);
 }
 
-function downloadURL(url, name) {
-  Object.assign(document.createElement("a"), { href: authURL(url), download: name || "" }).click();
-}
-
 function setChecked(runId, on) {
   on ? checkedRuns.add(runId) : checkedRuns.delete(runId);
   renderRunList();
@@ -149,7 +145,7 @@ function runMenu(e, j, path) {
   const eid = expId();
   const checked = checkedRuns.has(j.run_id);
   mlContextMenu(e, [
-    { title: j.label || j.run_id },
+    { title: runDisplayName(j) },
     path ? { label: "Download this file", run: () => downloadURL(artifactURL(eid, j.run_id, path), path.split("/").pop()) } : null,
     path ? { label: "Open this file in a new tab", run: () => window.open(authURL(artifactURL(eid, j.run_id, path)), "_blank", "noopener") } : null,
     path ? "-" : null,

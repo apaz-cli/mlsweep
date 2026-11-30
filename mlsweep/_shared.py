@@ -7,7 +7,9 @@ import os
 import re
 import socket
 import struct
+import shutil
 import subprocess
+import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from secrets import token_hex as _token_hex
@@ -46,6 +48,47 @@ DEFAULT_SCRATCH_DIR = "/tmp/mlsweep"
 # finished experiment works without a separate status flip.
 NON_SCHEDULABLE_EXPERIMENT_STATUSES: tuple[str, ...] = ("paused", "aborted")
 _CAMPAIGN_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,128}$")
+
+
+def spec_note(*specs: Any) -> str | None:
+    """The first ``note`` among *specs* (each a dict, a JSON string, or empty).
+
+    Why the manager paused or completed an experiment: a run control's note,
+    or its Bayesian optimizer's.
+    """
+    for raw in specs:
+        try:
+            spec = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            continue
+        if isinstance(spec, dict) and spec.get("note"):
+            return str(spec["note"])
+    return None
+
+
+def atomic_write(path: Path, data: bytes, mode: int | None = None) -> None:
+    """Replace *path* in one step, so a reader never sees a half-written file.
+
+    The new file gets *mode* if given, else the old file's mode, else 0o644.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".mlsweep-tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if mode is not None:
+            os.chmod(tmp, mode)
+        elif path.exists():
+            shutil.copymode(path, tmp)
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def validate_campaign(name: str) -> str:

@@ -268,7 +268,7 @@ function fmtTime(iso) {
 }
 
 function renderJobDetail(j) {
-  const cmd = (() => { try { return JSON.parse(j.command || "[]").join(" "); } catch { return j.command || ""; } })();
+  const cmd = commandText(j);
   const gpuIds = (() => { try { return JSON.parse(j.dispatched_gpu_ids || "null"); } catch { return null; } })();
   const retryStr = j.retry_count > 0 ? `${j.retry_count} / ${j.max_retries}` : `0 / ${j.max_retries}`;
   const exitStr  = j.exit_code != null ? String(j.exit_code) : "—";
@@ -457,17 +457,17 @@ async function toggleExpand(expId) {
 
 // ── Refresh jobs for expanded experiments ─────────────────────────────────────
 async function refreshExpandedJobs() {
-  for (const expId of [...expandedExps]) {
+  await Promise.all([...expandedExps].map(async expId => {
     const seq = (jobLoadSeq.get(expId) || 0) + 1;
     jobLoadSeq.set(expId, seq);
     try {
       const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}/jobs`);
       const jobs = await r.json();
-      if (seq !== jobLoadSeq.get(expId)) continue;  // an expand or newer poll already answered
+      if (seq !== jobLoadSeq.get(expId)) return;  // an expand or newer poll already answered
       jobsCache[expId] = jobs;
       renderRuns(expId);
     } catch {}
-  }
+  }));
 }
 
 // ── Empty state: run instructions ────────────────────────────────────────────
@@ -697,8 +697,9 @@ async function refreshAll() {
 }
 
 fetchExperiments();
-setInterval(fetchExperiments, 5000);
-setInterval(refreshExpandedJobs, 10000);
+// Background tabs skip the polls; visibilitychange below catches them up.
+setInterval(() => { if (!document.hidden) fetchExperiments(); }, 5000);
+setInterval(() => { if (!document.hidden) refreshExpandedJobs(); }, 10000);
 // A rename made in another tab or from the CLI shows as soon as you come back.
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshAll(); });
 

@@ -7,7 +7,6 @@ imported lazily so ``mlsweep --help`` stays fast.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sys
@@ -17,7 +16,7 @@ from typing import Any
 
 from mlsweep._colors import (
     _BOLD, _BRIGHT_BLUE, _BRIGHT_GREEN, _CYAN, _DIM, _GREEN, _RED,
-    _RESET, _YELLOW, set_color, strip_color_flag,
+    _RESET, _YELLOW, strip_color_flag,
 )
 from mlsweep._jsonout import emit
 from mlsweep._shared import _mlsweep_dir
@@ -192,7 +191,7 @@ def _build_help(include_banner: bool = False) -> str:
         "Each command works in the campaign named by --campaign, else the context's campaign, else",
         "$MLSWEEP_CAMPAIGN. One is required. --all-campaigns covers every campaign (not allowed",
         "when submitting a new sweep).",
-        f"Results live on the manager at ~/.mlsweep/experiments/<experiment_id>/<run>/",
+        "Results live on the manager at ~/.mlsweep/experiments/<experiment_id>/<run>/",
         f"{_DIM}Global: --color enables ANSI color (off by default).{_RESET}",
         f"Docs: {_CYAN}mlsweep --help <topic>{_RESET} (readme, sweep_configuration, mlsweep, examples, notes, traces, skill)",
         f"      or {_CYAN}mlsweep docs{_RESET}. {_CYAN}mlsweep gen_makefile{_RESET} adds {_CYAN}make sweep-*{_RESET} targets.",

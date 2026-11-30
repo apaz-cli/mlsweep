@@ -71,6 +71,25 @@ async function apiFetch(path, opts = {}) {
   return r;
 }
 
+// Download an API *url* (the token added) as *name*.
+function downloadURL(url, name) {
+  Object.assign(document.createElement("a"), { href: authURL(url), download: name || "" }).click();
+}
+
+// apiFetch, then the parsed JSON body.  A non-2xx throws an Error carrying the
+// server's message, with .status and .body.
+async function api(path, opts = {}) {
+  const r = await apiFetch(path, opts);
+  let body = null;
+  try { body = await r.json(); } catch { body = null; }
+  if (!r.ok) { const e = new Error((body && body.error) || `HTTP ${r.status}`); e.status = r.status; e.body = body; throw e; }
+  return body;
+}
+// api() with *data* sent as a JSON body.
+function apiJSON(path, method, data) {
+  return api(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
+}
+
 // Every page calls the API first thing, so a bad token is explained in one place
 // and pages need only handle their own failures.
 function showLoginProblem(message) {
@@ -176,6 +195,20 @@ function fileKindOf(path) {
   if (/^(txt|log|json|jsonl|ya?ml|toml|ini|cfg|conf|csv|tsv|py|sh|bash|zsh|js|ts|css|html?|xml|tex|bib|rst|c|h|cc|cpp|hpp|cu|rs|go|java|lua|sql|r|jl|ipynb|diff|patch|env|mk|cmake|gitignore|gitattributes)$/.test(e)) return "text";
   if (/^(Makefile|Dockerfile|LICENSE|README|TODO|\.gitignore|\.gitattributes)$/.test(base)) return "text";
   return "binary";
+}
+
+// The CodeMirror mode for *path*'s extension, or null for plain text.
+const CM_MODES = {
+  py: "python", sh: "shell", bash: "shell", zsh: "shell", js: "javascript", ts: "text/typescript",
+  json: "application/json", jsonl: "application/json", yaml: "yaml", yml: "yaml", toml: "toml", diff: "diff",
+  patch: "diff", c: "text/x-csrc", h: "text/x-csrc", cc: "text/x-c++src", cpp: "text/x-c++src", hpp: "text/x-c++src",
+  cu: "text/x-c++src", java: "text/x-java", html: "xml", xml: "xml", svg: "xml", md: "markdown",
+  rs: "text/x-rustsrc", go: "text/x-go",
+};
+function modeForPath(path) {
+  const base = path.slice(path.lastIndexOf("/") + 1);
+  const dot = base.lastIndexOf(".");
+  return dot > 0 ? CM_MODES[base.slice(dot + 1).toLowerCase()] || null : null;
 }
 
 // A panel with its left part marked: the glyph for showing and hiding a side panel.

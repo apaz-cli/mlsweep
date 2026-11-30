@@ -100,18 +100,10 @@ function syncUrl(push) {
 
 // ── data ─────────────────────────────────────────────────────────────────────
 
-async function getJSON(path) {
-  const r = await apiFetch(path);
-  let body = null;
-  try { body = await r.json(); } catch { body = null; }
-  if (!r.ok) throw new Error((body && body.error) || `HTTP ${r.status}`);
-  return body;
-}
-
 function manifestOf(sid) {
   let pending = manifests.get(sid);
   if (!pending) {
-    pending = getJSON(`/api/snapshots/${encodeURIComponent(sid)}`).then(body => body.manifest);
+    pending = api(`/api/snapshots/${encodeURIComponent(sid)}`).then(body => body.manifest);
     // A failed fetch is retryable; a concurrent caller shares this one request.
     pending.catch(() => manifests.delete(sid));
     manifests.set(sid, pending);
@@ -156,7 +148,7 @@ function renderHeader() {
   const job = S.runId ? S.jobs.find(j => j.run_id === S.runId) : null;
   const title = $("hdr-title");
   title.replaceChildren();
-  if (job) mlTagEntity(title, job.experiment_id, job.run_id, { title: job.label || job.run_id, skip: "code", codeFiles: job.code_files });
+  if (job) mlTagEntity(title, job.experiment_id, job.run_id, { title: runDisplayName(job), skip: "code", codeFiles: job.code_files });
   else mlTagEntity(title, S.snapOnly ? "" : S.expId, "", { skip: "code" });
   $("hdr-kind").textContent = job ? "Run" : S.snapOnly ? "Snapshot" : "Experiment";
   if (job) title.innerHTML = `<span class="mono">${runNameHtml(job)}</span>`;
@@ -306,7 +298,7 @@ async function renderDetails(scrollToDiff) {
   if ((vcs && vcs.diff_bytes) || m.sweep_source_bytes) {
     let fullSubForThis = fullSub;
     if (!fullSubForThis || fullSubForThis.submission_id !== sub.submission_id) {
-      try { fullSubForThis = await getJSON(`/api/code/submissions/${sub.submission_id}`); }
+      try { fullSubForThis = await api(`/api/code/submissions/${sub.submission_id}`); }
       catch { fullSubForThis = null; }
     }
     if (token !== navSeq || S.snapshot !== snapshot || !S.details) return;
@@ -334,7 +326,7 @@ async function loadCompare(token = navSeq) {
   S.diff = null;
   if (!compare) return;
   try {
-    const diff = await getJSON(`/api/code/diff?from=${encodeURIComponent(compare)}&to=${encodeURIComponent(snapshot)}&context=4`);
+    const diff = await api(`/api/code/diff?from=${encodeURIComponent(compare)}&to=${encodeURIComponent(snapshot)}&context=4`);
     if (token !== navSeq || S.compare !== compare || S.snapshot !== snapshot) return;
     S.diff = diff;
   } catch (e) {
@@ -390,7 +382,7 @@ async function pickCompare() {
     if (!j.artifact_id || !j.artifact_id.startsWith("snap:") || seen.has(j.artifact_id)) continue;
     seen.add(j.artifact_id);
     items.push({ value: j.artifact_id, group: "Runs that used other code", mono: true,
-                 label: j.label || j.run_id, sub: `v${versionNumber(j.artifact_id)} · ${j.status}` });
+                 label: runDisplayName(j), sub: `v${versionNumber(j.artifact_id)} · ${j.status}` });
   }
   const here = S.expId ? MLCampaign.campaignOf(S.exps.find(e => e.experiment_id === S.expId)) : null;
   items.push(...mlExperimentItems(S.exps, { exclude: S.expId ? [S.expId] : [], campaign: here })
@@ -577,15 +569,6 @@ $("tree-collapse").onclick = () => { openDirs.clear(); renderTree(); };
 
 // ── highlighting ─────────────────────────────────────────────────────────────
 
-function modeForPath(p) {
-  const e = (p.split(".").pop() || "").toLowerCase();
-  const map = { py: "python", sh: "shell", bash: "shell", zsh: "shell", js: "javascript", ts: "text/typescript",
-    json: "application/json", jsonl: "application/json", yaml: "yaml", yml: "yaml", toml: "toml", diff: "diff",
-    patch: "diff", c: "text/x-csrc", h: "text/x-csrc", cc: "text/x-c++src", cpp: "text/x-c++src", hpp: "text/x-c++src",
-    cu: "text/x-c++src", java: "text/x-java", html: "xml", xml: "xml", md: "markdown", rs: "text/x-rustsrc", go: "text/x-go" };
-  return map[e] || null;
-}
-
 // *text*'s lines as DOM fragments, highlighted when CodeMirror knows the language.
 function highlightLines(text, path) {
   const lines = [document.createDocumentFragment()];
@@ -740,7 +723,7 @@ function renderDir(path) {
 async function fileText(path, entry, snapshot = S.snapshot) {
   const key = snapshot + "\n" + path;
   if (fileCache.has(key)) return fileCache.get(key);
-  const url = `/api/snapshots/${encodeURIComponent(snapshot)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
+  const url = fileUrl(path, snapshot);
   const r = await apiFetch(url);
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   const bytes = new Uint8Array(await r.arrayBuffer());
@@ -772,7 +755,7 @@ async function openPath(path, { keepLines = false, push = false, token = null } 
     const fd = S.diff.files.find(f => f.path === S.path);
     if (fd && fd.diff && fd.diff.length) {
       meta.textContent = `+${fd.added || 0} −${fd.removed || 0}` + (fd.truncated ? " · cut short" : "");
-      if (entry) raw.href = authURL(`/api/snapshots/${encodeURIComponent(S.snapshot)}/files/${S.path.split("/").map(encodeURIComponent).join("/")}`);
+      if (entry) raw.href = authURL(fileUrl(S.path));
       view.replaceChildren(diffTable([{ path: S.path, lines: fd.diff }]));
       return;
     }
@@ -782,7 +765,7 @@ async function openPath(path, { keepLines = false, push = false, token = null } 
     view.replaceChildren(el("div", "msg err", `No file ${S.path} in this code.`));
     return;
   }
-  const url = `/api/snapshots/${encodeURIComponent(S.snapshot)}/files/${S.path.split("/").map(encodeURIComponent).join("/")}`;
+  const url = fileUrl(S.path);
   raw.href = authURL(url);
   // As on the artifacts page: models and arrays get the manager's summary,
   // images are shown.  (An SVG is source here, so it stays text.)
@@ -918,8 +901,8 @@ async function showCode(sid, job, { push = false, path = null, lines = "", compa
 
 async function loadExperimentData(expId, token = navSeq) {
   const [jobs, info] = await Promise.all([
-    getJSON(`/api/experiments/${encodeURIComponent(expId)}/jobs`),
-    getJSON(`/api/experiments/${encodeURIComponent(expId)}/code`),
+    api(`/api/experiments/${encodeURIComponent(expId)}/jobs`),
+    api(`/api/experiments/${encodeURIComponent(expId)}/code`),
   ]);
   if (token !== navSeq || S.expId !== expId) return false;
   S.jobs = jobs; S.info = info;
@@ -950,13 +933,13 @@ async function selectExperiment(expId, want = {}) {
 async function showSnapshotOnly(target, want = {}) {
   const token = ++navSeq;
   let res;
-  try { res = await getJSON(`/api/code/resolve?ref=${encodeURIComponent("code/" + target)}`); }
+  try { res = await api(`/api/code/resolve?ref=${encodeURIComponent("code/" + target)}`); }
   catch (e) { res = { ok: false, error: e.message }; }
   if (token !== navSeq) return;
   if (!res.ok) { showMessage(res.error || "not found", true); return; }
   S.snapOnly = true;
   S.expId = null; S.jobs = []; S.info = null;
-  try { S.usage = await getJSON(`/api/snapshots/${encodeURIComponent(res.snapshot)}/usage`); } catch { S.usage = null; }
+  try { S.usage = await api(`/api/snapshots/${encodeURIComponent(res.snapshot)}/usage`); } catch { S.usage = null; }
   if (token !== navSeq) return;
   expSelect.value = "";
   await showCode(res.snapshot, null, { path: want.path ?? null, lines: want.lines || "", compare: want.compare ?? "" });
@@ -978,7 +961,7 @@ let expsSeq = 0;
 async function loadExperiments() {
   const seq = ++expsSeq;
   try {
-    const exps = await getJSON("/api/experiments");
+    const exps = await api("/api/experiments");
     if (seq !== expsSeq) return false;
     S.exps = exps;
     setConnStatus("connected");
@@ -1042,8 +1025,8 @@ copyPop.addEventListener("click", e => {
   copyRef(b.dataset.copy, S.path, true);
 });
 
-function fileUrl(path) {
-  return `/api/snapshots/${encodeURIComponent(S.snapshot)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
+function fileUrl(path, snapshot = S.snapshot) {
+  return `/api/snapshots/${encodeURIComponent(snapshot)}/files/${path.split("/").map(encodeURIComponent).join("/")}`;
 }
 function pathHref(path) {
   const u = new URL(location.href);

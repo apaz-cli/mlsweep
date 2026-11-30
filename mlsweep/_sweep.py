@@ -5,7 +5,6 @@ import fnmatch
 import itertools
 import json
 import math
-import os
 import random
 import re
 import shlex
@@ -15,7 +14,7 @@ from collections.abc import Callable, Generator, Sequence
 from pathlib import Path
 from typing import Any
 
-from mlsweep._shared import _val_sort_key, validate_artifact_id, validate_run_id
+from mlsweep._shared import _val_sort_key, atomic_write, validate_artifact_id, validate_run_id
 
 # Metadata keys in a dimension spec (no dot prefix). Dot-prefixed keys are subdimensions.
 _METADATA_KEYS = {"values", "flags", "name", "singular", "monotonic",
@@ -921,11 +920,7 @@ def _write_manifest(exp_dir: str, experiment: str, variations: list[dict[str, An
     }
     if note:
         manifest["note"] = note
-    path = os.path.join(exp_dir, "sweep_manifest.json")
-    tmp = path + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(manifest, f, indent=2)
-    os.replace(tmp, path)
+    atomic_write(Path(exp_dir) / "sweep_manifest.json", json.dumps(manifest, indent=2).encode())
 
 
 # ── Bayesian sweep specs ───────────────────────────────────────────────────────

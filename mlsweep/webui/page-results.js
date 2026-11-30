@@ -173,15 +173,15 @@ function visibleRuns() {
   );
 }
 
-function yRangeOf(runs) {
-  const cache = METRIC_CACHE[metric] || {};
-  let lo = Infinity, hi = -Infinity;
-  for (const r of runs)
-    for (const v of ((cache[r.hash] || {}).values || []))
-      if (isFinite(v)) { if (v < lo) lo = v; if (v > hi) hi = v; }
-  if (!isFinite(lo)) return undefined;
-  const pad = Math.max((hi - lo) * 0.05, 1e-6);
-  return [lo - pad, hi + pad];
+// Free every Plotly chart and empty the scatter grid.
+function purgeCharts() {
+  if (typeof Plotly !== "undefined") {
+    Plotly.purge("chart-curves");
+    Plotly.purge("chart-sensitivity");
+    Plotly.purge("opt-bestsofar");
+    document.querySelectorAll(".opt-scatter-panel").forEach(el => Plotly.purge(el));
+  }
+  document.getElementById("opt-scatter-grid").innerHTML = "";
 }
 
 // ── Shared helpers for analysis tabs (from visualize.py verbatim) ─────────────
@@ -941,13 +941,7 @@ function clearExperiment() {
   clearTimeout(_jobRefreshTimer);
   DATA = null; METRIC_CACHE = {}; LIVE_RUNS = new Set();
   _pendingMetrics = {}; _rafPending = false;
-  if (typeof Plotly !== "undefined") {
-    Plotly.purge("chart-curves");
-    Plotly.purge("chart-sensitivity");
-    Plotly.purge("opt-bestsofar");
-    document.querySelectorAll(".opt-scatter-panel").forEach(el => Plotly.purge(el));
-  }
-  document.getElementById("opt-scatter-grid").innerHTML = "";
+  purgeCharts();
   ["metric-sel", "color-by", "filters"].forEach(id => { document.getElementById(id).innerHTML = ""; });
   document.getElementById("exp-dl-metrics").style.display = "none";
   const el = document.getElementById("exp-name");
@@ -1360,13 +1354,7 @@ async function loadExperiment(expId) {
   _flushGen += 1;
   _pendingMetrics = {}; _rafPending = false;
   dirtyTabs.add("curves"); dirtyTabs.add("sensitivity"); dirtyTabs.add("optimization");
-  if (typeof Plotly !== "undefined") {
-    Plotly.purge("chart-curves");
-    Plotly.purge("chart-sensitivity");
-    Plotly.purge("opt-bestsofar");
-    document.querySelectorAll(".opt-scatter-panel").forEach(el => Plotly.purge(el));
-  }
-  document.getElementById("opt-scatter-grid").innerHTML = "";
+  purgeCharts();
 
   try {
     const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}/jobs`);

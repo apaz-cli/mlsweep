@@ -10,7 +10,6 @@ See ``mlsweep docs notes`` for the full guide.
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import sys
 import time
@@ -19,7 +18,7 @@ from urllib.parse import quote
 from typing import Any
 
 from mlsweep import _notes, _notes_git, _notes_lint
-from mlsweep._jsonout import emit, emit_line
+from mlsweep._jsonout import emit
 from mlsweep._colors import _BOLD, _CYAN, _DIM, _GREEN, _RED, _RESET, _YELLOW
 from mlsweep._notes_rules import CONFIG_FILE
 from mlsweep._shared import _mlsweep_dir

@@ -1,15 +1,9 @@
 // Row menus, shared by the Experiments and System pages.
 // Each row has one menu of places to go ("View") and one of things to change
 // ("Manage"), so a row costs two controls however many pages and verbs exist.
-// Needs chrome.js (act, escHtml, pageHref, apiFetch, VIEW_ICONS) and viewmenu.js
+// Needs chrome.js (act, escHtml, pageHref, apiFetch, VIEW_ICONS), dialog.js (postRunAction) and viewmenu.js
 // (what the View menus list) loaded first.
 let rowMenu = null;
-
-// POST a run verb (cancel, retry) and report a failure; the caller refreshes.
-async function postRunAction(expId, runId, action) {
-  const r = await apiFetch(`/api/jobs/${encodeURIComponent(runId)}/${action}?experiment_id=${encodeURIComponent(expId)}`, { method: "POST" });
-  if (!r.ok) { const body = await r.json().catch(() => ({})); await mlAlert(`${action} failed: ${body.error || r.status}`); }
-}
 
 function closeRowMenu() { if (rowMenu) { rowMenu.remove(); rowMenu = null; } }
 

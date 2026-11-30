@@ -38,7 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     import tomli as tomllib  # type: ignore[no-redef,unused-ignore]  # Python < 3.11
 
-from mlsweep._shared import validate_campaign
+from mlsweep._shared import atomic_write, validate_campaign
 
 _FIELDS = ("manager", "token_file", "token_env", "campaign")
 
@@ -163,10 +163,7 @@ def save_config(config: dict[str, Any], path: Path | None = None) -> Path:
         lines.append(f"[contexts.{_toml_key(name)}]")
         lines += [f"{k} = {_toml_str(getattr(ctx, k))}" for k in _FIELDS if getattr(ctx, k) is not None]
         lines.append("")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text("\n".join(lines))
-    os.replace(tmp, path)
+    atomic_write(path, "\n".join(lines).encode())
     return path
 
 

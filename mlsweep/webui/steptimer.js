@@ -38,7 +38,7 @@ const MLStepTimer = (() => {
     if ("eta_seconds" in evt) { r.eta = evt.eta_seconds; r.etaAt = Date.now(); }
     else if (r !== prev) { r.eta = prev?.eta ?? null; r.etaAt = prev?.etaAt ?? Date.now(); }
     runs.set(evt.run_id, r);
-    tick();
+    tick(evt.run_id);
   }
 
   // Seconds left now, counted down from the manager's last estimate.
@@ -81,14 +81,16 @@ const MLStepTimer = (() => {
       + left;
   }
 
-  function tick() {
+  // Redraw the mounts, or only those showing *onlyRun* (a metric arrived for it).
+  function tick(onlyRun) {
     for (const m of mounts) {
       const id = m.runId();
+      if (onlyRun !== undefined && id !== onlyRun) continue;
       m.el.style.display = id ? "" : "none";
       if (id) m.el.innerHTML = html(id);
     }
   }
-  setInterval(tick, 1000);
+  setInterval(() => tick(), 1000);
 
   function mount(el, runId) { mounts.push({ el, runId }); tick(); }
 

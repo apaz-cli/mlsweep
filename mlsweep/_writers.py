@@ -1,7 +1,6 @@
 """RunWriter protocol and built-in writer implementations."""
 
-import json
-from typing import Any, IO, Protocol
+from typing import Any, Protocol
 
 
 class RunWriter(Protocol):
@@ -13,21 +12,6 @@ class WriterFactory(Protocol):
     def on_sweep_start(self, experiment: str, dims: list[str], runs: list[str]) -> None: ...
     def make(self, run_id: str, combo: dict[str, Any], output_run_dir: str) -> RunWriter: ...
     def on_sweep_end(self) -> None: ...
-
-
-# ── MlsweepWriter ─────────────────────────────────────────────────────────────
-
-
-class MlsweepRunWriter:
-    def __init__(self, path: str) -> None:
-        self._fh: IO[str] = open(path, "w", buffering=1)
-
-    def on_metric(self, step: int, data: dict[str, Any]) -> None:
-        record: dict[str, Any] = {"step": step, **data}
-        self._fh.write(json.dumps(record) + "\n")
-
-    def on_finish(self, status: str, elapsed: float) -> None:
-        self._fh.close()
 
 
 # ── MultiWriter ────────────────────────────────────────────────────────────────

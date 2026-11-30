@@ -21,7 +21,7 @@ import statistics
 from dataclasses import dataclass, field
 from typing import Any
 
-from mlsweep._sweep import metric_value, prune_rungs
+from mlsweep._sweep import prune_rungs
 
 # Rungs past this many are never reached in practice; the bound keeps a
 # runaway step counter from looping.

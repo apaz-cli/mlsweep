@@ -656,18 +656,18 @@ async def launch_worker(
             return conn[0], conn[1], bind_port
 
     # ── Launch a fresh worker ────────────────────────────────────────────
+    worker_args = [
+        "--token", token,
+        "--remote-dir", remote_dir,
+        "--scratch-dir", scratch_dir,
+        "--port", str(bind_port),
+        *devices_args,
+        *jobs_args,
+    ]
     if host == "localhost":
         # Local: spawn python -m mlsweep.worker
         proc = await spawn(
-            sys.executable,
-            "-m",
-            "mlsweep.worker",
-            "--token", token,
-            "--remote-dir", remote_dir,
-            "--scratch-dir", scratch_dir,
-            "--port", str(bind_port),
-            *devices_args,
-            *jobs_args,
+            sys.executable, "-m", "mlsweep.worker", *worker_args,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -675,14 +675,6 @@ async def launch_worker(
         # Remote: bootstrap venv if needed, then SSH and run worker binary
         sshpass_args, sshpass_env = _sshpass_args(password)
         await _bootstrap_worker_venv(host, ssh_key=ssh_key, password=password, wheels=wheels, spawn=spawn)
-        worker_args = [
-            "--token", token,
-            "--remote-dir", remote_dir,
-            "--scratch-dir", scratch_dir,
-            "--port", str(bind_port),
-            *devices_args,
-            *jobs_args,
-        ]
         shell_cmd = _worker_shell_cmd(_worker_candidates(venv), worker_args)
         ssh_cmd = [
             *sshpass_args,
@@ -2353,9 +2345,12 @@ def _placement_limits(state: ManagerState, pending: Sequence[SchedulableJob]) ->
         if lim:
             out[eid] = lim
     # state.controls has only running and paused experiments; a completed one's retries come here.
+    # Parse each such experiment's controls once, not once per pending job.
+    seen = set(state.controls)
     for job in pending:
-        if job.experiment_id in out or not job.controls:
+        if job.experiment_id in seen or not job.controls:
             continue
+        seen.add(job.experiment_id)
         try:
             controls = json.loads(job.controls)
         except ValueError:

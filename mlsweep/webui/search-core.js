@@ -260,14 +260,12 @@
   function go(href) { location.href = href; }
 
   async function cancelRun(j) {
-    if (!await mlConfirm(`Cancel run ${j.label || j.run_id}?`, { confirmLabel: "Cancel run", cancelLabel: "Keep running" })) return;
-    const r = await apiFetch(`/api/jobs/${encodeURIComponent(j.run_id)}/cancel?experiment_id=${encodeURIComponent(j.experiment_id)}`, { method: "POST" });
-    if (r.ok) location.reload(); else mlAlert("Cancel failed: " + r.status);
+    if (!await mlConfirm(`Cancel run ${runDisplayName(j)}?`, { confirmLabel: "Cancel run", cancelLabel: "Keep running" })) return;
+    if (await postRunAction(j.experiment_id, j.run_id, "cancel")) location.reload();
   }
   async function retryRun(j) {
-    if (!await mlConfirm(`Retry run ${j.label || j.run_id}?`, { confirmLabel: "Retry" })) return;
-    const r = await apiFetch(`/api/jobs/${encodeURIComponent(j.run_id)}/retry?experiment_id=${encodeURIComponent(j.experiment_id)}`, { method: "POST" });
-    if (r.ok) location.reload(); else mlAlert("Retry failed: " + r.status);
+    if (!await mlConfirm(`Retry run ${runDisplayName(j)}?`, { confirmLabel: "Retry" })) return;
+    if (await postRunAction(j.experiment_id, j.run_id, "retry")) location.reload();
   }
   async function setExpStatus(e, status) {
     const label = status === "paused" ? "Pause" : status === "running" ? "Resume" : "Stop";
@@ -281,12 +279,12 @@
   function runItem(j) {
     const e = expMap.get(j.experiment_id) || {};
     const combo = (() => { try { return Object.entries(JSON.parse(j.combo || "{}")).map(([k, v]) => `${k}=${v}`).join("  "); } catch { return ""; } })();
-    const cmdText = (() => { try { return JSON.parse(j.command || "[]").join(" "); } catch { return j.command || ""; } })();
+    const cmdText = commandText(j);
     return {
-      kind: "run", id: `run:${j.run_id}`, title: j.label || j.run_id, sub: `${j.status} · ${j.experiment_name || j.experiment_id} · ${j.worker_id?.split(":")[0] || "unassigned"}${combo ? " · " + combo : ""}`,
+      kind: "run", id: `run:${j.run_id}`, title: runDisplayName(j), sub: `${j.status} · ${j.experiment_name || j.experiment_id} · ${j.worker_id?.split(":")[0] || "unassigned"}${combo ? " · " + combo : ""}`,
       status: j.status, icon: ICONS.run,
       href: runHref(j),
-      preview: `<div class="sp-title">${esc(j.label || j.run_id)}</div>
+      preview: `<div class="sp-title">${esc(runDisplayName(j))}</div>
         <div class="sp-row"><span class="sp-k">Status</span>${esc(j.status || "unknown")}</div>
         <div class="sp-row"><span class="sp-k">Experiment</span>${esc(j.experiment_name || j.experiment_id)}</div>
         <div class="sp-row"><span class="sp-k">Worker</span>${esc(j.worker_id || "—")}</div>
@@ -298,7 +296,7 @@
         { label: "Open artifacts", icon: "▣", run: () => go(filesHref(j)) },
         { label: "Open code", icon: "‹›", run: () => go(codeHref(j)) },
         { label: "Copy run ID", icon: "⧉", run: () => copy(j.run_id, "Run ID copied") },
-        { label: "Copy command", icon: "⌘", run: () => copy((() => { try { return JSON.parse(j.command || "[]").join(" "); } catch { return j.command || ""; } })(), "Command copied") },
+        { label: "Copy command", icon: "⌘", run: () => copy(cmdText, "Command copied") },
         ...(["running", "dispatched", "pending"].includes(j.status) ? [{ label: "Cancel run", icon: "■", run: () => cancelRun(j) }] : []),
         ...(["failed", "cancelled", "xfailed"].includes(j.status) ? [{ label: "Retry run", icon: "↻", run: () => retryRun(j) }] : []),
       ],
@@ -358,9 +356,9 @@
   function artifactItem(j, path) {
     return {
       kind: "artifact", id: `artifact:${j.run_id}:${path}`, title: path,
-      sub: `artifact · ${j.label || j.run_id}`, icon: ICONS.artifact,
+      sub: `artifact · ${runDisplayName(j)}`, icon: ICONS.artifact,
       href: filesHref(j, path),
-      preview: `<div class="sp-title">${esc(path)}</div><div class="sp-row"><span class="sp-k">Run</span>${esc(j.label || j.run_id)}</div><div class="sp-row"><span class="sp-k">Experiment</span>${esc(j.experiment_name || j.experiment_id)}</div>`,
+      preview: `<div class="sp-title">${esc(path)}</div><div class="sp-row"><span class="sp-k">Run</span>${esc(runDisplayName(j))}</div><div class="sp-row"><span class="sp-k">Experiment</span>${esc(j.experiment_name || j.experiment_id)}</div>`,
       actions: [
         { label: "Open artifacts", icon: "▣", run: () => go(filesHref(j, path)) },
         { label: "Highlight in Results", icon: "▥", run: () => go(runHref(j)) },
@@ -453,7 +451,7 @@
         const text = await r.text();
         const line = text.split("\n").find(l => l.toLowerCase().includes(term));
         if (!line) return;
-        results.push({ ...runItem(j), sub: `log match · ${line.trim().slice(0, 100)}`, preview: `<div class="sp-title">${esc(j.label || j.run_id)}</div><div class="sp-note">${esc(line.trim())}</div>` });
+        results.push({ ...runItem(j), sub: `log match · ${line.trim().slice(0, 100)}`, preview: `<div class="sp-title">${esc(runDisplayName(j))}</div><div class="sp-note">${esc(line.trim())}</div>` });
       } catch {}
     }));
     return results.slice(0, 10);
@@ -483,19 +481,19 @@
     }
     if (p.answer.running) {
       const running = allJobs.filter(j => j.status === "running" || j.status === "dispatched");
-      out.push(answerItem(`${running.length} running now`, running.slice(0, 3).map(j => j.label || j.run_id).join(" · "), `<div class="sp-title">${running.length} running runs</div>${running.slice(0, 6).map(j => `<div class="sp-row"><span class="sp-k">${esc(j.status)}</span>${esc(j.label || j.run_id)}</div>`).join("")}`, [
+      out.push(answerItem(`${running.length} running now`, running.slice(0, 3).map(j => runDisplayName(j)).join(" · "), `<div class="sp-title">${running.length} running runs</div>${running.slice(0, 6).map(j => `<div class="sp-row"><span class="sp-k">${esc(j.status)}</span>${esc(runDisplayName(j))}</div>`).join("")}`, [
         { label: "Open System", icon: "⚙", run: () => go("system.html") },
       ]));
     }
     if (p.answer.failed) {
       const failed = allJobs.filter(j => ["failed", "xfailed"].includes(j.status));
-      out.push(answerItem(`${failed.length} failed runs`, "Across all experiments", `<div class="sp-title">${failed.length} failed runs</div>${failed.slice(0, 6).map(j => `<div class="sp-row"><span class="sp-k">fail</span>${esc(j.label || j.run_id)}</div>`).join("")}`, [
+      out.push(answerItem(`${failed.length} failed runs`, "Across all experiments", `<div class="sp-title">${failed.length} failed runs</div>${failed.slice(0, 6).map(j => `<div class="sp-row"><span class="sp-k">fail</span>${esc(runDisplayName(j))}</div>`).join("")}`, [
         { label: "Open Experiments", icon: "▤", run: () => go("experiments.html") },
       ]));
     }
     if (p.answer.stalled) {
       const stalled = allJobs.filter(j => j.stalled);
-      out.push(answerItem(`${stalled.length} stalled runs`, stalled.length ? "No recent progress" : "Nothing looks stuck", `<div class="sp-title">${stalled.length} stalled runs</div>${stalled.slice(0, 6).map(j => `<div class="sp-row"><span class="sp-k">stall</span>${esc(j.label || j.run_id)}</div>`).join("")}`, []));
+      out.push(answerItem(`${stalled.length} stalled runs`, stalled.length ? "No recent progress" : "Nothing looks stuck", `<div class="sp-title">${stalled.length} stalled runs</div>${stalled.slice(0, 6).map(j => `<div class="sp-row"><span class="sp-k">stall</span>${esc(runDisplayName(j))}</div>`).join("")}`, []));
     }
     if (p.answer.workers) {
       const ws = await getWorkers();

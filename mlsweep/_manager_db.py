@@ -35,6 +35,7 @@ import aiosqlite
 
 from mlsweep._shared import (
     NON_SCHEDULABLE_EXPERIMENT_STATUSES,
+    spec_note,
     validate_artifact_id,
     validate_run_id,
 )
@@ -1250,19 +1251,32 @@ async def optimizer_job_rows(db: aiosqlite.Connection, experiment_id: str) -> li
     )
 
 
+_ExperimentColumn = Literal["status", "name", "note", "campaign", "max_concurrent"]
+
+
+async def _set_experiment_column(
+    db: aiosqlite.Connection,
+    experiment_id: str,
+    column: _ExperimentColumn,
+    value: Any,
+) -> ExperimentRecord | None:
+    """Set one column of an experiment. Returns the updated row, or None if there's no such experiment."""
+    row = await _exec_one(
+        db,
+        f"UPDATE experiments SET {column} = ? WHERE experiment_id = ? RETURNING *",
+        (value, experiment_id),
+    )
+    await db.commit()
+    return _row_to_experiment(row) if row else None
+
+
 async def update_experiment_status(
     db: aiosqlite.Connection,
     experiment_id: str,
     status: ExperimentStatus,
 ) -> ExperimentRecord | None:
     """Update an experiment's status. Returns updated row or None."""
-    row = await _exec_one(
-        db,
-        "UPDATE experiments SET status = ? WHERE experiment_id = ? RETURNING *",
-        (status, experiment_id),
-    )
-    await db.commit()
-    return _row_to_experiment(row) if row else None
+    return await _set_experiment_column(db, experiment_id, "status", status)
 
 
 async def update_experiment_name(
@@ -1271,13 +1285,7 @@ async def update_experiment_name(
     name: str,
 ) -> ExperimentRecord | None:
     """Update an experiment's display name. Returns updated row or None."""
-    row = await _exec_one(
-        db,
-        "UPDATE experiments SET name = ? WHERE experiment_id = ? RETURNING *",
-        (name, experiment_id),
-    )
-    await db.commit()
-    return _row_to_experiment(row) if row else None
+    return await _set_experiment_column(db, experiment_id, "name", name)
 
 
 async def update_experiment_note(
@@ -1286,13 +1294,7 @@ async def update_experiment_note(
     note: str | None,
 ) -> ExperimentRecord | None:
     """Set or clear (None) an experiment's description. Returns updated row or None."""
-    row = await _exec_one(
-        db,
-        "UPDATE experiments SET note = ? WHERE experiment_id = ? RETURNING *",
-        (note, experiment_id),
-    )
-    await db.commit()
-    return _row_to_experiment(row) if row else None
+    return await _set_experiment_column(db, experiment_id, "note", note)
 
 
 async def update_experiment_campaign(
@@ -1301,13 +1303,7 @@ async def update_experiment_campaign(
     campaign: str,
 ) -> ExperimentRecord | None:
     """Move an experiment, with all its runs, to *campaign*. Returns updated row or None."""
-    row = await _exec_one(
-        db,
-        "UPDATE experiments SET campaign = ? WHERE experiment_id = ? RETURNING *",
-        (campaign, experiment_id),
-    )
-    await db.commit()
-    return _row_to_experiment(row) if row else None
+    return await _set_experiment_column(db, experiment_id, "campaign", campaign)
 
 
 # Statuses broken out in ``job_counts``, plus "total".
@@ -1902,13 +1898,7 @@ async def update_experiment_max_concurrent(
     max_concurrent: int,
 ) -> ExperimentRecord | None:
     """Set an experiment's max_concurrent cap. Returns updated row or None."""
-    row = await _exec_one(
-        db,
-        "UPDATE experiments SET max_concurrent = ? WHERE experiment_id = ? RETURNING *",
-        (max_concurrent, experiment_id),
-    )
-    await db.commit()
-    return _row_to_experiment(row) if row else None
+    return await _set_experiment_column(db, experiment_id, "max_concurrent", max_concurrent)
 
 
 # ===============================================================================
@@ -2799,14 +2789,7 @@ async def list_experiments_with_counts(
 
 def manager_note(exp: ExperimentRecord) -> str | None:
     """Why the manager paused or completed *exp*: a run control's note, or its optimizer's."""
-    for raw in (exp.controls, exp.optimize):
-        try:
-            spec = json.loads(raw) if raw else None
-        except ValueError:
-            continue
-        if isinstance(spec, dict) and spec.get("note"):
-            return str(spec["note"])
-    return None
+    return spec_note(exp.controls, exp.optimize)
 
 
 async def delete_experiment(
@@ -3173,6 +3156,12 @@ async def get_logs_with_seq_for_run(
         """,
         (experiment_id, run_id),
     )
+    # Inflating a compacted log can take a while, so it happens off the event loop.
+    return await asyncio.to_thread(_log_text_and_seq, rows)
+
+
+def _log_text_and_seq(rows: Sequence[aiosqlite.Row]) -> tuple[str, int]:
+    """The log text of *rows* (ordered by attempt, seq) and the current attempt's last seq."""
     multiple = len({row["attempt"] for row in rows}) > 1
     parts: list[str] = []
     attempt = None

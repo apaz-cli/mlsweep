@@ -19,7 +19,6 @@ with 409 and the current contents, so nothing is overwritten silently.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import hashlib
 import json
 import logging
@@ -48,6 +47,7 @@ from mlsweep._manager_http import (
     _json_dumps,
     _json_response,
     _not_found,
+    _not_found_exc,
     untrusted_file_headers,
 )
 
@@ -283,7 +283,7 @@ def _existing_param(request: web.Request, svc: NotesService) -> tuple[str, Path]
     try:
         return rel, _notes.resolve(svc.root, rel, must_exist=True)
     except FileNotFoundError:
-        raise _file_not_found() from None
+        raise _not_found_exc("file not found") from None
     except _notes.PathError as exc:
         raise _bad_request(str(exc)) from None
 
@@ -295,10 +295,6 @@ def _body_path(svc: NotesService, body: dict[str, Any]) -> tuple[str, Path]:
         return rel, _notes.resolve(svc.root, rel)
     except _notes.PathError as exc:
         raise _bad_request(str(exc)) from None
-
-
-def _file_not_found() -> web.HTTPNotFound:
-    return web.HTTPNotFound(text=json.dumps({"error": "file not found"}), content_type="application/json")
 
 
 def _int_query(request: web.Request, name: str, default: int) -> int:
@@ -543,7 +539,7 @@ async def notes_raw(request: web.Request) -> web.StreamResponse:
     svc = _service(request)
     rel, p = _existing_param(request, svc)
     if not p.is_file():
-        raise _file_not_found()
+        raise _not_found_exc("file not found")
     headers = untrusted_file_headers(rel, as_text=_notes.kind_of(rel) in ("md", "text"),
                                      download=request.query.get("download") == "1")
     return web.FileResponse(p, headers=headers)

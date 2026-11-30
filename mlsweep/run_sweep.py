@@ -13,7 +13,6 @@ import base64
 import collections
 import importlib.metadata
 import json
-import math
 import os
 import re
 import secrets
@@ -53,11 +52,10 @@ from mlsweep._writers import (
 )
 from mlsweep._shared import (
     DEFAULT_MANAGER_URL, _BOLD, _GREEN, _RED, _YELLOW, _CYAN, _MAGENTA, _BLUE,
-    _RESET, _git_root, _mlsweep_dir, mlsweep_dir_id, set_color, strip_color_flag, validate_campaign,
+    _RESET, _git_root, _mlsweep_dir, mlsweep_dir_id, set_color, spec_note, strip_color_flag, validate_campaign,
     validate_experiment_dir,
 )
 
-REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = _git_root(os.getcwd()) or os.getcwd()
 
 _DIM_COLORS = [_CYAN, _YELLOW, _MAGENTA, _BLUE]
@@ -1167,22 +1165,9 @@ def _get_experiment(manager: str, token: str, experiment_id: str, campaign: str 
     return resp if status == 200 and isinstance(resp, dict) else {}
 
 
-def experiment_status(manager: str, token: str, experiment_id: str, campaign: str | None = None) -> str | None:
-    """The experiment's status (running, paused, completed, aborted), or None if unknown."""
-    return _get_experiment(manager, token, experiment_id, campaign).get("status")
-
-
 def manager_note(exp: dict[str, Any]) -> str | None:
     """Why the manager paused or completed an experiment (a run control, or a Bayesian sweep's optimizer)."""
-    for field in ("controls", "optimize"):
-        raw = exp.get(field)
-        try:
-            spec = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError:
-            continue
-        if isinstance(spec, dict) and spec.get("note"):
-            return str(spec["note"])
-    return None
+    return spec_note(exp.get("controls"), exp.get("optimize"))
 
 
 def awaits_more_runs(manager: str, token: str, experiment_id: str, campaign: str | None = None) -> bool:
@@ -1431,6 +1416,19 @@ def _ws_stream_url(manager: str, experiment_id: str, token: str, campaign: str |
     return _with_campaign(f"{ws_url}/ws/experiments/{experiment_id}?token={token}", campaign)
 
 
+def _print_variations(variations: list[dict[str, Any]], command: list[str], extra: list[str]) -> None:
+    """Print each run's name, its flags coloured by dimension, and its full command."""
+    for var in variations:
+        colored = []
+        for ci, (key, val) in enumerate(var["combo"].items()):
+            flags = var["effective_options"].get(key, {}).get("_flags", {}).get(val, [])
+            if flags:
+                color = _DIM_COLORS[ci % len(_DIM_COLORS)]
+                colored.append(f"{color}{' '.join(flags)}{_RESET}")
+        sweep_print(f"{_GREEN}{var['name']}{_RESET}: {' '.join(colored)}")
+        sweep_print(f"{' '.join(list(command) + var['overrides'] + list(extra))}\n")
+
+
 _FINISHED_STATUSES = ("done", "failed", "xfailed", "cancelled", "pruned")
 
 
@@ -1466,7 +1464,6 @@ def _stream_status_live(
 
     # Track job statuses
     job_status: dict[str, dict[str, Any]] = {}
-    total_jobs = 0
     done_jobs = 0
 
     # Writer state
@@ -1501,10 +1498,9 @@ def _stream_status_live(
             event_type = event.get("type", "unknown")
             run_id = event.get("run_id", "")
 
-            if event_type in ("job_updated", "run_result", "job_done"):
+            if event_type in ("job_updated", "job_done"):
                 previous = job_status.get(run_id, {}).get("status", "")
-                # run_result is the current manager event; job_done is the canonical name
-                if event_type in ("run_result", "job_done"):
+                if event_type == "job_done":
                     success = event.get("success", False)
                     status = "done" if success else (event.get("status") or "failed")
                 else:
@@ -1544,11 +1540,10 @@ def _stream_status_live(
                     except Exception as e:
                         sweep_print(f"  {_YELLOW}WARN{_RESET}  Writer on_metric failed for {run_id}: {e}")
 
-            elif event_type in ("job_dispatched", "run_dispatched"):
+            elif event_type == "job_dispatched":
                 job_status[run_id] = {"status": "dispatched"}
-                total_jobs = max(total_jobs, len(job_status))
 
-            elif event_type in ("job_started", "run_started"):
+            elif event_type == "job_started":
                 job_status[run_id] = {"status": "running"}
 
             elif event_type == "status_updated":
@@ -1561,7 +1556,7 @@ def _stream_status_live(
                 break
 
             # Print current status table
-            _render_status_table(job_status, total_jobs)
+            _render_status_table(job_status)
 
     except KeyboardInterrupt:
         sweep_print(f"\n  {_YELLOW}Interrupted{_RESET}")
@@ -1593,7 +1588,6 @@ def _stream_status_live(
 
 def _render_status_table(
     job_status: dict[str, dict[str, Any]],
-    total_jobs: int,
     max_display: int = 20,
 ) -> None:
     """Render a compact status table in-place (overwrite terminal lines)."""
@@ -1968,12 +1962,7 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
 
     # Connect WebSocket with since=now to only get new events
     ws_url = _ws_stream_url(manager, parsed.experiment_id, token, campaign)
-    # Append since parameter for new events only
-    since = time.time()
-    if "?" in ws_url:
-        ws_url += f"&since={since}"
-    else:
-        ws_url += f"?since={since}"
+    ws_url += f"&since={time.time()}"
 
     ws = (connect or _WebSocket)(ws_url, token, timeout=10.0)
     try:
@@ -1992,7 +1981,7 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
         for event in ws.iter_events():
             event_type = event.get("type", "unknown")
             run_id = event.get("run_id", "")
-            if event_type in ("job_done", "run_result") and not event.get("success", False):
+            if event_type == "job_done" and not event.get("success", False):
                 failed = True
 
             if emit_json:
@@ -2001,13 +1990,13 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
                     break
                 continue
 
-            if event_type in ("job_started", "run_started"):
+            if event_type == "job_started":
                 sweep_print(f"  {_CYAN}▶ START {_RESET} {run_id}")
                 worker = event.get("worker_id", "")
                 if worker:
                     sweep_print(f"         on worker {worker}")
 
-            elif event_type in ("job_done", "run_result"):
+            elif event_type == "job_done":
                 success = event.get("success", False)
                 elapsed = event.get("elapsed")
                 elapsed_str = f" ({elapsed:.1f}s)" if isinstance(elapsed, (int, float)) else ""
@@ -2016,7 +2005,7 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
                 else:
                     sweep_print(f"  {_RED}✗ FAIL {_RESET} {run_id}{elapsed_str}")
 
-            elif event_type in ("job_dispatched", "run_dispatched"):
+            elif event_type == "job_dispatched":
                 sweep_print(f"  {_YELLOW}→ DISPATCHED {_RESET} {run_id}")
 
             elif event_type == "metric":
@@ -2409,15 +2398,7 @@ def _main() -> None:
         if spec is not None:
             from mlsweep._bayes import suggest
             variations = suggest(spec, [], min(spec["n_initial"], spec["budget"]))
-        for var in variations:
-            colored = []
-            for ci, (key, val) in enumerate(var["combo"].items()):
-                flags = var["effective_options"].get(key, {}).get("_flags", {}).get(val, [])
-                if flags:
-                    color = _DIM_COLORS[ci % len(_DIM_COLORS)]
-                    colored.append(f"{color}{' '.join(flags)}{_RESET}")
-            sweep_print(f"{_GREEN}{var['name']}{_RESET}: {' '.join(colored)}")
-            sweep_print(f"{' '.join(list(command) + var['overrides'] + list(extra))}\n")
+        _print_variations(variations, command, extra)
         sweep_print(f"\n{_CYAN}{'=' * 80}{_RESET}")
         sweep_print(f"{_BOLD}DRY RUN{_RESET} — {_GREEN}{len(variations)}{_RESET} runs would be submitted to manager")
         sweep_print(f"{_CYAN}{'=' * 80}{_RESET}")
@@ -2443,15 +2424,7 @@ def _main() -> None:
     _check_duplicate_run_names(variations)
 
     # ── List variations ────────────────────────────────────────────────────
-    for var in variations:
-        colored = []
-        for ci, (key, val) in enumerate(var["combo"].items()):
-            flags = var["effective_options"].get(key, {}).get("_flags", {}).get(val, [])
-            if flags:
-                color = _DIM_COLORS[ci % len(_DIM_COLORS)]
-                colored.append(f"{color}{' '.join(flags)}{_RESET}")
-        sweep_print(f"{_GREEN}{var['name']}{_RESET}: {' '.join(colored)}")
-        sweep_print(f"{' '.join(list(command) + var['overrides'] + list(extra))}\n")
+    _print_variations(variations, command, extra)
 
     # ── 1. Snapshot the code, uploading only what the manager lacks ────────
     sweep_print("Snapshotting project code...")
@@ -2541,7 +2514,7 @@ def _main() -> None:
     # ── 5. Stream or fetch ─────────────────────────────────────────────────
     if args.stream:
         sweep_print(f"\n{'=' * 80}")
-        sweep_print(f"Streaming live status (Ctrl+C to stop)")
+        sweep_print("Streaming live status (Ctrl+C to stop)")
         sweep_print(f"{'=' * 80}\n")
 
         _stream_status_live(manager, token, experiment_id,
@@ -2551,7 +2524,7 @@ def _main() -> None:
                             campaign=campaign)
     elif args.fetch:
         sweep_print(f"\n{'=' * 80}")
-        sweep_print(f"Fetching results...")
+        sweep_print("Fetching results...")
         sweep_print(f"{'=' * 80}")
         metric = info.get("metric") or optimize_cfg.get("metric", "loss")
         goal = info.get("goal") or optimize_cfg.get("goal", "minimize")

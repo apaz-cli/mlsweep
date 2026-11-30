@@ -1045,14 +1045,6 @@ function modeForLang(lang) {
     rs: "text/x-rustsrc", rust: "text/x-rustsrc", go: "text/x-go", golang: "text/x-go" };
   return map[l] || null;
 }
-function modeForPath(p) {
-  const e = extOf(p);
-  const map = { py: "python", sh: "shell", bash: "shell", zsh: "shell", js: "javascript", ts: "text/typescript", json: "application/json",
-    jsonl: "application/json", yaml: "yaml", yml: "yaml", toml: "toml", diff: "diff", patch: "diff", c: "text/x-csrc", h: "text/x-csrc",
-    cc: "text/x-c++src", cpp: "text/x-c++src", hpp: "text/x-c++src", cu: "text/x-c++src", java: "text/x-java", html: "xml", xml: "xml", svg: "xml",
-    rs: "text/x-rustsrc", go: "text/x-go" };
-  return map[e] || null;
-}
 
 // One editor per group (makeGroup); each shows one tab's CodeMirror doc at a time.
 function makeEditor(group) { return {

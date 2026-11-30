@@ -19,9 +19,7 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import stat
-import tempfile
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -30,6 +28,7 @@ from typing import Any
 from urllib.parse import unquote
 
 from mlsweep._shared import _resolve_safe_subpath
+from mlsweep._shared import atomic_write as atomic_write  # re-exported for the notes modules
 
 MAX_TEXT_BYTES = 4 * 1024 * 1024        # larger files are not parsed or searched
 MAX_WRITE_BYTES = 8 * 1024 * 1024        # largest text file the UI may save
@@ -192,26 +191,6 @@ def read_text(path: Path, limit: int = MAX_TEXT_BYTES) -> str | None:
         return data.decode("utf-8")
     except UnicodeDecodeError:
         return None
-
-
-def atomic_write(path: Path, data: bytes) -> None:
-    """Replace *path* in one step, so a sync never commits a half-written file."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".mlsweep-tmp-")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        if path.exists():
-            shutil.copymode(path, tmp)
-        else:
-            os.chmod(tmp, 0o644)
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
 
 
 # ── markdown scanning ──────────────────────────────────────────────────────────

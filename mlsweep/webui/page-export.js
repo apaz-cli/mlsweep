@@ -145,6 +145,7 @@ document.querySelectorAll("#runs-toggle button").forEach(b => {
 // Job counts change as sweeps run.  Refresh them without rebuilding the
 // selects, which would close one the user has open.
 setInterval(async () => {
+  if (document.hidden) return;
   const seq = ++expsSeq;
   try {
     const r = await apiFetch("/api/experiments");
@@ -187,13 +188,8 @@ wbSubmit.addEventListener("click", async () => {
   wbError.classList.add("hidden");
   wbSubmit.disabled = true;
   try {
-    const r = await apiFetch(pageHref("/api/export/wandb", scopeQuery()), {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ project, entity: entity || null, api_key: wbKey.value.trim() || null, only_done: onlyDone }),
-    });
-    const data = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+    await apiJSON(pageHref("/api/export/wandb", scopeQuery()), "POST",
+                  { project, entity: entity || null, api_key: wbKey.value.trim() || null, only_done: onlyDone });
     wbKey.value = "";
     pollExports();
   } catch (e) {

@@ -284,7 +284,7 @@ function renderPause(scheduler) {
 
 async function setPaused(workerId, paused) {
   try {
-    renderPause(await apiJSON("POST", `/api/scheduler/${paused ? "pause" : "unpause"}`,
+    renderPause(await apiJSON(`/api/scheduler/${paused ? "pause" : "unpause"}`, "POST",
                               workerId ? { worker_id: workerId } : {}));
   } catch (e) {
     await mlAlert("Failed: " + e.message);
@@ -306,15 +306,6 @@ let lastWorkers = [];
 const selectedGpus = new Map();   // worker_id → Set of GPU indices
 let dragging = null;              // {expId, runId} while a run chip is dragged
 let pendingRender = false;
-
-function apiJSON(method, path, body) {
-  return apiFetch(path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
-    .then(async r => {
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
-      return data;
-    });
-}
 
 function gpuState(w, g) {
   const inPool = (w.gpus || []).includes(g);
@@ -527,7 +518,7 @@ function renderWorkers(workers) {
 // ── GPU pool actions ──────────────────────────────────────────────────────────
 
 async function patchDevices(workerId, body) {
-  try { await apiJSON("PATCH", `/api/workers/${encodeURIComponent(workerId)}/devices`, body); }
+  try { await apiJSON(`/api/workers/${encodeURIComponent(workerId)}/devices`, "PATCH", body); }
   catch (e) { await mlAlert("Failed: " + e.message); }
   await refresh();
 }
@@ -620,7 +611,7 @@ function gpuItems(w, g) {
 async function reschedule(expId, runId, workerId, gpus) {
   const body = workerId ? { worker_id: workerId, ...(gpus ? { gpus } : {}) } : {};
   try {
-    await apiJSON("POST", `/api/jobs/${encodeURIComponent(runId)}/reschedule?experiment_id=${encodeURIComponent(expId)}`, body);
+    await apiJSON(`/api/jobs/${encodeURIComponent(runId)}/reschedule?experiment_id=${encodeURIComponent(expId)}`, "POST", body);
   } catch (e) { await mlAlert("Could not move the run: " + e.message); }
   await refresh();
 }

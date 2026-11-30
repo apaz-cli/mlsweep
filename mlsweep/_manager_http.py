@@ -779,7 +779,7 @@ async def handle_update_experiment_campaign(request: web.Request) -> web.Respons
     state: ManagerState = request.config_dict[STATE_KEY]
     experiment_id = request.match_info["experiment_id"]
     body = await _json_body(request)
-    target = body.get("campaign") if isinstance(body, dict) else None
+    target = body.get("campaign")
     if not target:
         return _error_response("'campaign' is required")
     try:
@@ -1040,8 +1040,6 @@ async def handle_patch_optimizer(request: web.Request) -> web.Response:
     state: ManagerState = request.config_dict[STATE_KEY]
     experiment_id = request.match_info["experiment_id"]
     body = await _json_body(request)
-    if not isinstance(body, dict):
-        return _error_response("body must be an object")
     for field in ("budget", "max_failures"):
         value = body.get(field)
         if field in body and (not isinstance(value, int) or isinstance(value, bool) or value < 1):
@@ -1105,8 +1103,6 @@ async def handle_patch_controls(request: web.Request) -> web.Response:
     state: ManagerState = request.config_dict[STATE_KEY]
     experiment_id = request.match_info["experiment_id"]
     body = await _json_body(request)
-    if not isinstance(body, dict):
-        return _error_response("body must be an object")
     unknown = sorted(set(body) - CONTROL_KEYS)
     if unknown:
         return _error_response(f"unknown field(s) {unknown}")
@@ -1207,7 +1203,7 @@ async def handle_delete_experiment(request: web.Request) -> web.Response:
     leave orphaned processes running for a deleted experiment), then the rows
     are removed.  Pending jobs simply vanish from the scheduler's DB query.
     """
-    db: aiosqlite.Connection = request.config_dict[DB_KEY]
+    request.config_dict[DB_KEY]
     state: ManagerState = request.config_dict[STATE_KEY]
     experiment_id = request.match_info["experiment_id"]
 
@@ -1292,7 +1288,7 @@ async def handle_list_experiment_jobs(request: web.Request) -> web.Response:
     now = time.time()
     out: list[dict[str, Any]] = []
     for job in jobs:
-        d = dataclasses.asdict(job)
+        d = dict(vars(job))  # JobRecord is flat, so a shallow copy is enough
         d["code_files"] = code_files.get(job.artifact_id or "")  # files in the run's code snapshot
         if job.status == "running":
             run = state.runs.get((experiment_id, job.run_id))
@@ -1401,7 +1397,7 @@ async def handle_list_jobs(request: web.Request) -> web.Response:
         jobs = await list_jobs_by_status(db, status, limit=limit, campaign=campaign)  # type: ignore[arg-type]
 
     code_files = await snapshot_file_counts(db, (j.artifact_id for j in jobs))
-    return _json_response([{**dataclasses.asdict(j), "code_files": code_files.get(j.artifact_id or "")}
+    return _json_response([{**vars(j), "code_files": code_files.get(j.artifact_id or "")}
                            for j in jobs])
 
 
@@ -1421,7 +1417,7 @@ async def handle_find_runs(request: web.Request) -> web.Response:
     jobs = await list_jobs_by_run_id(
         db, run_id, experiment_id=request.query.get("experiment_id"), campaign=request.query.get("campaign")
     )
-    return _json_response([dataclasses.asdict(j) for j in jobs])
+    return _json_response([dict(vars(j)) for j in jobs])
 
 
 @routes.post("/api/jobs")
@@ -2198,21 +2194,23 @@ async def handle_list_job_artifacts(request: web.Request) -> web.Response:
     mlsweep_dir: Path = request.config_dict[DIR_KEY]
     artifacts_dir = mlsweep_dir / "experiments" / experiment_id / run_id / "artifacts"
 
-    if not artifacts_dir.is_dir():
-        return _json_response([])
+    return _json_response(await asyncio.to_thread(_list_artifacts, artifacts_dir))
 
+
+def _list_artifacts(artifacts_dir: Path) -> list[dict[str, Any]]:
+    """``{path, size, modified}`` for each file under *artifacts_dir*, sorted by path."""
+    if not artifacts_dir.is_dir():
+        return []
     files = []
     for p in sorted(artifacts_dir.rglob("*")):
         if p.is_file():
-            rel = str(p.relative_to(artifacts_dir)).replace("\\", "/")
             stat = p.stat()
             files.append({
-                "path": rel,
+                "path": p.relative_to(artifacts_dir).as_posix(),
                 "size": stat.st_size,
                 "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
             })
-
-    return _json_response(files)
+    return files
 
 
 @routes.get("/api/experiments/{experiment_id}/jobs/{run_id}/artifacts.zip")
@@ -2246,9 +2244,16 @@ async def handle_zip_experiment_artifacts(request: web.Request) -> web.StreamRes
     )
 
 
-@routes.get("/api/experiments/{experiment_id}/metrics.zip")
-async def handle_zip_experiment_metrics(request: web.Request) -> web.StreamResponse:
-    """Serve a zip of all metrics files (JSONL) for every run in an experiment."""
+async def _zip_per_run(
+    request: web.Request,
+    fetch: Callable[[Any, str, str], Awaitable[str | None]],
+    ext: str,
+    label: str,
+) -> web.StreamResponse:
+    """Serve a zip with one ``<run_id>.<ext>`` entry per run that has content.
+
+    Entries are fetched one at a time and deflated off the event loop.
+    """
     experiment_id = request.match_info["experiment_id"]
     db = request.config_dict[DB_KEY]
 
@@ -2259,33 +2264,29 @@ async def handle_zip_experiment_metrics(request: web.Request) -> web.StreamRespo
     async def fill(tmp_path: str) -> None:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for job in jobs:
-                rows = await get_metrics_for_run(db, job.run_id, experiment_id)
-                if rows:
-                    # Like the metrics endpoint: NaN and inf as null, so each line is JSON.
-                    jsonl = "\n".join(_json_dumps(row) for row in rows)
-                    zf.writestr(f"{job.run_id}.jsonl", jsonl)
+                text = await fetch(db, job.run_id, experiment_id)
+                if text:
+                    await asyncio.to_thread(zf.writestr, f"{job.run_id}.{ext}", text)
 
-    return await _serve_temp_zip(fill, f"{experiment_id[:16]}-metrics.zip")
+    return await _serve_temp_zip(fill, f"{experiment_id[:16]}-{label}.zip")
+
+
+async def _metrics_jsonl(db: Any, run_id: str, experiment_id: str) -> str | None:
+    # Like the metrics endpoint: NaN and inf as null, so each line is JSON.
+    rows = await get_metrics_for_run(db, run_id, experiment_id)
+    return "\n".join(_json_dumps(row) for row in rows) if rows else None
+
+
+@routes.get("/api/experiments/{experiment_id}/metrics.zip")
+async def handle_zip_experiment_metrics(request: web.Request) -> web.StreamResponse:
+    """Serve a zip of all metrics files (JSONL) for every run in an experiment."""
+    return await _zip_per_run(request, _metrics_jsonl, "jsonl", "metrics")
 
 
 @routes.get("/api/experiments/{experiment_id}/logs.zip")
 async def handle_zip_experiment_logs(request: web.Request) -> web.StreamResponse:
     """Serve a zip of all log files for every run in an experiment."""
-    experiment_id = request.match_info["experiment_id"]
-    db = request.config_dict[DB_KEY]
-
-    jobs = await list_jobs_by_experiment(db, experiment_id)
-    if not jobs:
-        return _error_response(f"no jobs in experiment {experiment_id!r}", status=404)
-
-    async def fill(tmp_path: str) -> None:
-        with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
-            for job in jobs:
-                text = await get_logs_for_run(db, job.run_id, experiment_id)
-                if text:
-                    zf.writestr(f"{job.run_id}.log", text)
-
-    return await _serve_temp_zip(fill, f"{experiment_id[:16]}-logs.zip")
+    return await _zip_per_run(request, get_logs_for_run, "log", "logs")
 
 
 @routes.get("/api/experiments/{experiment_id}/jobs/{run_id}/artifacts/{path:.*}")
@@ -2627,8 +2628,6 @@ async def handle_export_wandb(request: web.Request) -> web.Response:
     """
     db: aiosqlite.Connection = request.config_dict[DB_KEY]
     body = await _json_body(request)
-    if not isinstance(body, dict):
-        return _error_response("body must be a JSON object")
     project = str(body.get("project") or "").strip()
     if not project:
         return _error_response("project is required")

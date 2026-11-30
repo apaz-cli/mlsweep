@@ -528,6 +528,19 @@ function fmtEta(s) {
   return `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}m`;
 }
 
+// POST a run verb (cancel, retry) and report a failure; the caller refreshes.
+// Resolves to whether it worked.
+async function postRunAction(expId, runId, action) {
+  const r = await apiFetch(`/api/jobs/${encodeURIComponent(runId)}/${action}?experiment_id=${encodeURIComponent(expId)}`, { method: "POST" });
+  if (!r.ok) { const body = await r.json().catch(() => ({})); await mlAlert(`${action} failed: ${body.error || r.status}`); }
+  return r.ok;
+}
+
+// A run's command as one line (the manager stores it as a JSON list).
+function commandText(j) {
+  try { return JSON.parse(j.command || "[]").join(" "); } catch { return j.command || ""; }
+}
+
 // A run's display name: its label, or its run ID if it has none.
 function runDisplayName(j) {
   return j.label || j.run_id;
