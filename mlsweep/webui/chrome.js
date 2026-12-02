@@ -223,6 +223,11 @@ const MLChrome = (() => {
   ];
   const root = document.documentElement;
 
+  // Reveal a booting page's content (see .boot-hide in common.css).  Pages
+  // call it after their first render; the timer covers a slow or failed load.
+  function ready() { root.classList.remove("booting"); }
+  if (root.classList.contains("booting")) setTimeout(ready, 1500);
+
   function showTheme(dark) {
     if (dark) root.setAttribute("data-theme", "dark"); else root.removeAttribute("data-theme");
     const btn = document.getElementById("theme-toggle");
@@ -306,8 +311,10 @@ const MLChrome = (() => {
     const h = handle || make("div", { className: "resizer" });
     if (!handle) { if (side === "left") panel.after(h); else panel.before(h); }
     h.title = "Drag to resize; double-click for the default width";
+    // Pages can share one *name* (the left sidebars do, so the width carries
+    // from page to page); each clamps it to its own limits.
     const saved = MLPrefs.get(name);
-    if (typeof saved === "number") set(saved);
+    if (typeof saved === "number") set(Math.max(min, Math.min(max, saved)));
     const refit = () => { window.dispatchEvent(new Event("resize")); if (onResize) onResize(); };
     h.addEventListener("pointerdown", e => {
       if (e.button !== 0) return;
@@ -338,7 +345,7 @@ const MLChrome = (() => {
     h.addEventListener("dblclick", () => { MLPrefs.remove(name); set(null); refit(); });
   }
 
-  return { PAGES: PAGES.map(([page]) => page), pages: PAGES, nav, collapsibleSidebar, resizable };
+  return { PAGES: PAGES.map(([page]) => page), pages: PAGES, nav, collapsibleSidebar, resizable, ready };
 })();
 
 // The Ctrl/Cmd+K palette (palette.js, searching through search-core.js) on every page.

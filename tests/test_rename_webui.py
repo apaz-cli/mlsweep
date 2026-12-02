@@ -163,7 +163,7 @@ def test_system_page_shows_whole_run_and_experiment_ids(mgr, page):
     page.eval(f"renderInFlight([{json.dumps(job)}])")
 
     row = "document.querySelector('#inflight-tbody tr')"
-    run_cell, exp_cell = page.eval(f"[...{row}.cells].slice(0, 2).map(c => c.textContent)")
+    run_cell, exp_cell = page.eval(f"[...{row}.cells].slice(1, 3).map(c => c.textContent)")
     assert run_cell == f"<i>muon</i> {rid}"
     assert exp_cell == eid
     # Long IDs wrap inside the table rather than spilling out of it.

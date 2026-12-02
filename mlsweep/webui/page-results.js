@@ -2,9 +2,23 @@ const _urlParams = new URLSearchParams(location.search);
 document.addEventListener("mlthemechange", () => { if (DATA) buildActiveChart(); });
 const INIT_EXP = _urlParams.get("experiment") || "";
 const INIT_RUN = _urlParams.get("run") || "";
+// The rest of the view, as syncUrl writes it.  It applies to INIT_EXP's first load.
+const TABS = ["curves", "sensitivity", "optimization"];
+const INIT_VIEW = {
+  tab: TABS.includes(_urlParams.get("tab")) ? _urlParams.get("tab") : "curves",
+  metric: _urlParams.get("metric"),
+  color: _urlParams.get("color"),
+  smooth: Math.min(0.99, Math.max(0, parseFloat(_urlParams.get("smooth")) || 0)),
+  maximize: _urlParams.get("maximize") === "1",
+  hiddenRuns: _urlParams.getAll("hide_run"),
+  // dim -> the values unchecked in its filter
+  unchecked: Object.fromEntries([..._urlParams.keys()].filter(k => k.startsWith("hide."))
+    .map(k => [k.slice(5), _urlParams.getAll(k)])),
+};
+let _viewFromUrl = false;  // set while INIT_EXP's first load applies INIT_VIEW
 
 MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width_results", min: 180, max: 520 });
+MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
 
 // ── Constants & state (from visualize.py verbatim) ────────────────────────────
 
@@ -24,14 +38,14 @@ const currentPalette = () =>
 let DATA         = null;  // experiment metadata (dims, runs, metricNames, subDims)
 let METRIC_CACHE = {};    // metric_name → {run_hash: {steps, values}}, loaded on demand
 let colorBy      = null;  // dim name to color by (curves tab)
-let metric       = "loss";
-let smoothAlpha  = 0;     // EMA alpha; 0 = disabled
+let metric       = INIT_VIEW.metric || "loss";
+let smoothAlpha  = INIT_VIEW.smooth;  // EMA alpha; 0 = disabled
 let filters      = {};    // dim → Set of visible values
 let METRIC_NAMES = [];    // populated by buildMetricSelect
 
-let activeTab    = "curves";
+let activeTab    = INIT_VIEW.tab;
 const dirtyTabs  = new Set(["curves", "sensitivity", "optimization"]);
-let optMinimize  = true;   // true = lower metric is better
+let optMinimize  = !INIT_VIEW.maximize;  // true = lower metric is better
 let selectedRun  = INIT_RUN || null;  // run highlighted in the curves chart
 let hiddenRuns   = new Set();         // runs hidden with the highlight bar's Hide
 let _chartRunHashes = [];             // line-trace order in chart-curves
@@ -67,6 +81,7 @@ function renderTab(name) {
 
 function setTab(name) {
   activeTab = name;
+  syncUrl();
   document.querySelectorAll(".tab").forEach(b =>
     b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".curves-only").forEach(el =>
@@ -88,6 +103,7 @@ function setTab(name) {
 
 // Mark all tabs dirty and re-render the active one. Called when data changes.
 function buildActiveChart() {
+  syncUrl();
   if (typeof Plotly === "undefined") return;  // Plotly not yet loaded
   dirtyTabs.add("curves");
   dirtyTabs.add("sensitivity");
@@ -97,7 +113,48 @@ function buildActiveChart() {
 
 
 
+// ── The view in the address ──────────────────────────────────────────────────
+// Reloading the page or sending its link shows the same view.  Defaults are
+// left out.  Written a moment after the last change, as a dragged slider
+// would otherwise replace the history entry on every step.
+const VIEW_KEYS = ["experiment", "run", "tab", "metric", "color", "smooth", "maximize", "hide_run"];
+let _syncTimer = null;
+function syncUrl() {
+  clearTimeout(_syncTimer);
+  _syncTimer = setTimeout(writeUrl, 150);
+}
+function writeUrl() {
+  if (_viewFromUrl) return;  // the address still holds the view being applied
+  const u = new URL(location.href);
+  for (const k of [...u.searchParams.keys()])
+    if (VIEW_KEYS.includes(k) || k.startsWith("hide.")) u.searchParams.delete(k);
+  const p = u.searchParams;
+  if (LOADED_EXP) p.set("experiment", LOADED_EXP);
+  if (DATA) {
+    if (selectedRun) p.set("run", selectedRun);
+    if (activeTab !== "curves") p.set("tab", activeTab);
+    if (metric) p.set("metric", metric);
+    if (colorBy && colorBy !== Object.keys(DATA.dims)[0]) p.set("color", colorBy);
+    if (smoothAlpha) p.set("smooth", smoothAlpha.toFixed(2));
+    if (!optMinimize) p.set("maximize", "1");
+    for (const h of hiddenRuns) p.append("hide_run", h);
+    for (const [dim, vals] of Object.entries(DATA.dims))
+      for (const v of vals) if (filters[dim] && !filters[dim].has(v)) p.append("hide." + dim, v);
+  }
+  const next = u.pathname + u.search + u.hash;
+  if (next !== location.pathname + location.search + location.hash) history.replaceState(null, "", next);
+}
+
 // ── Shared helpers (from visualize.py verbatim) ───────────────────────────────
+
+// Steps and trials are whole numbers.  Over a short span Plotly would tick at
+// halves, so tick every 1 there; over a longer one its ticks are whole already.
+// *xs*: at least the smallest and largest.
+function integerTicks(xs) {
+  let lo = Infinity, hi = -Infinity;
+  for (const x of xs) { if (x < lo) lo = x; if (x > hi) hi = x; }
+  return hi - lo <= 10 ? { dtick: 1 } : {};
+}
 
 function cssVar(name) {
   return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
@@ -286,7 +343,7 @@ function buildCurvesChart() {
 
   Plotly.react("chart-curves", traces, {
     margin: { t: 20, r: 20, b: 50, l: 60 },
-    xaxis: { title: "step", gridcolor: plotGrid, color: plotText },
+    xaxis: { title: "step", gridcolor: plotGrid, color: plotText, ...integerTicks(lineTraces.flatMap(t => t.x.length ? [t.x[0], t.x[t.x.length - 1]] : [])) },
     yaxis: { title: metric, gridcolor: plotGrid, color: plotText, autorange: true },
     paper_bgcolor: plotBg, plot_bgcolor: plotBg,
     legend: { groupclick: "toggleitem", font: { size: 11, color: plotText } },
@@ -328,6 +385,7 @@ function buildCurvesChart() {
 
 function setSelectedRun(hash) {
   selectedRun = hash;
+  syncUrl();
   applyRunSelection();
 }
 
@@ -454,13 +512,46 @@ function renderRunSummary(r) {
   document.getElementById("run-bar-main").innerHTML =
     `<span class="color-swatch" style="background:${escHtml(color)}"></span>`
     + `<span class="rb-name" title="${escHtml(r.hash)}" ${mlEntityAttrs(DATA.experiment, r.hash, { title: r.name, skip: "results", codeFiles: job?.code_files })}>${escHtml(r.name)}</span>`
-    + (job ? `<span${job.reason ? ` title="${escHtml(job.reason)}"` : ""}>${badge(job.status)}</span>` : "")
+    + (job ? `<span class="rb-status"${job.reason ? ` title="${escHtml(job.reason)}"` : ""}>${badge(job.status)}</span>` : "")
     + `<span class="rb-pills">${pills}</span>`;
+  fitPills();
   document.getElementById("run-bar-links").innerHTML =
     viewButtons(MLViews.runItems(DATA.experiment, r.hash, { skip: "results", codeFiles: job?.code_files }))
     + `<button class="btn-link" title="Hide this run from the charts" ${act("hideRun", r.hash)}>Hide</button>`
     + `<button class="btn-link" title="Clear the highlight (Esc)" ${act("setSelectedRun", null)}>✕</button>`;
 }
+
+// The bar has one line, so settings that do not fit fold into a "+N" pill
+// whose menu filters the same way the pills do.
+function fitPills() {
+  const box = document.querySelector("#run-bar-main:not([hidden]) .rb-pills");
+  if (!box) return;
+  box.querySelector(".rb-more")?.remove();
+  const pills = [...box.querySelectorAll(".rb-pill")];
+  pills.forEach(p => { p.hidden = false; });
+  if (box.scrollWidth <= box.clientWidth) return;
+  const more = document.createElement("button");
+  more.className = "rb-pill rb-more";
+  more.dataset.act = "morePills";
+  box.append(more);
+  let n = 0;
+  do {
+    pills[pills.length - 1 - n].hidden = true;
+    n++;
+    more.textContent = `+${n}`;
+  } while (n < pills.length && box.scrollWidth > box.clientWidth);
+  more.title = pills.filter(p => p.hidden).map(p => p.textContent).join("\n");
+}
+
+function morePills() {
+  const items = [...this.parentNode.querySelectorAll(".rb-pill[hidden]")].map(p => {
+    const [k, v] = JSON.parse(p.dataset.args);
+    return { label: `${k}=${v}`, title: p.title, run: () => showOnly(k, v) };
+  });
+  const r = this.getBoundingClientRect();
+  mlMenuAt(r.left, r.bottom + 2, items);
+}
+window.addEventListener("resize", fitPills);
 
 // No run highlighted: the experiment's status and run counts by status (the
 // name and the chart's status line are fixed elements beside them), and its
@@ -468,11 +559,10 @@ function renderRunSummary(r) {
 const COUNT_ORDER = ["running", "dispatched", "pending", "done", "failed", "xfailed", "cancelled", "pruned"];
 function renderExpSummary() {
   const countsEl = document.getElementById("exp-bar-counts");
-  const hintEl = document.getElementById("exp-bar-hint");
   const links = document.getElementById("run-bar-links");
   const expId = LOADED_EXP;
   if (!expId || !DATA) {
-    countsEl.innerHTML = hintEl.textContent = links.innerHTML = "";
+    countsEl.innerHTML = links.innerHTML = "";
     return;
   }
   const exp = ALL_EXPS.find(e => e.experiment_id === expId);
@@ -482,7 +572,6 @@ function renderExpSummary() {
     (COUNT_ORDER.indexOf(a) + 1 || 99) - (COUNT_ORDER.indexOf(b) + 1 || 99));
   countsEl.innerHTML = (exp?.status ? badge(exp.status) : "")
     + statuses.map(st => badge(st, `${counts[st]} ${st}`)).join("");
-  hintEl.textContent = _chartRunHashes.length && activeTab === "curves" ? "Click a curve to highlight its run" : "";
   links.innerHTML = viewButtons(MLViews.expItems(expId, { skip: "results" }))
     + `<a class="btn-link" href="${escHtml(authURL(`/api/experiments/${encodeURIComponent(expId)}/metrics.zip`))}" title="Download all of this experiment's metrics as a zip">Metrics ↓</a>`;
 }
@@ -672,7 +761,7 @@ function buildOptimizationChart() {
   ], {
     height: 240,
     margin: { t: 16, r: 20, b: 48, l: 60 },
-    xaxis: { title: "trial", gridcolor: plotGrid, color: plotText },
+    xaxis: { title: "trial", gridcolor: plotGrid, color: plotText, ...integerTicks(trialNums) },
     yaxis: { title: metric, gridcolor: plotGrid, color: plotText },
     paper_bgcolor: plotBg, plot_bgcolor: plotBg,
     legend: { font: { size: 11, color: plotText }, x: 1, xanchor: "right", y: 1 },
@@ -900,22 +989,32 @@ expNameEl.addEventListener("keydown", e => {
 
 function init(data) {
   DATA    = data;
-  colorBy = Object.keys(DATA.dims)[0] || "_none_";
+  colorBy = _viewFromUrl && INIT_VIEW.color in DATA.dims ? INIT_VIEW.color
+    : Object.keys(DATA.dims)[0] || "_none_";
 
   showDescription();
 
   filters = Object.fromEntries(
     Object.entries(DATA.dims).map(([dim, vals]) => [dim, new Set(vals)])
   );
+  if (_viewFromUrl) {
+    for (const [dim, vals] of Object.entries(INIT_VIEW.unchecked))
+      if (filters[dim]) vals.forEach(v => filters[dim].delete(v));
+    hiddenRuns = new Set(INIT_VIEW.hiddenRuns);
+  }
 
   // Wire up one-time event listeners.
   if (!init._wired) {
     init._wired = true;
 
-    // Smoothing slider (curves-only).
+    // Smoothing slider (curves-only), and the minimize box, as the address set them.
+    document.getElementById("smoothing").value = smoothAlpha;
+    document.getElementById("smooth-val").textContent = smoothAlpha.toFixed(2);
+    document.getElementById("opt-minimize").checked = optMinimize;
     document.getElementById("smoothing").addEventListener("input", e => {
       smoothAlpha = parseFloat(e.target.value);
       document.getElementById("smooth-val").textContent = smoothAlpha.toFixed(2);
+      syncUrl();
       if (activeTab === "curves") buildCurvesChart();
     });
 
@@ -927,6 +1026,7 @@ function init(data) {
     // Optimization: minimize/maximize toggle.
     document.getElementById("opt-minimize").addEventListener("change", e => {
       optMinimize = e.target.checked;
+      syncUrl();
       if (activeTab === "optimization") buildOptimizationChart();
     });
   }
@@ -987,6 +1087,7 @@ function clearExperiment() {
   ["metric-sel", "color-by", "filters"].forEach(id => { document.getElementById(id).innerHTML = ""; });
   JOBS = new Map(); selectedRun = null;
   renderRunBar();
+  syncUrl();
   const el = document.getElementById("exp-name");
   el.classList.remove("loading");
   el.textContent = "No experiments in this campaign";
@@ -1387,8 +1488,10 @@ async function loadExperiment(expId) {
   clearTimeout(_jobRefreshTimer);
   DATA = null; METRIC_CACHE = {}; _traceIndexMap = {}; LAST_EMA_S = {}; LIVE_RUNS = new Set();
   // The ?run= highlight applies to the experiment named in the address only.
-  selectedRun = expId === INIT_EXP && !loadExperiment._done ? (INIT_RUN || null) : null;
+  _viewFromUrl = expId === INIT_EXP && !loadExperiment._done;
+  selectedRun = _viewFromUrl ? (INIT_RUN || null) : null;
   loadExperiment._done = true;
+  syncUrl();
   hiddenRuns = new Set(); JOBS = new Map(); MLStepTimer.clear();
   renderRunBar();
   _flushGen += 1;
@@ -1439,6 +1542,7 @@ async function loadExperiment(expId) {
     manifest.metricNames = Object.keys(METRIC_CACHE).sort();
 
     init(manifest);
+    _viewFromUrl = false;
 
     expNameEl.classList.remove("loading");
     expNameEl.textContent = expId;
@@ -1452,6 +1556,7 @@ async function loadExperiment(expId) {
 
   } catch (err) {
     if (seq !== _loadSeq) return;
+    _viewFromUrl = false;
     expNameEl.classList.remove("loading");
     expNameEl.textContent = "Error";
     document.getElementById("status").textContent = "Failed to load: " + err;
@@ -1476,7 +1581,7 @@ async function refreshExperiments() {
   }
 }
 
-bindActions({ showOnly, hideRun, setSelectedRun, showHiddenRuns });
+bindActions({ showOnly, hideRun, setSelectedRun, showHiddenRuns, morePills });
 
 // The step timer in the highlight bar shows while the highlighted run is running.
 MLStepTimer.mount(document.getElementById("run-bar-timer"), () =>
@@ -1500,7 +1605,7 @@ apiFetch("/api/experiments")
       showSelected();
     });
 
-    if (sel.value) loadExperiment(sel.value);
+    if (sel.value) return loadExperiment(sel.value);
     else {
       const el = document.getElementById("exp-name");
       el.classList.remove("loading");
@@ -1514,4 +1619,7 @@ apiFetch("/api/experiments")
     el.textContent = "Error";
     document.getElementById("status").textContent = "Error fetching experiments: " + err;
     setConnStatus("disconnected");
-  });
+  })
+  // The sidebar's controls are built from the experiment's data; show the page
+  // once they are, rather than letting them push each other down as they fill.
+  .finally(() => MLChrome.ready());

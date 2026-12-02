@@ -305,7 +305,7 @@ def _wait_shown(b, name, eid):
     if name == "logs.html":
         b.wait_for(f"(document.getElementById('exp-dl-all').getAttribute('href') || '')"
                    f".includes('/experiments/{eid}/') "
-                   f"&& document.getElementById('exp-dl-all').style.display !== 'none'")
+                   f"&& document.getElementById('exp-dl-all').style.visibility !== 'hidden'")
     else:
         b.wait_for(f"{'LOADED_EXP' if name == 'results.html' else 'loadedExp'} === {json.dumps(eid)}")
 
@@ -396,7 +396,7 @@ def test_sidebar_empty_campaign(page, seeded, name):
     elif name == "files.html":
         assert page.eval("loadedExp") is None
     else:
-        assert page.eval("document.getElementById('exp-dl-all').style.display") == "none"
+        assert page.eval("document.getElementById('exp-dl-all').style.visibility") == "hidden"
     # Coming back loads an experiment again.
     _choose(page, camp, "alpha")
     _wait_shown(page, name, seeded["a2"])

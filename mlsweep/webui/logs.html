@@ -104,7 +104,7 @@ select:focus { outline: none; border-color: var(--accent); }
         <span class="sb-title">Experiment</span>
         <div class="sb-row">
           <select id="exp-select"><option disabled selected>Loading…</option></select>
-          <a class="icon-btn" id="exp-dl-all" href="#" style="display:none" title="Download all experiment logs"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6.5" y1="1" x2="6.5" y2="9"/><polyline points="3,6 6.5,9.5 10,6"/><line x1="1.5" y1="12" x2="11.5" y2="12"/></svg></a>
+          <a class="icon-btn" id="exp-dl-all" href="#" style="visibility:hidden" title="Download all experiment logs"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6.5" y1="1" x2="6.5" y2="9"/><polyline points="3,6 6.5,9.5 10,6"/><line x1="1.5" y1="12" x2="11.5" y2="12"/></svg></a>
           <button class="icon-btn" id="refresh-btn" title="Refresh experiments">&#8635;</button>
         </div>
       </div>
@@ -130,7 +130,7 @@ select:focus { outline: none; border-color: var(--accent); }
         </svg>
       </a>
       <span class="log-run-id" id="log-run-id"></span>
-      <span id="log-badge"></span>
+      <span id="log-badge" class="badge-wrap"></span>
       <button class="quick-btn" id="rename-btn" title="Give this run a display name">Rename</button>
       <a class="code-btn" id="code-btn" href="#" title="The code this run used" style="display:none"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 4.5-3.5 3.5 3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/></svg>Code</a>
       <span class="step-timer" id="step-timer" style="display:none"></span>

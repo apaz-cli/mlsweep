@@ -38,7 +38,7 @@ const openDirs = new Set();
 const TREE_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });   // as the notes tree sorts
 
 MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width_code", min: 180, max: 520 });
+MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
 
 // ── the URL ──────────────────────────────────────────────────────────────────
 
@@ -233,6 +233,7 @@ function renderHeader() {
 
   $("zip-link").href = authURL(`/api/snapshots/${encodeURIComponent(S.snapshot)}/archive.zip?name=${
     encodeURIComponent((S.runId || S.expId || short(S.snapshot)).replace(/[^\w.-]+/g, "_"))}`);
+  $("zip-link").style.visibility = "";
   $("details-btn").classList.toggle("on", S.details);
   renderCompareBar();
   if (S.details) renderDetails();
@@ -840,6 +841,7 @@ async function openPath(path, { keepLines = false, push = false, token = null } 
 
 function showMessage(text, err) {
   $("code-header").style.display = "none";
+  $("zip-link").style.visibility = "hidden";   // hidden, not removed, so the select keeps its width
   $("code-inner").style.display = "none";
   $("tree-pane").style.display = "none";
   const box = $("no-sel");

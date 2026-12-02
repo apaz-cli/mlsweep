@@ -26,7 +26,7 @@ h3 { font-size: 12px; font-weight: 700; color: var(--text-dim); text-transform: 
 .field { display: flex; flex-direction: column; gap: 4px; }
 .field-label { font-size: 10px; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: .06em; }
 select, .text-input { padding: 5px 8px; border: 1px solid var(--border-input); border-radius: 4px; font-size: 12px; background: var(--btn-bg); color: var(--text); }
-select { min-width: 200px; }
+select { width: 240px; }   /* fixed, so it does not resize as its options load */
 select:focus, .text-input:focus { outline: none; border-color: var(--radio-checked-border); }
 .toggle { display: flex; align-self: flex-start; border: 1px solid var(--border-input); border-radius: 4px; overflow: hidden; }
 .toggle button { font-size: 12px; padding: 4px 10px; border: none; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; }

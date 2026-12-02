@@ -17,6 +17,7 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 #sidebar-top { padding: 10px 12px; border-bottom: 1px solid var(--border); flex-shrink: 0; display: flex; flex-direction: column; gap: 10px; }
 .sb-title { font-size: 10px; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: .06em; }
 .list-info { font-size: 10px; color: var(--text-muted); margin-top: 6px; }
+.list-info:empty::before { content: "\00a0"; }   /* hold its line before the count arrives */
 .list-info button { border: 0; background: none; color: var(--accent-text); cursor: pointer; padding: 0 2px; font-size: 10px; }
 .list-info button:hover { text-decoration: underline; }
 .list-more { margin: 8px 12px; padding: 5px 8px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--btn-text); font-size: 11px; cursor: pointer; }
@@ -99,8 +100,12 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 #ledger-wrap { flex: 1; overflow: auto; min-height: 0; background: var(--bg); }
 #ledger { width: 100%; table-layout: fixed; border-spacing: 0; border-collapse: collapse; font-size: 13px; line-height: 1.5; }
 #ledger td { padding: 3px 10px; vertical-align: top; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); }
-#ledger .time-col { width: 70px; padding-left: 14px; padding-top: 6px; font: 10px/1.4 var(--font-mono); color: var(--text-muted); white-space: nowrap; }
-#ledger .tag-col { width: 96px; padding-left: 4px; padding-top: 5px; white-space: nowrap; }
+/* The time and tag sit in a line as tall as the event text's first line
+   (13px at 1.5) and with the row's padding, so all three share a middle. */
+#ledger .time-col { width: 70px; padding-left: 14px; font: 10px/19.5px var(--font-mono); color: var(--text-muted); white-space: nowrap; }
+#ledger .tag-col { width: 96px; padding-left: 4px; line-height: 19.5px; white-space: nowrap; }
+#ledger .tag-col > * { vertical-align: middle; }
+#ledger .tag-col > .kind-tag { vertical-align: top; margin-top: 1.75px; }   /* 16px tag centered in the 19.5px line */
 #ledger .content-col { padding-right: 16px; }
 #ledger tbody tr { cursor: default; }
 #ledger tbody tr:hover td { background: color-mix(in srgb, var(--btn-hover) 70%, transparent); }
@@ -109,8 +114,6 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 
 /* A prompt starts a turn: a gap above, a tinted band, the turn number. */
 #ledger tr.ev-user td { background: color-mix(in srgb, var(--accent) 7%, var(--surface)); border-top: 1px solid var(--border-strong); border-bottom-color: var(--border); padding-top: 8px; padding-bottom: 8px; }
-#ledger tr.ev-user .time-col { padding-top: 11px; }
-#ledger tr.ev-user .tag-col { padding-top: 9px; }
 #ledger tr.ev-user + tr td { padding-top: 6px; }
 #ledger tbody tr.ev-user:not(:first-child) td { border-top-width: 10px; border-top-color: var(--bg); box-shadow: inset 0 1px 0 var(--border-strong); }
 #ledger tbody tr.ev-user.selected:not(:first-child) td:first-child { box-shadow: inset 0 1px 0 var(--border-strong), inset 2px 0 0 var(--accent); }

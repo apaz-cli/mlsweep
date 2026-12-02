@@ -434,7 +434,7 @@ mlsweep history EXP [RUN]               # what happened to its runs, and who did
 mlsweep purge EXP --failed              # lists what would go; add --yes to delete
 mlsweep delete EXP --yes                # the experiment and its runs
 mlsweep gc                              # lists what nothing refers to
-mlsweep gc --yes [--vacuum]             # deletes it; --vacuum also shrinks the database
+mlsweep gc --yes                        # deletes it and compacts the database
 mlsweep gc --downloads                  # also this machine's downloads of deleted experiments
 ```
 

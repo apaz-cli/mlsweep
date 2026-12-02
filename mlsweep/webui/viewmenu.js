@@ -79,8 +79,12 @@ const MLViews = (function () {
   function refreshIfStale() {
     if (Date.now() - expsAt > STALE_MS) { expsAt = Date.now(); pollExperiments(); }
   }
+  // Settles once the first note mentions and trace counts are in (or failed).
+  let markLoaded;
+  const loaded = new Promise(resolve => { markLoaded = resolve; });
   function start() {
-    pollNotes(); pollTraces(); refreshIfStale();
+    Promise.all([pollNotes(), pollTraces()]).then(markLoaded);
+    refreshIfStale();
     setInterval(() => { if (!document.hidden) { pollNotes(); pollTraces(); } }, STALE_MS);
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
@@ -169,6 +173,7 @@ const MLViews = (function () {
   return {
     state: S,
     onChange(fn) { listeners.push(fn); },
+    loaded,
     setExperiments, noteCount, runItems, expItems,
   };
 })();

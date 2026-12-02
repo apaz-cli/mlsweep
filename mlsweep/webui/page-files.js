@@ -10,7 +10,7 @@ let _initDone = false;
 
 
 MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width_files", min: 180, max: 520 });
+MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
 MLChrome.resizable(document.getElementById("file-tree"), { name: "artifacts_tree_width", min: 140, max: 520 });
 
 // ── State ──────────────────────────────────────────────────────────────────────
@@ -450,7 +450,7 @@ async function loadExperiment(eid) {
 
   const expDl = document.getElementById("exp-dl-all");
   expDl.href = expZipURL(eid);
-  expDl.style.display = "flex";
+  expDl.style.visibility = "";   // hidden, not removed, so the select keeps its width
 
   try {
     const r = await apiFetch(`/api/experiments/${encodeURIComponent(eid)}/jobs`);
@@ -508,7 +508,7 @@ function clearExperiment() {
   loadedExp = null;
   jobs = []; fileCache = {}; checkedRuns.clear();
   browseRun = null; browseFile = null; compareFile = null;
-  document.getElementById("exp-dl-all").style.display = "none";
+  document.getElementById("exp-dl-all").style.visibility = "hidden";
   document.getElementById("file-path-sel").innerHTML = `<option value="">— select file path —</option>`;
   document.getElementById("compare-info").textContent = "";
   document.getElementById("compare-grid").innerHTML = `<div class="placeholder">No experiments in this campaign.</div>`;

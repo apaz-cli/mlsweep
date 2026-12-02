@@ -294,7 +294,7 @@ mlsweep campaign [ls]                mlsweep campaign move EXP NAME
 
 # runs and storage
 mlsweep move EXP RUN... --to EXP2    mlsweep purge EXP --failed --yes
-mlsweep delete EXP --yes             mlsweep gc [--yes] [--vacuum] [--downloads]
+mlsweep delete EXP --yes             mlsweep gc [--yes] [--downloads]
 mlsweep export tensorboard|wandb     mlsweep rename EXP --experiment-name NAME
 mlsweep rename EXP --description TEXT   # or --clear-description
 

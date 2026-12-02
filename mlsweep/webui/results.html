@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" class="booting">
 <head>
 <meta charset="utf-8">
 <title>mlsweep — Results</title>
@@ -124,10 +124,20 @@ select:focus { outline: none; border-color: var(--accent); }
 #exp-bar, #run-bar-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; overflow: hidden; }
 #exp-bar[hidden], #run-bar-main[hidden] { display: none; }
 .rb-name { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--text-strong); white-space: nowrap; }
+.rb-status { display: flex; align-items: center; flex-shrink: 0; }
+/* Badges and setting pills mix fonts and sizes; one height with the text
+   centered keeps them on one line. */
+#run-bar .badge, .rb-pill { display: inline-flex; align-items: center; height: 20px;
+                            box-sizing: border-box; line-height: 1; }
+/* The monospace font draws its letters high in the line; drop them level
+   with the badge's and the buttons' text. */
+#run-bar .rb-pill { padding-top: 4px; padding-bottom: 0; }
 .rb-pills { display: flex; gap: 4px; flex-wrap: nowrap; overflow: hidden; }
 .rb-pill { font-size: 11px; padding: 1px 7px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--radio-bg); color: var(--text); cursor: pointer; white-space: nowrap; font-family: var(--font-mono); }
 .rb-pill:hover { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color); }
 .rb-pill .rb-k { color: var(--text-dim); }
+.rb-pill[hidden] { display: none; }
+.rb-more { flex-shrink: 0; }
 .rb-pill:hover .rb-k { color: inherit; }
 #run-bar-links { display: flex; gap: 4px; flex-shrink: 0; }
 .rb-counts { display: flex; gap: 4px; flex-wrap: nowrap; overflow: hidden; }
@@ -161,7 +171,7 @@ select:focus { outline: none; border-color: var(--accent); }
 <script src="nav.js"></script>
 
 <!-- Visualization layout (literal copy from visualize.py HTML) -->
-<div id="viz-layout">
+<div id="viz-layout" class="boot-hide">
 <div id="sidebar">
   <div class="section">
     <div class="section-title">Campaign</div>
@@ -219,7 +229,6 @@ select:focus { outline: none; border-color: var(--accent); }
       <span class="exp-name loading" id="exp-name" tabindex="0">Fetching data…</span>
       <span id="exp-bar-counts" class="rb-counts"></span>
       <span id="status"></span>
-      <span id="exp-bar-hint" class="rb-muted"></span>
     </div>
     <div id="run-bar-main" hidden></div>
     <span class="step-timer" id="run-bar-timer" style="display:none"></span>

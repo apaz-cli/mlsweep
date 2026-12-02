@@ -140,15 +140,62 @@ def test_an_outdated_worker_offers_the_update(browser, mgr) -> None:  # type: ig
     assert browser.eval("window._posted") == ["/api/workers/gpu1%3A7890/update"]
 
 
-@pytest.mark.parametrize("page_name,select_id", [("files", "exp-sel"), ("logs", "exp-select")])
+@pytest.mark.parametrize("page_name,select_id", [("files", "exp-sel"), ("logs", "exp-select"), ("code", "exp-select")])
 def test_a_long_experiment_name_keeps_the_sidebar_buttons_inside(browser, mgr, page_name, select_id) -> None:  # type: ignore[no-untyped-def]
     """The select must shrink below its longest option, or the refresh button is clipped."""
     browser.goto(static_url(mgr, f"{page_name}.html"))
     rights = browser.eval(f"""(() => {{
       const s = document.getElementById({select_id!r});
       const o = document.createElement('option'); o.textContent = 'x'.repeat(120); s.append(o); s.value = o.value;
-      document.getElementById('exp-dl-all').style.display = '';
+      (document.getElementById('exp-dl-all') || document.getElementById('zip-link')).style.visibility = '';
       const edge = document.getElementById('sidebar').getBoundingClientRect().right;
       return [...s.parentElement.children].map(e => e.getBoundingClientRect().right <= edge);
     }})()""")
     assert rights == [True, True, True]
+
+
+@pytest.mark.parametrize("page_name", ["experiments", "results", "system"])
+def test_a_booting_page_shows_itself_once_its_first_data_is_in(browser, mgr, page_name) -> None:  # type: ignore[no-untyped-def]
+    """The page calls MLChrome.ready() itself; the 1.5 s fallback is only for slow loads."""
+    browser.goto(static_url(mgr, f"{page_name}.html"))
+    browser.wait_for("!document.documentElement.classList.contains('booting')", timeout=1.2)
+    assert browser.eval("getComputedStyle(document.querySelector('.boot-hide')).visibility") == "visible"
+
+
+def test_the_left_sidebar_keeps_its_dragged_width_from_page_to_page(browser, mgr) -> None:  # type: ignore[no-untyped-def]
+    browser.call("Emulation.setDeviceMetricsOverride", width=1400, height=800, deviceScaleFactor=1, mobile=False)
+    try:
+        browser.goto(static_url(mgr, "logs.html"))
+        browser.eval("localStorage.removeItem('mlsweep_sidebar_width')")
+        x, y = browser.eval("(() => { const r = document.querySelector('#sidebar + .resizer').getBoundingClientRect();"
+                            " return [r.left + r.width / 2, r.top + 200]; })()")
+        for kind, at in (("mousePressed", x), ("mouseMoved", x + 60), ("mouseReleased", x + 60)):
+            browser.call("Input.dispatchMouseEvent", type=kind, x=at, y=y, button="left", buttons=1 if kind != "mouseReleased" else 0,
+                         clickCount=1)
+        width = browser.eval("Math.round(document.getElementById('sidebar').getBoundingClientRect().width)")
+        assert browser.eval("JSON.parse(localStorage.getItem('mlsweep_sidebar_width'))") == width
+        for page_name in ("results", "files", "code", "traces"):
+            browser.goto(static_url(mgr, f"{page_name}.html"))
+            assert browser.eval("Math.round(document.getElementById('sidebar').getBoundingClientRect().width)") == width, page_name
+    finally:
+        browser.eval("localStorage.removeItem('mlsweep_sidebar_width')")
+        browser.call("Emulation.clearDeviceMetricsOverride")
+
+
+def test_a_status_badge_shares_its_middle_with_the_text_beside_it(browser, mgr) -> None:  # type: ignore[no-untyped-def]
+    """In a flex row, wrapped for a title, or inline in a line of text, a badge is centered, not hung on the baseline."""
+    browser.goto(static_url(mgr, "system.html"))
+    offsets = browser.eval("""(() => {
+      const mid = el => { const r = el.getBoundingClientRect(); return (r.top + r.bottom) / 2; };
+      const textMid = el => { const rg = document.createRange(); rg.selectNodeContents(el.firstChild); const r = rg.getClientRects()[0]; return (r.top + r.bottom) / 2; };
+      const host = document.createElement('div'); document.body.append(host);
+      host.innerHTML = `
+        <div style="display:flex;align-items:center;gap:6px;font-size:12px"><span id="t1">run_name</span>${badge('done')}</div>
+        <div style="display:flex;align-items:center;gap:6px;font-size:16px"><span id="t2">run_name</span><span class="badge-wrap" title="x">${badge('paused')}</span></div>
+        <div style="font-size:13px;line-height:1.5"><span id="t3">some text</span> ${badge('running')} more</div>`;
+      const rows = [...host.children];
+      return rows.map((row, i) => Math.abs(mid(row.querySelector('.badge')) - textMid(document.getElementById('t' + (i + 1)))));
+    })()""")
+    # Flex rows center exactly; in running text, vertical-align: middle centers on
+    # the font's x-height, which is close to but not exactly the glyphs' middle.
+    assert offsets[0] <= 0.5 and offsets[1] <= 0.5 and offsets[2] <= 2, offsets

@@ -35,9 +35,10 @@ select:focus { outline: none; border-color: var(--accent); }
 .run-item { display: flex; align-items: flex-start; gap: 6px; padding: 7px 12px; cursor: pointer; user-select: none; border-bottom: 1px solid var(--border); border-left: 2px solid transparent; }
 .run-item:hover { background: var(--btn-hover); }
 .run-item.browse-hl { background: var(--radio-checked-bg); border-left-color: var(--radio-checked-border); }
-.run-item input[type=checkbox] { margin-top: 2px; cursor: pointer; flex-shrink: 0; }
+.run-item input[type=checkbox] { margin-top: 3px; cursor: pointer; flex-shrink: 0; }
 .run-info { flex: 1; min-width: 0; }
-.run-id-text { font-size: 11px; font-weight: 600; font-family: monospace; color: var(--text-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+/* line-height matches the status badge beside it, so the two share a middle */
+.run-id-text { font-size: 11px; line-height: 18px; font-weight: 600; font-family: monospace; color: var(--text-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .run-combo-text { font-size: 10px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
 
 /* ── Badges ───────────────────────────────────────────────────────────────────── */
@@ -135,7 +136,7 @@ select:focus { outline: none; border-color: var(--accent); }
         <div class="sb-title">Experiment</div>
         <div class="sb-row">
           <select id="exp-sel"></select>
-          <a class="icon-btn" id="exp-dl-all" href="#" style="display:none" title="Download all experiment artifacts"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6.5" y1="1" x2="6.5" y2="9"/><polyline points="3,6 6.5,9.5 10,6"/><line x1="1.5" y1="12" x2="11.5" y2="12"/></svg></a>
+          <a class="icon-btn" id="exp-dl-all" href="#" style="visibility:hidden" title="Download all experiment artifacts"><svg width="13" height="13" viewBox="0 0 13 13" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="6.5" y1="1" x2="6.5" y2="9"/><polyline points="3,6 6.5,9.5 10,6"/><line x1="1.5" y1="12" x2="11.5" y2="12"/></svg></a>
           <button class="icon-btn" id="refresh-btn" title="Refresh experiments">&#8635;</button>
         </div>
       </div>

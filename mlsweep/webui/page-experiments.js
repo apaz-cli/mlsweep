@@ -696,7 +696,9 @@ async function refreshAll() {
   await refreshExpandedJobs();
 }
 
-fetchExperiments();
+// Show the page once the list and its Refs badges are both in, so the rows do
+// not grow under the reader when the badges land.
+Promise.all([fetchExperiments(), MLViews.loaded]).finally(() => MLChrome.ready());
 // Background tabs skip the polls; visibilitychange below catches them up.
 setInterval(() => { if (!document.hidden) fetchExperiments(); }, 5000);
 setInterval(() => { if (!document.hidden) refreshExpandedJobs(); }, 10000);

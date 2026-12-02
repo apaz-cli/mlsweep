@@ -10,7 +10,7 @@ function parseJSON(s, fallback) {
 
 
 MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width_logs", min: 180, max: 520 });
+MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 const expSelect    = document.getElementById("exp-select");
@@ -376,7 +376,7 @@ async function selectExperiment(expId) {
   jobListEl.innerHTML      = `<div class="job-list-msg">Loading…</div>`;
 
   expDlAllBtn.href         = authURL(`/api/experiments/${encodeURIComponent(expId)}/logs.zip`);
-  expDlAllBtn.style.display = "";
+  expDlAllBtn.style.visibility = "";   // hidden, not removed, so the select keeps its width
 
   await loadJobs(expId);
   if (token !== expSeq || currentExpId !== expId) return;
@@ -463,7 +463,7 @@ function clearExperiment() {
   logHeader.style.display   = "none";
   logWrap.style.display     = "none";
   noSel.style.display       = "";
-  expDlAllBtn.style.display = "none";
+  expDlAllBtn.style.visibility = "hidden";
   jobListEl.innerHTML       = `<div class="job-list-msg">No experiments in this campaign</div>`;
 }
 

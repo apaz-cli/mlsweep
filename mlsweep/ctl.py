@@ -2345,18 +2345,17 @@ def gc_cmd(argv: list[str]) -> None:
         description="Find what nothing refers to any more: files of deleted experiments and runs, "
                     "database rows of deleted runs, code archives no run uses, and (with "
                     "--downloads) local downloads of experiments the manager no longer has. "
-                    "Lists them; --yes deletes them.",
+                    "Lists them; --yes deletes them and compacts the database file.",
     )
     _add_manager_args(parser)
     parser.add_argument("--yes", action="store_true", help="Delete what is listed")
-    parser.add_argument("--vacuum", action="store_true", help="Also compact the manager's database file")
     parser.add_argument("--downloads", action="store_true",
                         help="Also check this machine's ~/.mlsweep/downloads (from `mlsweep fetch`)")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     manager, token = _manager_token(args)
     status, plan = _http_request("POST", _manager_url(manager, "/api/gc"), token,
-                                 json_data={"dry_run": not args.yes, "vacuum": args.vacuum and args.yes},
+                                 json_data={"dry_run": not args.yes},
                                  timeout=3600)
     if status != 200 or not isinstance(plan, dict):
         _fail("gc", status, plan)
@@ -2401,11 +2400,10 @@ def gc_cmd(argv: list[str]) -> None:
                 f"{db['job_node_rows']} run-node rows, {plan['artifact_rows']} code records")
     if not args.yes:
         if total or rows or plan["artifact_rows"]:
-            sweep_print(f"{_YELLOW}Nothing deleted. Pass --yes to delete these "
-                        f"(add --vacuum to also shrink the database file).{_RESET}")
+            sweep_print(f"{_YELLOW}Nothing deleted. Pass --yes to delete these.{_RESET}")
         else:
             sweep_print("Nothing to collect.")
-    elif plan.get("vacuumed"):
+    else:
         sweep_print("Database compacted.")
 
 

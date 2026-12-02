@@ -667,3 +667,32 @@ def _api_put_raw(url, token, path, body):
         f"{url}{path}", data=body, headers=headers, method="PUT",
     )
     return urllib.request.urlopen(req, timeout=10)
+
+
+def test_live_progress_adds_a_running_jobs_eta():
+    from datetime import datetime, timezone
+
+    from mlsweep._manager_db import JobRecord
+    from mlsweep._manager_http import _add_live_progress
+    from mlsweep._manager_state import InFlightRun, ManagerState
+
+    state = ManagerState()
+    run = InFlightRun(experiment_id="e", run_id="r", job_key=1, attempt=0, primary="w",
+                      last_progress=100.0, total_steps=100)
+    run.note_step(0, None, 100.0)
+    run.note_step(10, None, 120.0)  # 2 s a step, 90 steps left
+    state.runs[("e", "r")] = run
+    job = JobRecord(run_id="r", experiment_id="e", priority=0, submit_time=datetime.now(timezone.utc),
+                    command="[]", status="running")
+    d: dict = {}
+    _add_live_progress(d, job, state, 130.0)
+    assert (d["last_step"], d["total_steps"], d["eta_seconds"]) == (10, 100, 170.0)
+
+    # Jobs that are not running, or that the manager has no run for, get nothing.
+    for other in (JobRecord(run_id="r", experiment_id="e", priority=0, submit_time=job.submit_time,
+                            command="[]", status="pending"),
+                  JobRecord(run_id="x", experiment_id="e", priority=0, submit_time=job.submit_time,
+                            command="[]", status="running")):
+        d = {}
+        _add_live_progress(d, other, state, 130.0)
+        assert d == {}

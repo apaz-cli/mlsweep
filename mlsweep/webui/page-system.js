@@ -342,9 +342,10 @@ function etaText(r) {
   return r.eta_seconds != null ? `~${fmtEta(r.eta_seconds)} left` : "";
 }
 
-// When a busy GPU frees up: the latest of its runs' estimates, once every run
-// has one.  Empty when none has an estimate, so scripts that never set
-// total_steps add no noise.
+// When a draining GPU frees up: the latest (max) of its runs' estimates, once
+// every run has one.  Empty when none has an estimate, so scripts that never
+// set total_steps add no noise.  In-pool GPUs take new runs as old ones end,
+// so they never "free up" and get no line.
 function gpuFreeHtml(runs) {
   const etas = runs.map(r => r.eta_seconds).filter(e => e != null);
   if (!etas.length) return "";
@@ -425,7 +426,7 @@ function gpuTile(w, g) {
       ${pins.map(p => `<div class="run-chip pinned" title="Starts here next">
           <span class="rc-name">${escHtml(p.run_id)}</span><span class="rc-meta">next here</span></div>`).join("")}
       ${!runs.length && !pins.length ? `<div class="gt-empty">${st === "pool" ? "idle" : st === "out" ? "not used" : ""}</div>` : ""}
-      ${runs.length > 1 ? gpuFreeHtml(runs) : ""}
+      ${st === "draining" && runs.length ? gpuFreeHtml(runs) : ""}
     </div>
   </div>`;
 }
@@ -486,7 +487,7 @@ function renderWorkers(workers) {
       <div class="worker-header">
         <span class="worker-host">${escHtml(w.host)}${w.port ? `:${escHtml(w.port)}` : ""}</span>
         ${badge(status)}
-        ${w.paused ? `<span title="The scheduler starts no new jobs here">${badge("paused")}</span>` : ""}
+        ${w.paused ? `<span class="badge-wrap" title="The scheduler starts no new jobs here">${badge("paused")}</span>` : ""}
         <span class="worker-summary">${poolSummary(w)}</span>
         ${isLive ? `<label class="jobs-per-gpu" title="Most runs the scheduler puts on one GPU (0 = no limit)">jobs/GPU
           <input class="worker-control-input worker-control-narrow" type="number" min="0" value="${escHtml(maxJobs)}"
@@ -722,19 +723,48 @@ document.addEventListener("contextmenu", releaseChips);
 // ── Render in-flight jobs ──────────────────────────────────────────────────────
 let inFlight = [];
 
+// A running run's time left, with its step progress in the tooltip; a dash
+// without an estimate.
+function inFlightEtaHtml(j) {
+  if (j.eta_seconds == null) return "—";
+  const tip = j.last_step != null && j.total_steps != null
+    ? `Step ${j.last_step.toLocaleString()} of ${j.total_steps.toLocaleString()}, at its average pace so far` : "At its average pace so far";
+  return `<span title="${escHtml(tip)}">~${fmtEta(j.eta_seconds)}</span>`;
+}
+
+// An ID as HTML that wraps between its parts (after _ - . / : by default)
+// rather than mid-word.  The cell's overflow-wrap still breaks a part too long
+// for its column.
+function breakableHtml(s, seps = /([_\-./:])/) {
+  return String(s).split(seps).map((p, i) => i % 2 ? escHtml(p) + "<wbr>" : escHtml(p)).join("");
+}
+
+// runNameHtml, with the run ID breakable.
+function runNameBreakableHtml(j) {
+  if (!j.label) return breakableHtml(j.run_id);
+  return `${escHtml(j.label)} <span style="color:var(--text-muted);font-size:9px">${breakableHtml(j.run_id)}</span>`;
+}
+
+// A worker's host, breakable only after the user@.
+function workerHostHtml(workerId) {
+  return workerId ? breakableHtml(workerId.split(":")[0], /(@)/) : "—";
+}
+
 function renderInFlight(jobs) {
   inFlight = jobs;
   const tbody = document.getElementById("inflight-tbody");
   if (!jobs.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="no-data">No jobs currently running.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="no-data">No jobs currently running.</td></tr>`;
     return;
   }
   tbody.innerHTML = jobs.map(j => `<tr data-exp-id="${escHtml(j.experiment_id)}" data-run-id="${escHtml(j.run_id)}">
-    <td class="mono id-cell">${runNameHtml(j)}</td>
-    <td class="mono id-cell">${escHtml(j.experiment_id || "—")}</td>
+    <td></td>
+    <td class="mono id-cell">${runNameBreakableHtml(j)}</td>
+    <td class="mono id-cell">${breakableHtml(j.experiment_id || "—")}</td>
     <td>${badge(j.status)}</td>
-    <td class="mono">${j.worker_id ? escHtml(j.worker_id.split(":")[0]) : "—"}</td>
+    <td class="mono id-cell">${workerHostHtml(j.worker_id)}</td>
     <td class="mono">${j.dispatched_gpu_ids ? escHtml(JSON.parse(j.dispatched_gpu_ids || "[]").join(",")) : "—"}</td>
+    <td>${inFlightEtaHtml(j)}</td>
     <td>${j.elapsed != null ? fmtElapsed(j.elapsed) : elapsedSince(j.start_time) || "—"}</td>
     <td class="actions-cell"><div class="actions">
       <button class="btn-link btn-menu" aria-haspopup="true" title="Results, Artifacts, Logs, Notes" ${act("toggleRunView", j.experiment_id, j.run_id, j.code_files ?? null)}>View ▾</button>
@@ -775,9 +805,62 @@ async function cancelInFlight(expId, runId) {
 
 // ── Render the job queue ───────────────────────────────────────────────────────
 // Pending runs in the order the scheduler takes them (priority, then submit
-// time).  A paused experiment's runs keep their place but are held.
+// time).  Its columns line up with the in-flight table's: priority under the
+// worker, and when it starts under the ETA.  A paused experiment's runs keep their place but are held.
 const QUEUE_LIMIT = 200;
 let queued = [];
+let schedulerPaused = false;
+
+// A rough guess at when each queued run starts, in seconds from now (0 = as
+// soon as the scheduler next looks), or null when there is no guess.  It walks
+// the queue in order and gives each run the soonest time its gpus_per_run GPUs
+// on one worker have a free slot.  A slot frees when its run's ETA runs out, so
+// a slot whose run has no ETA, or that a queued run took (its length is not
+// known yet), never frees.  It ignores pins, placement and multi-node runs, and
+// counts only in-pool GPUs on connected, unpaused workers.
+function startEstimates(workers, jobs, pausedExps, paused) {
+  const out = new Map();
+  if (paused) return out;
+  // worker → GPU → free times of its slots; unlimited GPUs always have a free slot.
+  const pools = workers.filter(w => w.status === "connected" && !w.paused).map(w => {
+    const cap = w.max_jobs_per_gpu || 0;
+    return (w.gpus || []).map(g => {
+      const runs = (w.gpu_runs || {})[g] || [];
+      const slots = runs.map(r => r.eta_seconds ?? Infinity);
+      if (!cap) return { unlimited: true, slots: [0] };
+      while (slots.length < cap) slots.push(0);
+      slots.sort((a, b) => a - b);
+      return { unlimited: false, slots };
+    });
+  });
+  for (const j of jobs) {
+    if (pausedExps.has(j.experiment_id)) continue;
+    const need = j.gpus_per_run;
+    if (!need || j.nodes_per_run > 1) continue;
+    let best = null;
+    for (const gpus of pools) {
+      if (gpus.length < need) continue;
+      const pick = [...gpus].sort((a, b) => a.slots[0] - b.slots[0]).slice(0, need);
+      const at = pick[need - 1].slots[0];
+      if (best === null || at < best.at) best = { at, pick };
+    }
+    if (!best || best.at === Infinity) continue;
+    out.set(j, best.at);
+    for (const g of best.pick) {
+      if (g.unlimited) continue;
+      g.slots[0] = Infinity;
+      g.slots.sort((a, b) => a - b);
+    }
+  }
+  return out;
+}
+
+function startsInHtml(s, held) {
+  if (held) return "—";
+  if (s == null) return `<span title="No estimate: a run it waits on has no ETA (its script did not pass total_steps=), or no worker has enough GPUs in the pool">—</span>`;
+  const tip = "Rough: when enough GPUs on one worker free up, from the running runs' ETAs. Pins and placement can change it.";
+  return `<span title="${escHtml(tip)}">${s <= 0 ? "next" : "~" + fmtEta(s)}</span>`;
+}
 
 function renderQueue(jobs, total, pausedExps) {
   queued = jobs;
@@ -787,9 +870,10 @@ function renderQueue(jobs, total, pausedExps) {
   more.classList.toggle("hidden", total <= jobs.length);
   more.textContent = total > jobs.length ? `Showing the first ${jobs.length} of ${total}.` : "";
   if (!jobs.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="no-data">The queue is empty.</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="9" class="no-data">The queue is empty.</td></tr>`;
     return;
   }
+  const starts = startEstimates(lastWorkers, jobs, pausedExps, schedulerPaused);
   let pos = 0;
   tbody.innerHTML = jobs.map(j => {
     const held = pausedExps.has(j.experiment_id);
@@ -799,11 +883,12 @@ function renderQueue(jobs, total, pausedExps) {
       : j.retry_count ? badge("pending", `retry ${j.retry_count}`) : badge("pending");
     return `<tr class="${held ? "held" : ""}" data-exp-id="${escHtml(j.experiment_id)}" data-run-id="${escHtml(j.run_id)}"${held ? ' title="Its experiment is paused; resume it to schedule this run"' : ""}>
     <td class="mono">${held ? "—" : pos}</td>
-    <td class="mono id-cell">${runNameHtml(j)}</td>
-    <td class="mono id-cell">${escHtml(j.experiment_id || "—")}</td>
+    <td class="mono id-cell">${runNameBreakableHtml(j)}</td>
+    <td class="mono id-cell">${breakableHtml(j.experiment_id || "—")}</td>
     <td>${status}</td>
-    <td class="mono">${escHtml(gpus)}</td>
     <td class="mono">${j.priority}</td>
+    <td class="mono">${escHtml(gpus)}</td>
+    <td>${startsInHtml(starts.get(j), held)}</td>
     <td>${elapsedSince(j.submit_time) || "—"}</td>
     <td class="actions-cell"><div class="actions">
       <button class="btn-link btn-menu" aria-haspopup="true" title="Results, Artifacts, Logs, Notes" ${act("toggleRunView", j.experiment_id, j.run_id, j.code_files ?? null)}>View ▾</button>
@@ -879,6 +964,7 @@ async function refresh() {
     setConnStatus("connected");
     renderPlacement(scheduler.placement);
     renderPause(scheduler);
+    schedulerPaused = !!scheduler.paused;
     renderInFlight([...byRun.values()]);   // first: the worker cards name runs from it
     renderWorkers(workers);
     renderQueue(pending, Math.max(health.jobs_pending, pending.length), new Set(paused.map(e => e.experiment_id)));
@@ -887,7 +973,7 @@ async function refresh() {
   }
 }
 
-refresh();
+refresh().finally(() => MLChrome.ready());   // the worker cards and tables appear together
 // A hidden tab skips the poll (seven requests); it catches up when shown.
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
@@ -903,7 +989,7 @@ function renderGc(plan, done) {
   const rows = db.metric_rows + db.log_rows + db.job_node_rows + plan.artifact_rows;
   let html = `<div class="gc-sum"><b>${done ? "Deleted" : "Can free"} ${fmtSize(plan.bytes)}</b> in ${items.length} path${items.length === 1 ? "" : "s"}` +
     `, plus ${rows} database record${rows === 1 ? "" : "s"} (${db.metric_rows} metric, ${db.log_rows} log, ${db.job_node_rows} run-node, ` +
-    `${plan.artifact_rows} code).${done && plan.vacuumed ? " Database compacted." : ""}</div>`;
+    `${plan.artifact_rows} code).${done ? " Database compacted." : ""}</div>`;
   if (items.length) {
     html += "<table>" + items.slice(0, 300).map(it =>
       `<tr><td>${escHtml(it.path)}</td><td class="why">${escHtml(it.reason)}</td><td class="num">${fmtSize(it.bytes)}</td></tr>`).join("") + "</table>";
@@ -917,14 +1003,13 @@ async function runGc(dryRun) {
   // A scan that finishes after a delete would redraw the deleted plan and
   // re-enable the delete button; only one cleanup request at a time.
   if (gcBusy) return;
-  const vacuum = document.getElementById("gc-vacuum").checked;
   if (!dryRun && !(await mlConfirm("Delete everything listed? This cannot be undone.", { confirmLabel: "Delete" }))) return;
   gcBusy = true;
   const btn = document.getElementById(dryRun ? "gc-scan" : "gc-run");
   btn.disabled = true; const label = btn.textContent; btn.textContent = dryRun ? "Scanning…" : "Deleting…";
   try {
     const r = await apiFetch("/api/gc", { method: "POST", headers: { "Content-Type": "application/json" },
-                                          body: JSON.stringify({ dry_run: dryRun, vacuum: !dryRun && vacuum }) });
+                                          body: JSON.stringify({ dry_run: dryRun }) });
     const plan = await r.json();
     if (!r.ok) throw new Error(plan.error || r.status);
     renderGc(plan, !dryRun);

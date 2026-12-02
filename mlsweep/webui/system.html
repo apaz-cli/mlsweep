@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" class="booting">
 <head>
 <meta charset="utf-8">
 <link rel="icon" href="/static/favicon.ico">
@@ -169,8 +169,25 @@ body.dragging-run .gpu-tile.st-pool { border-style: dashed; border-color: var(--
 .worker-control-narrow { flex: none; width: 58px; }
 .worker-control-hint { font-size: 10px; color: var(--text-muted); }
 
-/* In-flight jobs table */
-.jobs-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+/* In-flight and queued jobs tables.  Both share fixed column widths so their
+   columns line up: Worker over Priority, ETA over Starts in, Elapsed over
+   Queued.  The in-flight table leaves the queue's # column blank. */
+.jobs-wrap { overflow-x: auto; }
+.jobs-table { width: 100%; min-width: 980px; border-collapse: collapse; font-size: 12px; table-layout: fixed; }
+.jobs-table col.c-pos { width: 44px; }
+.jobs-table col.c-run { width: 55%; }
+.jobs-table col.c-exp { width: 45%; }
+.jobs-table col.c-status { width: 100px; }
+.jobs-table col.c-where { width: 170px; }
+.jobs-table col.c-gpus { width: 100px; }
+.jobs-table col.c-time { width: 80px; }
+.jobs-table col.c-eta { width: 90px; }
+.jobs-table col.c-actions { width: 140px; }
+/* Worker/Priority through ETA/# are short values, right-aligned like the
+   Experiments page's counts. */
+.jobs-table th:nth-child(1), .jobs-table td:nth-child(1),
+.jobs-table th:nth-child(n+5):nth-child(-n+8),
+.jobs-table td:nth-child(n+5):nth-child(-n+8) { text-align: right; font-variant-numeric: tabular-nums; }
 .jobs-table th { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--border); color: var(--text-dim); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; }
 .jobs-table td { padding: 7px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 .mono { font-family: monospace; font-size: 11px; }
@@ -192,7 +209,7 @@ body.dragging-run .gpu-tile.st-pool { border-style: dashed; border-color: var(--
 <body>
 <nav data-page="system"></nav>
 <script src="nav.js"></script>
-<div id="content">
+<div id="content" class="boot-hide">
   <div>
     <h2>System Status</h2>
     <div class="section-header">
@@ -216,29 +233,30 @@ body.dragging-run .gpu-tile.st-pool { border-style: dashed; border-color: var(--
   </div>
   <div>
     <h3>In-Flight Jobs</h3>
-    <table class="jobs-table">
-      <thead><tr><th>Run ID</th><th>Experiment</th><th>Status</th><th>Worker</th><th>GPU IDs</th><th>Elapsed</th><th>Actions</th></tr></thead>
-      <tbody id="inflight-tbody"><tr><td colspan="7" class="no-data">Loading…</td></tr></tbody>
-    </table>
+    <div class="jobs-wrap"><table class="jobs-table">
+      <colgroup><col class="c-pos"><col class="c-run"><col class="c-exp"><col class="c-status"><col class="c-where"><col class="c-gpus"><col class="c-eta"><col class="c-time"><col class="c-actions"></colgroup>
+      <thead><tr><th></th><th>Run ID</th><th>Experiment</th><th>Status</th><th>Worker</th><th>GPU IDs</th><th title="Time left at the run's average pace so far. Blank when the script did not pass total_steps= to MLSweepLogger">ETA</th><th>Elapsed</th><th>Actions</th></tr></thead>
+      <tbody id="inflight-tbody"><tr><td colspan="9" class="no-data">Loading…</td></tr></tbody>
+    </table></div>
   </div>
   <div>
     <h3>Queued Jobs <span class="section-count" id="queue-count"></span></h3>
-    <table class="jobs-table">
-      <thead><tr><th>#</th><th>Run ID</th><th>Experiment</th><th>Status</th><th>GPUs</th><th>Priority</th><th>Queued</th><th>Actions</th></tr></thead>
-      <tbody id="queue-tbody"><tr><td colspan="8" class="no-data">Loading…</td></tr></tbody>
-    </table>
+    <div class="jobs-wrap"><table class="jobs-table">
+      <colgroup><col class="c-pos"><col class="c-run"><col class="c-exp"><col class="c-status"><col class="c-where"><col class="c-gpus"><col class="c-eta"><col class="c-time"><col class="c-actions"></colgroup>
+      <thead><tr><th title="Its place in line: the order the scheduler starts runs (priority, then submit time)">#</th><th>Run ID</th><th>Experiment</th><th>Status</th><th>Priority</th><th>GPUs</th><th title="Rough guess at when it starts, from the running runs' ETAs and each run's GPU count">Starts in</th><th>Queued</th><th>Actions</th></tr></thead>
+      <tbody id="queue-tbody"><tr><td colspan="9" class="no-data">Loading…</td></tr></tbody>
+    </table></div>
     <div class="queue-more hidden" id="queue-more"></div>
   </div>
   <div>
     <div class="section-header">
       <h3>Storage cleanup</h3>
       <div class="section-actions">
-        <label class="gc-check"><input type="checkbox" id="gc-vacuum"> Compact database</label>
         <button class="btn-connect" id="gc-scan">Scan</button>
         <button class="btn-connect gc-delete" id="gc-run" disabled>Delete</button>
       </div>
     </div>
-    <div class="gc-box" id="gc-box"><div class="no-data">Files of deleted experiments and runs, records of deleted runs, and code archives no run uses. Scan lists them; nothing is deleted until you press Delete.</div></div>
+    <div class="gc-box" id="gc-box"><div class="no-data">Files of deleted experiments and runs, records of deleted runs, and code archives no run uses. Scan lists them; nothing is deleted until you press Delete, which also compacts the database.</div></div>
   </div>
 </div>
 

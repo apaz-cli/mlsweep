@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -118,8 +119,10 @@ def test_gc(manager_server) -> None:  # type: ignore[no-untyped-def]
     assert paths == {"experiments/kept/deleted_run", "experiments/gone_exp", "artifacts/sha256:abc.tar.gz"}
     assert stray_run.exists() and gone.exists()  # dry run deletes nothing
 
-    done = _api_post(url, TOKEN, "/api/gc", {"dry_run": False, "vacuum": True})
-    assert done["removed_paths"] == 3 and done["vacuumed"]
+    done = _api_post(url, TOKEN, "/api/gc", {"dry_run": False})
+    assert done["removed_paths"] == 3
+    with closing(_db(server)) as db:  # a real gc always compacts the database file
+        assert db.execute("PRAGMA freelist_count").fetchone()[0] == 0
     assert not stray_run.exists() and not gone.exists() and not stray_art.exists()
     assert kept.exists() and fresh.exists()
     assert _api_post(url, TOKEN, "/api/gc", {})["directories"] == []

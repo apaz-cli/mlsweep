@@ -64,6 +64,7 @@ from mlsweep._manager_db import (
     FINISHED_JOB_STATUSES,
     JOB_STATUSES,
     COMPLAINT_KINDS,
+    JobRecord,
     RunEvent,
     list_complaints,
     list_run_events,
@@ -1290,21 +1291,29 @@ async def handle_list_experiment_jobs(request: web.Request) -> web.Response:
     for job in jobs:
         d = dict(vars(job))  # JobRecord is flat, so a shallow copy is enough
         d["code_files"] = code_files.get(job.artifact_id or "")  # files in the run's code snapshot
-        if job.status == "running":
-            run = state.runs.get((experiment_id, job.run_id))
-            if run is not None:
-                stall = _stall_seconds(run, now)
-                d["stall_seconds"] = stall
-                d["stalled"] = stall >= MANAGER_STALL_THRESHOLD_SECONDS
-                if run.last_step is not None:
-                    d["last_step"] = run.last_step
-                    d["step_age_seconds"] = max(0.0, now - run.last_step_time)
-                    d["step_seconds"] = run.step_seconds
-                    d["avg_step_seconds"] = run.avg_step_seconds
-                    d["total_steps"] = run.total_steps
-                    d["eta_seconds"] = run.eta_seconds(now)
+        _add_live_progress(d, job, state, now)
         out.append(d)
     return _json_response(out)
+
+
+def _add_live_progress(d: dict[str, Any], job: JobRecord, state: ManagerState, now: float) -> None:
+    """Merge a running job's in-memory progress into its JSON: stall time, and
+    once a metric has arrived this session, its step, pace and time left."""
+    if job.status != "running":
+        return
+    run = state.runs.get((job.experiment_id, job.run_id))
+    if run is None:
+        return
+    stall = _stall_seconds(run, now)
+    d["stall_seconds"] = stall
+    d["stalled"] = stall >= MANAGER_STALL_THRESHOLD_SECONDS
+    if run.last_step is not None:
+        d["last_step"] = run.last_step
+        d["step_age_seconds"] = max(0.0, now - run.last_step_time)
+        d["step_seconds"] = run.step_seconds
+        d["avg_step_seconds"] = run.avg_step_seconds
+        d["total_steps"] = run.total_steps
+        d["eta_seconds"] = run.eta_seconds(now)
 
 
 @routes.get("/api/experiments/{experiment_id}/download")
@@ -1397,8 +1406,14 @@ async def handle_list_jobs(request: web.Request) -> web.Response:
         jobs = await list_jobs_by_status(db, status, limit=limit, campaign=campaign)  # type: ignore[arg-type]
 
     code_files = await snapshot_file_counts(db, (j.artifact_id for j in jobs))
-    return _json_response([{**vars(j), "code_files": code_files.get(j.artifact_id or "")}
-                           for j in jobs])
+    state: ManagerState = request.config_dict[STATE_KEY]
+    now = time.time()
+    out: list[dict[str, Any]] = []
+    for j in jobs:
+        d = {**vars(j), "code_files": code_files.get(j.artifact_id or "")}
+        _add_live_progress(d, j, state, now)  # running jobs: the same progress fields as the experiment's job list
+        out.append(d)
+    return _json_response(out)
 
 
 @routes.get("/api/runs")
@@ -2039,8 +2054,8 @@ async def handle_gc(request: web.Request) -> web.Response:
     * uploaded code archives and snapshots no run uses, older than an hour, and
       stored file contents no remaining snapshot lists.
 
-    ``{"vacuum": true}`` also compacts the database file afterwards.  The
-    default is a dry run that changes nothing.
+    A real run then compacts the database file (VACUUM).  The default is a dry
+    run that changes nothing.
     """
     db: aiosqlite.Connection = request.config_dict[DB_KEY]
     state: ManagerState = request.config_dict[STATE_KEY]
@@ -2051,7 +2066,6 @@ async def handle_gc(request: web.Request) -> web.Response:
     if not isinstance(body, dict):
         body = {}
     dry_run = bool(body.get("dry_run", True))
-    vacuum = bool(body.get("vacuum", False))
     mlsweep_dir: Path = request.config_dict[DIR_KEY]
 
     # A dry run changes nothing, so it does not hold up the scheduler.  A real
@@ -2096,11 +2110,9 @@ async def handle_gc(request: web.Request) -> web.Response:
                     n += 1
             return n
         removed = await asyncio.to_thread(_delete)
-    if vacuum:
-        await state.db_writer.vacuum()
+    await state.db_writer.vacuum()
     plan["removed_paths"] = removed
     plan["deleted_rows"] = deleted_rows
-    plan["vacuumed"] = vacuum
     return _json_response(plan)
 
 
