@@ -176,13 +176,19 @@ def parse_manifest(doc: Any) -> Manifest:
         seen.add(path)
         files.append(FileEntry(path, h, size, mode & 0o777))
     dirs = [_check_rel_path(d) for d in dirs_raw]
-    # A file may not sit where another file needs a directory.
-    for f in files:
-        parent = PurePosixPath(f.path).parent
+    if len(set(dirs)) != len(dirs):
+        raise ValueError("duplicate directory in manifest")
+    # Nothing may sit where a file is: no file or directory under a file,
+    # and no directory with a file's path.
+    for path in [*(f.path for f in files), *dirs]:
+        parent = PurePosixPath(path).parent
         while str(parent) != ".":
             if str(parent) in seen:
-                raise ValueError(f"{f.path!r} is under a file")
+                raise ValueError(f"{path!r} is under a file")
             parent = parent.parent
+    for d in dirs:
+        if d in seen:
+            raise ValueError(f"{d!r} is both a file and a directory")
     return Manifest(files, dirs)
 
 

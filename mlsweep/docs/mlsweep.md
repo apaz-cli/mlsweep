@@ -393,6 +393,8 @@ tunnel = true                    # reach the worker over SSH (see below)
 mlsweep_manager --workers workers.toml
 ```
 
+Without `devices`, a worker offers the GPUs in its `CUDA_VISIBLE_DEVICES` (indices, ranges such as `0-3`, or GPU UUIDs), or every GPU `nvidia-smi` lists when the variable is unset. A set but empty `CUDA_VISIBLE_DEVICES` offers none. MIG device IDs are skipped with a warning.
+
 The manager bootstraps mlsweep on remote machines automatically; no manual install is needed. Requires passwordless SSH. Test with `ssh -o BatchMode=yes user@host1 nvidia-smi`.
 
 The manager then connects to the worker's port directly. A cloud machine whose firewall
@@ -522,8 +524,9 @@ them finish. `--remove-devices` takes them out and requeues their runs at once, 
 spending a retry. `--add-devices` puts GPUs back.
 
 `workers rm` disconnects a worker and takes it out of the pool, in any state, including one
-that never started. Its runs are requeued without spending a retry. A manager restart does
-not relaunch it. It stays in the list of known workers, so `workers add` or the System
+that never started. Its runs are requeued without spending a retry. The worker stops its own
+copies of them (SIGTERM, then SIGKILL after two minutes, or `MLSWEEP_WORKER_SHUTDOWN_GRACE`
+seconds) and exits. A manager restart does not relaunch it. It stays in the list of known workers, so `workers add` or the System
 page's Connect dialog can bring it back. `workers forget` also drops it from that list.
 
 `mlsweep scheduler --pause` stops the scheduler from starting new jobs anywhere, and

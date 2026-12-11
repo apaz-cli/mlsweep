@@ -37,6 +37,7 @@ from mlsweep._shared import (
     NON_SCHEDULABLE_EXPERIMENT_STATUSES,
     spec_note,
     validate_artifact_id,
+    validate_experiment_dir,
     validate_run_id,
 )
 from mlsweep._sweep import SkipIndex
@@ -69,8 +70,29 @@ HAS_FTS5 = _sqlite_has_fts5()
 
 
 def _marks(values: Sequence[Any]) -> str:
-    """``?,?,...``: one bound-parameter placeholder per value."""
+    """``?,?,...``: one bound-parameter placeholder per value.
+
+    Only for short, bounded lists.  For lists that grow with a sweep use
+    ``_in_list``: SQLite caps the number of bound parameters.
+    """
     return ",".join("?" * len(values))
+
+
+def _json_or(text: str | None, kind: type) -> Any:
+    """*text* decoded if it is JSON of *kind*, else an empty *kind*.
+
+    For stored JSON a result or a pass reads: a bad row must not stop them.
+    """
+    try:
+        value = json.loads(text) if text else kind()
+    except ValueError:
+        return kind()
+    return value if isinstance(value, kind) else kind()
+
+
+def _in_list(column: str, values: Sequence[Any]) -> tuple[str, str]:
+    """``column IN (...)`` over *values* as one JSON parameter, whatever their number."""
+    return f"{column} IN (SELECT value FROM json_each(?))", json.dumps(list(values))
 
 
 def _sql_in(statuses: Sequence[str]) -> str:
@@ -192,8 +214,6 @@ class ArtifactRecord:
     artifact_id: str
     size_bytes: int | None = None
     stored_at: datetime | None = None
-    ref_count: int = 0
-    setup_command: str | None = None
 
 
 @dataclass(order=False)
@@ -297,8 +317,6 @@ def _row_to_artifact(row: sqlite3.Row) -> ArtifactRecord:
         artifact_id=row["artifact_id"],
         size_bytes=row["size_bytes"],
         stored_at=_maybe_utc(row["stored_at"]),
-        ref_count=row["ref_count"],
-        setup_command=row["setup_command"],
     )
 
 
@@ -469,9 +487,14 @@ def _merge_metric_rows(rows: Sequence[tuple[int, str | bytes]]) -> dict[int, str
             by_step.setdefault(step, data)
     for _, data in rows:
         if isinstance(data, bytes):
-            for line in zlib.decompress(data).decode("utf-8").split("\n"):
+            try:
+                lines = zlib.decompress(data).decode("utf-8").split("\n")
+            except (zlib.error, UnicodeDecodeError):
+                continue  # a damaged row: lose it, not every read of the run
+            for line in lines:
                 s, _, d = line.partition("\t")
-                by_step[int(s)] = d
+                if s.lstrip("-").isdigit():
+                    by_step[int(s)] = d
     return by_step
 
 
@@ -495,7 +518,7 @@ def _merge_metric_json(datas: Sequence[str]) -> str | None:
 def _pack_metric_rows(
     rows: Sequence[tuple[int, str | bytes]],
     extra: Sequence[tuple[int, str]],
-) -> tuple[int, bytes]:
+) -> tuple[int, bytes] | None:
     """``(first_step, zlib blob)`` for ``pack_metrics``; CPU-bound, run off the loop.
 
     Folds same-step dicts from the synced metrics.jsonl (which may have several
@@ -512,6 +535,8 @@ def _pack_metric_rows(
         merged = datas[0] if len(datas) == 1 else _merge_metric_json(datas)
         if merged is not None:
             by_step[step] = merged
+    if not by_step:
+        return None  # nothing readable to pack; the rows stay as they are
     text = "\n".join(f"{s}\t{by_step[s]}" for s in sorted(by_step)).encode("utf-8")
     return min(by_step), zlib.compress(text, 6)
 
@@ -532,7 +557,10 @@ async def pack_metrics(
     )]
     if len(rows) < 2 and not extra:
         return  # nothing to merge
-    first_step, packed = await asyncio.to_thread(_pack_metric_rows, rows, extra)
+    result = await asyncio.to_thread(_pack_metric_rows, rows, extra)
+    if result is None:
+        return
+    first_step, packed = result
     await db.execute("DELETE FROM metrics WHERE job_key = ? AND attempt = ?", (job_key, attempt))
     await db.execute(
         "INSERT INTO metrics (job_key, attempt, step, data) VALUES (?, ?, ?, ?)",
@@ -555,6 +583,18 @@ async def _add_missing_columns(
     for name, decl in columns.items():
         if name not in existing:
             await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+
+
+async def _drop_columns(db: aiosqlite.Connection, table: str, columns: Sequence[str]) -> None:
+    """Drop any of *columns* that *table* still has (idempotent migration).
+
+    The names come from module constants, never user input.
+    """
+    async with db.execute(f"PRAGMA table_info({table})") as cursor:
+        existing = {row["name"] for row in await cursor.fetchall()}
+    for name in columns:
+        if name in existing:
+            await db.execute(f"ALTER TABLE {table} DROP COLUMN {name}")
 
 
 async def _migrate_logs_to_rowid(db: aiosqlite.Connection) -> bool:
@@ -696,11 +736,12 @@ async def init_db(db: aiosqlite.Connection) -> None:
             artifact_id   TEXT PRIMARY KEY,
             size_bytes    INTEGER,
             stored_at     REAL NOT NULL,
-            ref_count     INTEGER NOT NULL DEFAULT 0,
-            setup_command TEXT,
             manifest      TEXT
         );
     """)
+    # Never read: GC goes by what jobs, submissions and sweeps reference, and
+    # a job carries its own setup command.  Dropped from older databases.
+    await _drop_columns(db, "artifacts", ("ref_count", "setup_command"))
     # A code snapshot (``snap:`` ID) keeps its manifest here; a legacy
     # tarball (``sha256:`` ID) has none.  file_count is the manifest's length,
     # kept so listings can show it without parsing every manifest.
@@ -899,6 +940,26 @@ async def set_setting(db: aiosqlite.Connection, key: str, value: str) -> None:
 # ===============================================================================
 
 
+def _merge_sweep_rules(
+    old_dims: list[Any], old_rules: dict[str, Any], new_dims: list[str], new_rules: dict[str, Any],
+) -> tuple[list[str], dict[str, Any]]:
+    """An appended sweep's singular dims and skip rules, merged into the experiment's.
+
+    A dim both have keeps its existing rule, with the new sweep's values added
+    after the existing ones (monotonic order follows them).  New dims are added.
+    """
+    dims = [*(d for d in old_dims if isinstance(d, str)), *(d for d in new_dims if d not in old_dims)]
+    rules = {k: v for k, v in old_rules.items() if isinstance(v, dict)}
+    for dim, rule in new_rules.items():
+        if dim not in rules or not isinstance(rule, dict):
+            rules[dim] = rule
+            continue
+        values = list(rules[dim].get("_values") or [])
+        values += [v for v in rule.get("_values") or [] if v not in values]
+        rules[dim] = {**rules[dim], "_values": values}
+    return dims, rules
+
+
 async def create_experiment(
     db: aiosqlite.Connection,
     *,
@@ -930,6 +991,13 @@ async def create_experiment(
     write.  With ``commit=False`` the caller owns the transaction.
     """
     now = _now_epoch()
+    existing = await _exec_one(
+        db, "SELECT singular_dims, skip_rules FROM experiments WHERE experiment_id = ?", (experiment_id,))
+    if existing is not None:
+        # An append adds runs to what is there: the runs already submitted are
+        # still judged by the rules they came with.
+        singular_dims, skip_rules = _merge_sweep_rules(
+            _json_or(existing[0], list), _json_or(existing[1], dict), singular_dims or [], skip_rules or {})
     singular_dims_json = json.dumps(singular_dims or [])
     row = await _exec_one(
         db,
@@ -944,10 +1012,14 @@ async def create_experiment(
             name = experiments.name,
             controller_id = EXCLUDED.controller_id,
             note = COALESCE(experiments.note, EXCLUDED.note),
-            status = EXCLUDED.status,
-            expected_jobs = EXCLUDED.expected_jobs,
+            -- An append keeps the status (a paused experiment stays paused; a
+            -- completed one is reopened by its new pending jobs), adds its own
+            -- expected runs, and changes the cap only if it sets one.
+            status = experiments.status,
+            expected_jobs = experiments.expected_jobs + EXCLUDED.expected_jobs,
             singular_dims = EXCLUDED.singular_dims,
-            max_concurrent = EXCLUDED.max_concurrent,
+            max_concurrent = CASE WHEN EXCLUDED.max_concurrent > 0
+                                  THEN EXCLUDED.max_concurrent ELSE experiments.max_concurrent END,
             skip_rules = EXCLUDED.skip_rules,
             metric = COALESCE(EXCLUDED.metric, experiments.metric),
             goal = COALESCE(EXCLUDED.goal, experiments.goal),
@@ -1103,8 +1175,8 @@ async def register_snapshot(
     """
     await db.execute(
         """
-        INSERT INTO artifacts (artifact_id, size_bytes, stored_at, ref_count, manifest, file_count)
-        VALUES (?, ?, ?, 0, ?, json_array_length(?, '$.files'))
+        INSERT INTO artifacts (artifact_id, size_bytes, stored_at, manifest, file_count)
+        VALUES (?, ?, ?, ?, json_array_length(?, '$.files'))
         ON CONFLICT (artifact_id) DO UPDATE SET
             stored_at = EXCLUDED.stored_at,
             manifest = COALESCE(artifacts.manifest, EXCLUDED.manifest),
@@ -1126,9 +1198,10 @@ async def snapshot_file_counts(db: aiosqlite.Connection, artifact_ids: Iterable[
     ids = sorted({a for a in artifact_ids if a})
     if not ids:
         return {}
+    in_ids, ids_param = _in_list("artifact_id", ids)
     rows = await _exec_all(
-        db, f"SELECT artifact_id, file_count FROM artifacts WHERE artifact_id IN ({_marks(ids)}) "
-            "AND file_count IS NOT NULL", tuple(ids))
+        db, f"SELECT artifact_id, file_count FROM artifacts WHERE {in_ids} "
+            "AND file_count IS NOT NULL", (ids_param,))
     return {aid: int(n) for aid, n in rows}
 
 
@@ -1629,8 +1702,8 @@ def _serialize_job_fields(
 
 
 def _setup_command_text(value: Any) -> str | None:
-    """A job's setup command as stored: one shell-style string.  An argument
-    list is joined so that dispatch's ``shlex.split`` gives it back."""
+    """A job's setup command as stored: one shell command.  An argument list
+    is quoted into one, so the shell runs exactly those arguments."""
     if value is None or isinstance(value, str):
         return value
     if isinstance(value, list) and all(isinstance(a, str) for a in value):
@@ -1679,8 +1752,7 @@ def _validate_job(job: Any) -> None:
     if not isinstance(job, dict):
         raise ValueError("each job must be a JSON object")
     validate_run_id(job.get("run_id"))
-    if not isinstance(job.get("experiment_id"), str):
-        raise ValueError("'experiment_id' must be a string")
+    validate_experiment_dir(job.get("experiment_id"))
     if job.get("artifact_id"):
         validate_artifact_id(job["artifact_id"])
     command = job.get("command")
@@ -1691,13 +1763,21 @@ def _validate_job(job: Any) -> None:
     priority = job.get("priority", 0)
     if not isinstance(priority, (int, float)) or isinstance(priority, bool):
         raise ValueError("'priority' must be a number")
-    for field, default in (("gpus_per_run", 1), ("nodes_per_run", 1), ("max_retries", 2)):
+    for field, default, least in (("gpus_per_run", 1, 0), ("nodes_per_run", 1, 1), ("max_retries", 2, 0)):
         value = job.get(field, default)
-        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-            raise ValueError(f"'{field}' must be a non-negative integer")
+        if not isinstance(value, int) or isinstance(value, bool) or value < least:
+            raise ValueError(f"'{field}' must be an integer >= {least}")
     for field, kind in (("combo", dict), ("env", dict), ("files", dict), ("return_files", list)):
         if job.get(field) is not None and not isinstance(job[field], kind):
             raise ValueError(f"'{field}' must be a {'list' if kind is list else 'JSON object'}")
+    # The worker hands these to the OS as they are.
+    for field in ("env", "files"):
+        if any(not isinstance(k, str) or not isinstance(v, str) for k, v in (job.get(field) or {}).items()):
+            raise ValueError(f"'{field}' must map strings to strings")
+    if not all(isinstance(f, str) for f in job.get("return_files") or []):
+        raise ValueError("'return_files' must be a list of strings")
+    if job.get("run_from") is not None and not isinstance(job["run_from"], str):
+        raise ValueError("'run_from' must be a string")
 
 
 async def _insert_jobs_and_reopen(
@@ -2056,10 +2136,11 @@ async def list_jobs_by_experiment(
 
 async def job_statuses(db: aiosqlite.Connection, experiment_id: str, run_ids: Sequence[str]) -> dict[str, str]:
     """``{run_id: status}`` for those of *run_ids* that exist in *experiment_id*."""
+    in_ids, ids_param = _in_list("run_id", run_ids)
     rows = await _exec_all(
         db,
-        f"SELECT run_id, status FROM jobs WHERE experiment_id = ? AND run_id IN ({_marks(run_ids)})",
-        (experiment_id, *run_ids),
+        f"SELECT run_id, status FROM jobs WHERE experiment_id = ? AND {in_ids}",
+        (experiment_id, ids_param),
     )
     return {r[0]: r[1] for r in rows}
 
@@ -2097,6 +2178,7 @@ async def unfinished_jobs_with_unsafe_ids(db: aiosqlite.Connection) -> list[tupl
     for run_id, experiment_id, artifact_id in rows:
         try:
             validate_run_id(run_id)
+            validate_experiment_dir(experiment_id)
             if artifact_id:
                 validate_artifact_id(artifact_id)
         except ValueError:
@@ -2121,6 +2203,9 @@ async def update_job_status(
     """
     set_clauses = ["status = ?"]
     values: list[Any] = [status]
+    if status == "pending":
+        # As a retry or requeue does: nothing of the last dispatch may linger.
+        set_clauses.append(_CLEAR_DISPATCH)
     for col, val in kwargs.items():
         set_clauses.append(f"{col} = ?")
         values.append(val)
@@ -2325,14 +2410,19 @@ async def cancel_jobs(
     # UPDATE below changes (RETURNING gives only the new ones).
     before = {(str(r[0]), str(r[1])): str(r[2]) for r in await _exec_all(
         db, f"SELECT experiment_id, run_id, status FROM jobs WHERE {where} AND {_UNFINISHED_IN}", params)}
+    # Ended like any other run: a finish time (so ?since= replays it), and an
+    # elapsed time if it had started.
+    now = _now_epoch()
     rows = await _exec_all(
         db,
         f"""
-        UPDATE jobs SET status = 'cancelled'
+        UPDATE jobs SET status = 'cancelled', finish_time = ?,
+                        elapsed = ? - COALESCE(start_time, dispatch_time),
+                        reason = COALESCE(?, reason)
         WHERE {where} AND {_UNFINISHED_IN}
         RETURNING *
         """,
-        params,
+        (now, now, why, *params),
     )
     await db.execute(f"DELETE FROM job_nodes WHERE {where}", params)
     cancelled = [_row_to_job(r) for r in rows]
@@ -2419,6 +2509,22 @@ async def retry_job(
     return _row_to_job(row) if row else None
 
 
+async def idle_running_experiments(db: aiosqlite.Connection) -> set[str]:
+    """Grid experiments still ``running`` that have jobs but none that can still run.
+
+    Completion is checked when a run ends.  These are the ones such a check
+    missed (an error in between, a restart), for the scheduler to recheck.
+    """
+    rows = await _exec_all(db, f"""
+        SELECT e.experiment_id FROM experiments e
+        WHERE e.status = 'running' AND e.optimize IS NULL
+          AND EXISTS (SELECT 1 FROM jobs j WHERE j.experiment_id = e.experiment_id)
+          AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.experiment_id = e.experiment_id
+                          AND j.{_UNFINISHED_IN})
+    """)
+    return {r[0] for r in rows}
+
+
 async def list_active_jobs(
     db: aiosqlite.Connection,
     worker_id: str | None = None,
@@ -2432,7 +2538,9 @@ async def list_active_jobs(
           AND (? IS NULL OR j.worker_id = ? OR EXISTS (
                 SELECT 1 FROM job_nodes n
                 WHERE n.run_id = j.run_id AND n.experiment_id = j.experiment_id
-                  AND n.worker_id = ?))
+                  AND n.worker_id = ?
+                  -- a node that reported its result is no longer on its worker
+                  AND n.status NOT IN ('done', 'failed')))
         """,
         (worker_id, worker_id, worker_id),
     )
@@ -2458,10 +2566,10 @@ async def apply_result_rules(
     exp = await get_experiment(db, experiment_id)
     if exp is None:
         return []
-    singular_dims: list[str] = json.loads(exp.singular_dims)
-    rules: dict[str, Any] = json.loads(exp.skip_rules)
+    singular_dims = _json_or(exp.singular_dims, list)
+    rules = _json_or(exp.skip_rules, dict)
     # A failure can only trigger monotonic skips; a success only singular ones.
-    relevant = any(r["singular"] if success else r["monotonic"] for r in rules.values())
+    relevant = any(isinstance(r, dict) and (r.get("singular") if success else r.get("monotonic")) for r in rules.values())
     if not relevant and not singular_dims:
         return []
 
@@ -2499,10 +2607,11 @@ async def apply_result_rules(
         xfail += [rid for rid, status, _, combo in rows if status == "pending" and index.skips(combo)]
     if not xfail:
         return []
+    in_ids, ids_param = _in_list("run_id", xfail)
     await db.execute(
         f"UPDATE jobs SET status = 'xfailed' WHERE experiment_id = ? "
-        f"AND status IN ('pending', 'failed') AND run_id IN ({','.join('?' * len(xfail))})",
-        (experiment_id, *xfail),
+        f"AND status IN ('pending', 'failed') AND {in_ids}",
+        (experiment_id, ids_param),
     )
     await db.commit()
     return xfail
@@ -2636,22 +2745,19 @@ async def register_artifact(
     *,
     artifact_id: str,
     size_bytes: int | None = None,
-    setup_command: str | None = None,
 ) -> ArtifactRecord:
-    """Insert or update an artifact row; bump ref_count by 1."""
+    """Insert or update a (legacy tarball) artifact row."""
     now = _now_epoch()
     row = await _exec_one(
         db,
         """
-        INSERT INTO artifacts (artifact_id, size_bytes, stored_at, ref_count, setup_command)
-        VALUES (?, ?, ?, 1, ?)
+        INSERT INTO artifacts (artifact_id, size_bytes, stored_at)
+        VALUES (?, ?, ?)
         ON CONFLICT (artifact_id) DO UPDATE SET
-            size_bytes = EXCLUDED.size_bytes,
-            ref_count = artifacts.ref_count + 1,
-            setup_command = EXCLUDED.setup_command
+            size_bytes = EXCLUDED.size_bytes
         RETURNING *;
         """,
-        (artifact_id, size_bytes, now, setup_command),
+        (artifact_id, size_bytes, now),
     )
     await db.commit()
     assert row is not None
@@ -2668,21 +2774,6 @@ async def get_artifact(
     if row is None:
         return None
     return _row_to_artifact(row)
-
-
-async def increment_artifact_ref(
-    db: aiosqlite.Connection,
-    artifact_id: str,
-    delta: int = 1,
-) -> ArtifactRecord | None:
-    """Increment (or decrement) an artifact's ref_count."""
-    row = await _exec_one(
-        db,
-        "UPDATE artifacts SET ref_count = ref_count + ? WHERE artifact_id = ? RETURNING *",
-        (delta, artifact_id),
-    )
-    await db.commit()
-    return _row_to_artifact(row) if row else None
 
 
 # ===============================================================================
@@ -2835,17 +2926,19 @@ async def move_jobs(
     """
     if not run_ids:
         return []
+    in_ids, ids_param = _in_list("run_id", run_ids)
     rows = await _exec_all(
         db,
         f"UPDATE jobs SET experiment_id = ?, move_to = NULL WHERE experiment_id = ? "
-        f"AND run_id IN ({_marks(run_ids)}) AND ({_FINISHED_IN} OR status = 'pending') RETURNING run_id",
-        (target, source, *run_ids),
+        f"AND {in_ids} AND ({_FINISHED_IN} OR status = 'pending') RETURNING run_id",
+        (target, source, ids_param),
     )
     moved = [r[0] for r in rows]
     if moved:
+        in_moved, moved_param = _in_list("run_id", moved)
         await db.execute(
-            f"UPDATE job_nodes SET experiment_id = ? WHERE experiment_id = ? AND run_id IN ({_marks(moved)})",
-            (target, source, *moved),
+            f"UPDATE job_nodes SET experiment_id = ? WHERE experiment_id = ? AND {in_moved}",
+            (target, source, moved_param),
         )
         await _shrink_expected_jobs(db, source, len(moved))
     await db.commit()
@@ -2860,11 +2953,12 @@ async def set_move_to(
     if not run_ids:
         return []
     only_live = "AND status IN ('dispatched', 'running') " if target is not None else ""
+    in_ids, ids_param = _in_list("run_id", run_ids)
     rows = await _exec_all(
         db,
-        f"UPDATE jobs SET move_to = ? WHERE experiment_id = ? AND run_id IN ({_marks(run_ids)}) "
+        f"UPDATE jobs SET move_to = ? WHERE experiment_id = ? AND {in_ids} "
         f"{only_live}RETURNING run_id",
-        (target, source, *run_ids),
+        (target, source, ids_param),
     )
     await db.commit()
     return [r[0] for r in rows]
@@ -2893,21 +2987,21 @@ async def purge_jobs(
     finished.  Returns the run IDs deleted."""
     if not run_ids:
         return []
-    marks = _marks(run_ids)
-    params = (experiment_id, *run_ids)
-    keys = (f"SELECT job_key FROM jobs WHERE experiment_id = ? AND run_id IN ({marks}) "
+    in_ids, ids_param = _in_list("run_id", run_ids)
+    params = (experiment_id, ids_param)
+    keys = (f"SELECT job_key FROM jobs WHERE experiment_id = ? AND {in_ids} "
             f"AND {_FINISHED_IN}")
     await db.execute(f"DELETE FROM metrics WHERE job_key IN ({keys})", params)
     await db.execute(f"DELETE FROM logs WHERE job_key IN ({keys})", params)
     await db.execute(
-        f"DELETE FROM job_nodes WHERE experiment_id = ? AND run_id IN ({marks}) "
-        f"AND run_id IN (SELECT run_id FROM jobs WHERE experiment_id = ? AND run_id IN ({marks}) "
+        f"DELETE FROM job_nodes WHERE experiment_id = ? AND {in_ids} "
+        f"AND run_id IN (SELECT run_id FROM jobs WHERE experiment_id = ? AND {in_ids} "
         f"AND {_FINISHED_IN})",
-        (experiment_id, *run_ids, experiment_id, *run_ids),
+        (experiment_id, ids_param, experiment_id, ids_param),
     )
     rows = await _exec_all(
         db,
-        f"DELETE FROM jobs WHERE experiment_id = ? AND run_id IN ({marks}) AND {_FINISHED_IN} "
+        f"DELETE FROM jobs WHERE experiment_id = ? AND {in_ids} AND {_FINISHED_IN} "
         "RETURNING run_id",
         params,
     )
@@ -3001,9 +3095,11 @@ async def insert_metric(
         INSERT INTO metrics (job_key, attempt, step, data)
         VALUES (?, ?, ?, ?)
         ON CONFLICT (job_key, attempt, step) DO UPDATE SET
+            -- A BLOB is the attempt's packed metrics (see pack_metrics): a late
+            -- row for an attempt already packed is dropped, never written over it.
             data = CASE WHEN typeof(data) = 'text'
                         THEN json_patch(data, excluded.data)
-                        ELSE excluded.data
+                        ELSE data
                    END
         """,
         (job_key, attempt, step, json.dumps(data, separators=(",", ":"))),
@@ -3025,7 +3121,7 @@ async def metric_rows_by_experiment(
         """
         SELECT j.run_id, m.step, m.data FROM metrics m JOIN jobs j ON m.job_key = j.job_key
         WHERE j.experiment_id = ?
-          AND m.attempt = (SELECT MAX(attempt) FROM metrics WHERE job_key = j.job_key)
+          AND m.attempt = j.attempt  -- the current attempt, never an earlier one's values
         ORDER BY j.run_id, m.step
         """,
         (experiment_id,),
@@ -3045,7 +3141,7 @@ async def latest_metric_rows(
         """
         SELECT j.run_id, m.attempt, m.step, m.data FROM metrics m JOIN jobs j ON m.job_key = j.job_key
         WHERE j.experiment_id = ?
-          AND m.attempt = (SELECT MAX(attempt) FROM metrics WHERE job_key = j.job_key)
+          AND m.attempt = j.attempt  -- the current attempt, never an earlier one's values
         ORDER BY j.run_id, m.step
         """,
         (experiment_id,),
@@ -3075,7 +3171,7 @@ async def metric_rows_for_run(
         """
         SELECT m.step, m.data FROM metrics m JOIN jobs j ON m.job_key = j.job_key
         WHERE j.experiment_id = ? AND j.run_id = ?
-          AND m.attempt = (SELECT MAX(attempt) FROM metrics WHERE job_key = j.job_key)
+          AND m.attempt = j.attempt  -- the current attempt, never an earlier one's values
         """,
         (experiment_id, run_id),
     )]
@@ -3084,7 +3180,15 @@ async def metric_rows_for_run(
 def parse_metric_rows(rows: Sequence[tuple[int, str | bytes]]) -> list[dict[str, Any]]:
     """Rows from ``metric_rows_for_run`` as dicts, ordered by step."""
     by_step = _merge_metric_rows(rows)
-    return [{**json.loads(by_step[step]), "step": step} for step in sorted(by_step)]
+    out = []
+    for step in sorted(by_step):
+        try:
+            data = json.loads(by_step[step])
+        except ValueError:
+            continue  # a damaged row
+        if isinstance(data, dict):
+            out.append({**data, "step": step})
+    return out
 
 
 async def get_metrics_for_run(
@@ -3368,6 +3472,22 @@ class DbWriter:
             else:
                 if not fut.done():
                     fut.set_result(result)
+
+    async def drain(self, timeout: float) -> bool:
+        """Wait until every write queued so far is done.  False on *timeout*.
+
+        For shutdown: cancelling the actor drops whatever is still queued.
+        """
+        async def nothing() -> None:
+            return None
+
+        fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        await self._q.put((2, next(self._seq), nothing, fut))  # after every other priority
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout)
+        except asyncio.TimeoutError:
+            return False
+        return True
 
     async def _enqueue(
         self, fn: Callable[[], Coroutine[Any, Any, _T]], *, background: bool = False,
@@ -3723,23 +3843,15 @@ class DbWriter:
         *,
         artifact_id: str,
         size_bytes: int | None = None,
-        setup_command: str | None = None,
     ) -> ArtifactRecord:
         db = self._db
-        return await self._enqueue(lambda: register_artifact(
-            db, artifact_id=artifact_id, size_bytes=size_bytes, setup_command=setup_command
-        ))
+        return await self._enqueue(lambda: register_artifact(db, artifact_id=artifact_id, size_bytes=size_bytes))
 
     async def register_snapshot(self, *, artifact_id: str, manifest: str, size_bytes: int) -> None:
         db = self._db
         await self._enqueue(lambda: register_snapshot(
             db, artifact_id=artifact_id, manifest=manifest, size_bytes=size_bytes))
 
-    async def increment_artifact_ref(
-        self, artifact_id: str, delta: int = 1
-    ) -> ArtifactRecord | None:
-        db = self._db
-        return await self._enqueue(lambda: increment_artifact_ref(db, artifact_id, delta))
 
     # ── Metrics and logs ──────────────────────────────────────────────────────
 
@@ -3908,12 +4020,14 @@ def _capped_event_json(event: dict[str, Any]) -> str:
 async def _drop_events_held_elsewhere(
     db: aiosqlite.Connection, session_id: str, events: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """*events* without those another trace already stores, by their ``src``.
+    """*events* without those a trace already stores, by their ``src``.
 
     When Claude Code continues a session, the new transcript starts with a
     copy of the old one's history.  Those events stay in the old trace, and
-    this one records that it ``continues`` it.  The caller commits, and
-    claims the srcs of what it stores with ``_claim_srcs``.
+    this one records that it ``continues`` it.  An event this trace already
+    has (its transcript was truncated or replaced and read again, under new
+    seqs) is dropped too.  The caller commits, and claims the srcs of what it
+    stores with ``_claim_srcs``.
     """
     srcs = [e["src"] for e in events if isinstance(e.get("src"), str)]
     owners: dict[str, str] = {}
@@ -3925,7 +4039,7 @@ async def _drop_events_held_elsewhere(
     if elsewhere:
         await db.execute("UPDATE capture_sessions SET continues = ? WHERE session_id = ? AND continues = ''",
                          (max(set(elsewhere), key=elsewhere.count), session_id))
-    return [e for e in events if owners.get(e.get("src") or "", session_id) == session_id]
+    return [e for e in events if (e.get("src") or "") not in owners]
 
 
 async def _claim_srcs(db: aiosqlite.Connection, session_id: str, events: list[dict[str, Any]]) -> None:

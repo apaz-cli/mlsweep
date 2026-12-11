@@ -159,6 +159,10 @@ class MLSweepLogger:
             try:
                 sock.sendall(line.encode())
             except OSError:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
                 self._sock = None  # will reconnect on next call
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -177,8 +181,14 @@ class MLSweepLogger:
             ValueError: *step* is lower than the last logged step, or a key in
                 *metrics* was already logged at *step*.  Either would
                 overwrite a value already recorded.
+            TypeError: a value is not a number, string or bool (after
+                arrays and tensors are turned into numbers).
         """
         metrics = _flatten(metrics)
+        try:
+            json.dumps(metrics)  # before any state changes, so a retry is not refused
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"metric values must be numbers (or lists or dicts of them): {exc}") from None
         prev_step = self.step if self._logged_any else None
         if step is not None:
             step = _as_step(step)

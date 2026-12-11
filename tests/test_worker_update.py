@@ -194,3 +194,32 @@ def test_a_worker_disconnected_while_launching_is_not_registered(tmp_path):
     assert wc is None and not registered and not launching and conn.closed
     assert record is not None and record.status == "disconnected"
     assert [w.status for w in listed] == ["disconnected"]
+
+
+def test_a_hello_that_arrives_after_the_worker_was_removed_is_ignored(tmp_path):
+    """The hello was read before the delete took the lock: the worker stays removed."""
+    async def body():
+        db = await aiosqlite.connect(tmp_path / "manager.db")
+        await init_db(db)
+        writer = DbWriter(db)
+        writer_task = asyncio.create_task(writer.run())
+        try:
+            await upsert_worker(db, worker_id="w", host="localhost", remote_dir="", status="offline")
+            state = ManagerState()
+            state.db_writer = writer
+            wc = WorkerConn(worker_id="w", host="localhost", port=0)
+            state.workers["w"] = wc
+            gen = wc.conn_gen
+            state.retired.add("w")
+            await mw.declare_worker_dead(db, state, "w", "", shutdown=True)
+            hello = MsgWorkerHello(gpus=[0], topo={}, resuming=[], scratch_dir="/s",
+                                   protocol=PROTOCOL_VERSION, code="")
+            await mw._handle_worker_hello(db, state, wc, gen, hello)
+            assert wc.status == "dead"
+            row = await (await db.execute("SELECT status FROM workers WHERE worker_id = 'w'")).fetchone()
+            assert row[0] == "dead"
+        finally:
+            writer_task.cancel()
+            await db.close()
+
+    asyncio.run(body())

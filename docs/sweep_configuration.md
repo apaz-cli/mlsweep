@@ -171,7 +171,7 @@ sweep_optmuon.lrs0.5: --optimizer muon --optimizer.lr_scale 0.5
 sweep_optmuon.lrs1.0: --optimizer muon --optimizer.lr_scale 1.0
 ```
 
-Subdims support arbitrary nesting depth. Subdims cannot have the same names as parent or sibling dims.
+Subdims support arbitrary nesting depth. Subdims cannot have the same names as parent or sibling dims. Branches of one dim may reuse a subdim name, since only one branch is selected at a time. Two sibling dims may not, since both are selected and their subdims would merge into one.
 
 #### Fixed Dims (constant flags)
 
@@ -1235,7 +1235,7 @@ only means no IDs are offered.
 | `--token <tok>` | Auth token. Resolved in order: `--token`, `MLSWEEP_TOKEN`, then `~/.mlsweep/manager.token`. |
 | `--output-dir <dir>` | Directory for local submit-side artifacts (submit log + manifest). Default: `~/.mlsweep/submissions`. |
 | `--experiment <name>` | Experiment name. Default: `<sweep_name>_<YYYYMMDD_HHMM>_<rand>`. A name already in use is refused unless you pass `--append`. |
-| `--append` | Add this sweep's runs to the existing experiment named by `--experiment`. Run names must not clash with its runs. |
+| `--append` | Add this sweep's runs to the existing experiment named by `--experiment`. Run names must not clash with its runs. The experiment keeps its status (a paused one stays paused) and the skip rules of its earlier runs; new dims and values are added to them. |
 | `--campaign <name>` | Campaign to submit under (env: `MLSWEEP_CAMPAIGN`, or the context's campaign). Required. |
 | `--all-campaigns` | Refused for a new sweep. |
 | `--priority N` | Job priority — higher values run sooner (default: 0). |

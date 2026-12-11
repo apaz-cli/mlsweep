@@ -561,9 +561,17 @@ def relative_href(src: str, target: str) -> str:
     return rel.replace(" ", "%20")
 
 
-def rewrite_links(text: str, src: str, moved: dict[str, str], resolver: Resolver) -> tuple[str, int]:
+def rewrite_links(
+    text: str, src: str, moved: dict[str, str], resolver: Resolver,
+    *, new_src: str | None = None, after: Resolver | None = None,
+) -> tuple[str, int]:
     """Point links in *text* (the file *src*) that resolve to a key of *moved*
     at its value.
+
+    *resolver* knows the files before the move.  When the note itself moves
+    to *new_src*, its relative markdown links are rewritten from there,
+    including those to files that stay put.  *after* knows the files after
+    the move, to tell whether a bare wikilink name is still unique.
 
     Wikilinks keep their style: a bare name stays a bare name when the new
     name is unique, otherwise the new path is written.  Returns the new text
@@ -572,12 +580,14 @@ def rewrite_links(text: str, src: str, moved: dict[str, str], resolver: Resolver
     mask = code_mask(text)
     lines = text.split("\n")
     count = 0
+    dest = new_src or src
+    names = after or resolver
 
     def wiki_target(link: Link, new: str) -> str:
         new_p = PurePosixPath(new)
         is_md = kind_of(new) == "md"
         bare = new_p.stem if is_md else new_p.name
-        if "/" not in link.target and len(resolver.by_name.get(bare.lower(), [])) <= 1:
+        if "/" not in link.target and len(names.by_name.get(bare.lower(), [])) <= 1:
             return bare
         return str(new_p.with_suffix("")) if is_md else new
 
@@ -614,11 +624,22 @@ def rewrite_links(text: str, src: str, moved: dict[str, str], resolver: Resolver
                 return m.group(0)
             link = Link(target=parsed[0], line=i + 1, embed=bool(m.group(1)), wiki=False)
             resolver.resolve(src, link)
-            new = moved.get(link.resolved or "")
-            if new is None:
+            if link.resolved is None:
                 return m.group(0)
-            count += 1
-            return with_href_path(m, relative_href(src, new))
+            new = moved.get(link.resolved)
+            if new is None:
+                if dest == src:
+                    return m.group(0)  # neither end moved
+                # The note moved but its target did not.  A link that still
+                # reaches it from the new place (one from the root) stays.
+                again = Link(target=link.target, line=link.line, embed=link.embed, wiki=False)
+                names.resolve(dest, again)
+                if again.resolved == link.resolved:
+                    return m.group(0)
+                new = link.resolved
+            out = with_href_path(m, relative_href(dest, new))
+            count += out != m.group(0)
+            return out
 
         line2 = WIKILINK_RE.sub(wiki_sub, line)
         code_spans = [(m.start(), m.end()) for m in _INLINE_CODE_RE.finditer(line2)]
@@ -648,6 +669,7 @@ def move_path(root: Path, src: str, dst: str, *, update_links: bool = True) -> d
         moved = {f.path: dst + f.path[len(src):] for f in files if f.path.startswith(src + "/")}
     else:
         moved = {src: dst}
+    after = Resolver(moved.get(f.path, f.path) for f in files)
     dp.parent.mkdir(parents=True, exist_ok=True)
     os.rename(sp, dp)
     changed: list[str] = []
@@ -660,7 +682,7 @@ def move_path(root: Path, src: str, dst: str, *, update_links: bool = True) -> d
             text = read_text(path)
             if text is None:
                 continue
-            new_text, n = rewrite_links(text, f.path, moved, resolver)
+            new_text, n = rewrite_links(text, f.path, moved, resolver, new_src=cur, after=after)
             if n:
                 atomic_write(path, new_text.encode("utf-8"))
                 changed.append(cur)

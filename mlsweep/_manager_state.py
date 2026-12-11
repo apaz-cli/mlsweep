@@ -37,6 +37,9 @@ from mlsweep._shared import DEFAULT_SCRATCH_DIR
 # A run is identified by (experiment_id, run_id); run names repeat across experiments.
 RunKey = tuple[str, str]
 
+# Ends a subscriber's event queue that fell too far behind (see ``broadcast``).
+STREAM_OVERFLOW: dict[str, Any] = {"type": "stream_overflow"}
+
 
 # ── In-flight run ─────────────────────────────────────────────────────────────
 
@@ -69,6 +72,8 @@ class InFlightRun:
     # (step, json) rows of the primary's metrics.jsonl, read after its result's sync
     # succeeded; they fill in steps the live stream missed when the run is packed.
     synced_metrics: list[tuple[int, str]] = field(default_factory=list)
+    # Workers whose outputs for this run could not be copied, even after retries.
+    sync_failed: list[str] = field(default_factory=list)
     # Set when the manager is stopping the run (pruned, timed out): the status and
     # reason its job gets once the worker's result arrives, and when the stop began.
     ending: tuple[JobStatus, str] | None = None
@@ -231,6 +236,8 @@ class ManagerState:
         # Scheduling pauses, saved in the settings table.  While ``paused`` is
         # set nothing starts anywhere; a worker in ``paused_workers`` starts
         # nothing new, pinned jobs included.  Running jobs carry on either way.
+        # Seconds to wait before each retry of a failed copy of a run's outputs.
+        self.sync_retry_delays: tuple[float, ...] = (10.0, 30.0, 60.0, 120.0, 300.0)
         self.paused: bool = False
         self.paused_workers: set[str] = set()
         # Metric values of finished Bayesian runs, keyed by
@@ -335,10 +342,16 @@ class ManagerState:
             except asyncio.QueueFull:
                 dead.append(q)
         for q in dead:
+            # A subscriber this far behind is dropped.  Its last slot becomes a
+            # marker, so its socket is closed and the client knows to reconnect,
+            # rather than staying open with no events.
             self.remove_subscriber(experiment_id, q)
+            q.get_nowait()
+            q.put_nowait(STREAM_OVERFLOW)
 
 
 __all__ = [
+    "STREAM_OVERFLOW",
     "InFlightRun",
     "ManagerState",
     "RunKey",

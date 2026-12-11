@@ -366,7 +366,9 @@ def _status_cmd(argv: list[str]) -> None:
     manager_version = health.get("version")
 
     gpus = _query_gpu_stats()
-    disk = shutil.disk_usage(mlsweep_dir)
+    # The state dir may not exist yet (a fresh machine): measure the disk it would be on.
+    disk_dir = next(p for p in (mlsweep_dir, *mlsweep_dir.parents) if p.exists())
+    disk = shutil.disk_usage(disk_dir)
 
     exps = (manager_list_experiments(manager, token, campaign=campaign, quiet=True) or []) if manager_up else []
     experiments = [e["experiment_id"] for e in exps if isinstance(e, dict) and e.get("experiment_id")]
@@ -503,7 +505,8 @@ def _docs_cmd(argv: list[str]) -> None:
     key = args.topic.lower().lstrip("./")
     filename = _DOC_ALIASES.get(key, key if key.endswith(".md") else key + ".md")
     target = docs_dir / filename
-    if not target.is_file():
+    # Only the packaged docs: a topic like "x/../../y" must not reach other files.
+    if "/" in filename or "\\" in filename or not target.is_file():
         print(f"{_RED}Unknown doc: {args.topic}{_RESET}")
         print_available()
         sys.exit(1)

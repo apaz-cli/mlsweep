@@ -130,6 +130,26 @@ def _resolve_notes_dir(arg: str, mlsweep_dir: Path) -> Path | None:
 _pid_lock_fd: int | None = None
 
 
+def _is_manager_pid(pid: str, proc: Path = Path("/proc")) -> bool:
+    """Whether *pid* is a live process that may be an mlsweep manager.
+
+    A manager that crashed leaves its PID in the file, and the OS can hand
+    that PID to an unrelated process.  Where ``/proc`` shows the command
+    line, only one that mentions mlsweep counts.
+    """
+    try:
+        os.kill(int(pid), 0)  # signal 0 just checks existence
+    except PermissionError:
+        pass  # alive, someone else's
+    except (OSError, ValueError, OverflowError):  # gone, or not a PID
+        return False
+    try:
+        cmdline = (proc / str(int(pid)) / "cmdline").read_bytes()
+    except OSError:
+        return True  # no /proc to tell: assume it is one, as before
+    return b"mlsweep" in cmdline
+
+
 def _check_pid_file(pid_file: Path) -> None:
     """Ensure only one manager is running.  Exit if another is alive.
 
@@ -163,15 +183,10 @@ def _check_pid_file(pid_file: Path) -> None:
         old = os.pread(fd, 64, 0).decode(errors="replace").strip()
     except OSError:
         old = ""
-    if old and old != str(os.getpid()):
-        try:
-            os.kill(int(old), 0)  # signal 0 just checks existence
-        except (OSError, ValueError, OverflowError):  # gone, or not a PID
-            pass
-        else:
-            os.close(fd)
-            print(f"Error: manager already running with PID {old}", file=sys.stderr)
-            sys.exit(1)
+    if old and old != str(os.getpid()) and _is_manager_pid(old):
+        os.close(fd)
+        print(f"Error: manager already running with PID {old}", file=sys.stderr)
+        sys.exit(1)
     os.ftruncate(fd, 0)
     os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
     _pid_lock_fd = fd
@@ -245,9 +260,12 @@ async def _async_main(args: argparse.Namespace) -> None:
     token_file = mlsweep_dir / "manager.token"
     if args.token:
         token = args.token
-    elif token_file.exists():
-        token = token_file.read_text().strip()
+    elif token_file.exists() and (token := token_file.read_text().strip()):
+        pass
     else:
+        if token_file.exists():
+            # An empty token would refuse every request and be saved again.
+            print(f"WARN: {token_file} was empty; writing a new token", file=sys.stderr)
         token = token_hex(16)
     atomic_write(token_file, token.encode(), mode=0o600)
 
@@ -403,11 +421,16 @@ async def _async_main(args: argparse.Namespace) -> None:
 
     # ── Cleanup ──────────────────────────────────────────────────────────
     print("Shutting down HTTP server...")
-    scheduler_task.cancel()
-    compactor_task.cancel()
-    dashboard_task.cancel()
+    background = (scheduler_task, compactor_task, dashboard_task)
+    for task in background:
+        task.cancel()
+    await asyncio.gather(*background, return_exceptions=True)
     await runner.cleanup()
+    # Let the writes already queued (results, statuses, logs) land first.
+    if not await writer.drain(timeout=10.0):
+        print("WARN: some database writes were still queued at shutdown and are lost", file=sys.stderr)
     writer_task.cancel()
+    await asyncio.gather(writer_task, return_exceptions=True)
     print("Closing database...")
     await read_db.close()
     await compact_db.close()

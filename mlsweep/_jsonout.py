@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 import sys
 from collections.abc import Iterator
@@ -50,11 +51,30 @@ def active() -> bool:
     return _out is not None
 
 
+def _finite(value: Any) -> Any:
+    """*value* with every NaN and infinity replaced by None (JSON has neither)."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: _finite(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(v) for v in value]
+    return value
+
+
+def dumps(value: Any, **kwargs: Any) -> str:
+    """``json.dumps`` that always gives valid JSON: NaN and infinities become null."""
+    try:
+        return json.dumps(value, default=str, allow_nan=False, **kwargs)
+    except ValueError:
+        return json.dumps(_finite(value), default=str, allow_nan=False, **kwargs)
+
+
 def emit(value: Any) -> None:
     """Print a command's result: its one JSON value on stdout."""
     global _emitted
     out = _out or sys.stdout
-    out.write(json.dumps(value, indent=2, default=str) + "\n")
+    out.write(dumps(value, indent=2) + "\n")
     out.flush()
     _emitted = True
 
@@ -63,7 +83,7 @@ def emit_line(value: Any) -> None:
     """Print one JSON object of a stream (``watch --events``), on its own line."""
     global _emitted
     out = _out or sys.stdout
-    out.write(json.dumps(value, default=str) + "\n")
+    out.write(dumps(value) + "\n")
     out.flush()
     _emitted = True
 

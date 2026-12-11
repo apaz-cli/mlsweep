@@ -424,7 +424,7 @@ def test_error_middleware_cannot_replace_a_response_already_started():
 @pytest.mark.parametrize("method,path", [
     ("POST", "/api/experiments"), ("POST", "/api/jobs"), ("POST", "/api/workers"), ("POST", "/api/artifacts"),
     ("PATCH", "/api/scheduler"), ("PUT", "/api/experiments/nope/status"), ("PUT", "/api/jobs/r/priority"),
-    ("PUT", "/api/artifacts/a/ref"), ("POST", "/api/experiments/nope/jobs/bulk"),
+    ("POST", "/api/experiments/nope/jobs/bulk"),
     ("PATCH", "/api/workers/w/concurrency"), ("POST", "/api/scheduler/pause"), ("POST", "/api/scheduler/unpause"),
 ])
 def test_a_body_that_is_not_an_object_is_the_clients_mistake(mgr, method, path):
@@ -474,7 +474,6 @@ def test_good_job_fields_still_work(mgr):
     ("PUT", "/api/jobs/r/priority", {"priority": "high", "experiment_id": "e"}),
     ("PUT", "/api/jobs/r/status", {"status": "bogus", "experiment_id": "e"}),
     ("PUT", "/api/jobs/r/status", {"status": "done", "experiment_id": "e", "exit_code": "x"}),
-    ("PUT", "/api/artifacts/a/ref", {"delta": "x"}),
     ("POST", "/api/artifacts", {"artifact_id": "a2", "size_bytes": "x"}),
     ("POST", "/api/workers", {"host": "h1", "port": "x"}),
     ("POST", "/api/workers", {"host": "h1", "port": 70000}),

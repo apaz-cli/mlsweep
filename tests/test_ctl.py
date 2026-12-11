@@ -1012,12 +1012,19 @@ def test_watch_json_alias_and_failure_exit(capsys):
     assert events[-1]["type"] == "experiment_done"
 
 
-def test_logs_no_log_exits_nonzero(manager_server, capsys):
+def test_logs_of_a_run_that_printed_nothing_say_so(manager_server, capsys):
     server, url = manager_server
     _mk_exp(url, "e")
     _mk_job(url, "e", "r1")
+    ctl.logs_cmd(_base(url, server) + ["r1", "--experiment", "e"])
+    assert "r1 has logged nothing yet" in capsys.readouterr().out
+
+
+def test_logs_of_a_run_that_does_not_exist_exit_nonzero(manager_server, capsys):
+    server, url = manager_server
+    _mk_exp(url, "e")
     with pytest.raises(SystemExit):
-        ctl.logs_cmd(_base(url, server) + ["r1", "--experiment", "e"])
+        ctl.logs_cmd(_base(url, server) + ["r_missing", "--experiment", "e"])
     assert "No log found" in capsys.readouterr().out
 
 
@@ -1067,10 +1074,9 @@ def test_logs_resolves_a_unique_run_name(manager_server, capsys):
     _mk_exp(url, "e_one")
     _mk_exp(url, "e_two")
     _mk_job(url, "e_two", "r_unique")
-    with pytest.raises(SystemExit):
-        ctl.logs_cmd(_base(url, server) + ["r_unique"])
+    ctl.logs_cmd(_base(url, server) + ["r_unique"])
     # Reaching the log lookup means the run name found its experiment.
-    assert "No log found for r_unique in e_two" in capsys.readouterr().out
+    assert "r_unique has logged nothing yet" in capsys.readouterr().out
 
 
 def test_logs_asks_for_the_experiment_when_a_run_name_repeats(manager_server, capsys):

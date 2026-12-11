@@ -87,19 +87,17 @@ def test_metrics_flow_cli(submit_grid_sweep):
 
 
 def test_metrics_endpoint_empty(manager_server):
-    """Job that exists but has no metrics returns 404."""
+    """Job that exists but has no metrics returns an empty 200 (404 is for no job)."""
     _, url = manager_server
     _api_post(url, _TOKEN, "/api/experiments", {"campaign": "test", "experiment_id": "empty_m"})
     _api_post(url, _TOKEN, "/api/jobs", {
         "run_id": "no_metrics", "experiment_id": "empty_m",
         "command": ["echo"],
     })
-    try:
-        _api_get(url, _TOKEN,
-                 "/api/experiments/empty_m/jobs/no_metrics/metrics")
-        pytest.fail("expected 404 for no metrics")
-    except urllib.error.HTTPError as e:
-        assert e.code == 404
+    req = urllib.request.Request(f"{url}/api/experiments/empty_m/jobs/no_metrics/metrics",
+                                 headers={"Authorization": f"Bearer {_TOKEN}"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        assert resp.status == 200 and resp.read() == b""
 
 
 def test_metrics_websocket_broadcast(manager_with_worker, tmp_path):

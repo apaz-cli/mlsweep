@@ -93,7 +93,7 @@ def test_project_python_prefers_the_active_venv(tmp_path):
 def test_project_python_passes_over_an_active_venv_that_is_gone(tmp_path):
     gone = {"VIRTUAL_ENV": str(tmp_path / "deleted")}
     assert project_python(str(tmp_path / "s.py"), gone, sys.prefix) is None
-    (tmp_path / ".venv").mkdir()
+    _venv_with_python(tmp_path / ".venv")
     (tmp_path / ".venv" / "pyvenv.cfg").write_text("")
     assert project_python(str(tmp_path / "s.py"), gone, sys.prefix) == str(tmp_path / ".venv" / "bin" / "python")
 
@@ -105,13 +105,23 @@ def test_project_python_is_none_when_the_active_venv_is_mlsweeps_own(tmp_path):
 
 
 def test_project_python_finds_the_nearest_venv_above_the_sweep(tmp_path):
-    (tmp_path / ".venv").mkdir()
+    _venv_with_python(tmp_path / ".venv")
     (tmp_path / ".venv" / "pyvenv.cfg").write_text("")
     (tmp_path / "sweeps").mkdir()
     sweep = str(tmp_path / "sweeps" / "s.py")
     assert project_python(sweep, {}, sys.prefix) == str(tmp_path / ".venv" / "bin" / "python")
     # mlsweep installed in that venv: load in-process, as before.
     assert project_python(sweep, {}, str(tmp_path / ".venv")) is None
+
+
+def test_project_python_passes_over_a_venv_with_no_python(tmp_path):
+    """A half-deleted venv keeps its pyvenv.cfg; the one above it is used."""
+    _venv_with_python(tmp_path / ".venv")
+    (tmp_path / ".venv" / "pyvenv.cfg").write_text("")
+    (tmp_path / "proj" / ".venv").mkdir(parents=True)
+    (tmp_path / "proj" / ".venv" / "pyvenv.cfg").write_text("")
+    sweep = str(tmp_path / "proj" / "s.py")
+    assert project_python(sweep, {}, sys.prefix) == str(tmp_path / ".venv" / "bin" / "python")
 
 
 def test_project_python_is_none_without_a_venv(tmp_path):

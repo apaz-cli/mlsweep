@@ -30,6 +30,7 @@ import shutil
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Callable
 
 try:
@@ -160,7 +161,7 @@ def _link_mlsweep(venv_dir: str) -> None:
     tmp_suffix = f".{os.getpid()}.{threading.get_ident()}.tmp"
     for site in glob.glob(os.path.join(venv_dir, "lib", "python*", "site-packages")):
         pth = os.path.join(site, "zz-mlsweep-shim.pth")
-        if not os.path.isfile(pth) or open(pth).read().strip() != shim:
+        if not os.path.isfile(pth) or Path(pth).read_text().strip() != shim:
             with open(pth + tmp_suffix, "w") as f:
                 f.write(shim + "\n")
             os.replace(pth + tmp_suffix, pth)

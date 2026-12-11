@@ -34,9 +34,9 @@ def _parse_flag_list(f: str | list[str] | None, ctx: str) -> list[str]:
         return []
     if isinstance(f, str):
         return [f]
-    if isinstance(f, list):
+    if isinstance(f, list) and all(isinstance(t, str) for t in f):
         return f
-    raise ValueError(f"{ctx}: flags must be str or list, got {type(f).__name__}")
+    raise ValueError(f"{ctx}: flags must be a str or a list of str, got {f!r}")
 
 
 def _load_module(path: str | Path) -> types.ModuleType:
@@ -82,13 +82,22 @@ def sweep_info(mod: types.ModuleType, path: str | Path) -> dict[str, Any]:
         raise ValueError(f"{path}: COMMAND is required (e.g. COMMAND = ['python', 'train.py'])")
     if isinstance(command, str):
         command = shlex.split(command)
-    elif not isinstance(command, list):
-        raise ValueError(f"{path}: COMMAND must be a str or list, got {type(command).__name__}")
+    elif not isinstance(command, list) or not all(isinstance(a, str) for a in command):
+        raise ValueError(f"{path}: COMMAND must be a str or a list of str, got {command!r}")
+    if not command:
+        raise ValueError(f"{path}: COMMAND is empty")
+    extra_flags = getattr(mod, "EXTRA_FLAGS", [])
+    # A str would be split into its characters, one flag each.
+    if not isinstance(extra_flags, (list, tuple)) or not all(isinstance(f, str) for f in extra_flags):
+        raise ValueError(f"{path}: EXTRA_FLAGS must be a list of str, like ['--seed', '42'], got {extra_flags!r}")
+    exclude = getattr(mod, "EXCLUDE", None)
+    if exclude is not None and not callable(exclude):
+        raise ValueError(f"{path}: EXCLUDE must be a function of the combo, got {type(exclude).__name__}")
     gpus_per_run = getattr(mod, "GPUS_PER_RUN", 1)
-    if not isinstance(gpus_per_run, int) or gpus_per_run < 1:
+    if not _positive_int(gpus_per_run):
         raise ValueError(f"{path}: GPUS_PER_RUN must be a positive integer, got {gpus_per_run!r}")
     nodes_per_run = getattr(mod, "NODES_PER_RUN", 1)
-    if not isinstance(nodes_per_run, int) or nodes_per_run < 1:
+    if not _positive_int(nodes_per_run):
         raise ValueError(f"{path}: NODES_PER_RUN must be a positive integer, got {nodes_per_run!r}")
     run_from = getattr(mod, "RUN_FROM", None)
     if run_from is not None and not isinstance(run_from, str):
@@ -149,8 +158,8 @@ def sweep_info(mod: types.ModuleType, path: str | Path) -> dict[str, Any]:
         "name": Path(path).stem,
         "options": mod.OPTIONS,
         "command": command,
-        "exclude": getattr(mod, "EXCLUDE", None),
-        "extra_flags": getattr(mod, "EXTRA_FLAGS", []),
+        "exclude": exclude,
+        "extra_flags": list(extra_flags),
         "gpus_per_run": gpus_per_run,
         "nodes_per_run": nodes_per_run,
         "run_from": run_from,
@@ -498,12 +507,17 @@ def validate_options(
                 )
             if "min" not in opt or "max" not in opt:
                 raise ValueError(f"Dimension {key!r} with distribution requires 'min' and 'max'")
+            for bound in ("min", "max"):
+                if not isinstance(opt[bound], (int, float)) or isinstance(opt[bound], bool):
+                    raise ValueError(f"Dimension {key!r}: {bound!r} must be a number, got {opt[bound]!r}")
             if float(opt["min"]) >= float(opt["max"]):
                 raise ValueError(f"Dimension {key!r}: min must be < max")
+            if dist == "log_uniform" and float(opt["min"]) <= 0:
+                raise ValueError(f"Dimension {key!r}: a log_uniform distribution needs min > 0")
 
             if method == "grid":
                 n_samples = opt.get("samples")
-                if not isinstance(n_samples, int) or n_samples < 1:
+                if not _positive_int(n_samples):
                     raise ValueError(
                         f"Dimension {key!r}: 'samples' (int > 0) required in grid mode"
                     )
@@ -550,6 +564,9 @@ def validate_options(
 
         if has_values or has_dict_flags:
             # VALUE DIM — values explicit, or inferred from flags dict keys
+            if has_values and not isinstance(opt["values"], (list, tuple)):
+                # A str would sweep its characters.
+                raise ValueError(f"Dimension {key!r}: 'values' must be a list, got {opt['values']!r}")
             values = opt["values"] if has_values else list(flags.keys())
             if flags is None:
                 raise ValueError(
@@ -561,10 +578,10 @@ def validate_options(
                 flags_dict = {v: [flags, str(v)] for v in values}
             elif isinstance(flags, dict):
                 for fv, ftokens in flags.items():
-                    if not isinstance(ftokens, list):
+                    if not isinstance(ftokens, list) or not all(isinstance(t, str) for t in ftokens):
                         raise ValueError(
-                            f"Dimension {key!r} flags dict value for {fv!r} must be a list, "
-                            f"got {type(ftokens).__name__!r}"
+                            f"Dimension {key!r} flags dict value for {fv!r} must be a list of str, "
+                            f"got {ftokens!r}"
                         )
                 flags_dict = dict(flags)
             else:
@@ -608,6 +625,36 @@ def validate_options(
             opt["_values"] = [None]
             opt["_flags"] = {None: f_list}
             opt["_sub_opts_map"] = {}
+
+    # Dims at one level are all selected together, so their subdims are too.
+    # Two of them with the same child key would merge into one dim, the second
+    # overwriting the first (branches of one dim are never selected together,
+    # so they may repeat a key).
+    owner: dict[str, str] = {}
+    for key, opt in options.items():
+        for sub in _subdim_keys_under(opt):
+            if owner.setdefault(sub, key) != key:
+                raise ValueError(
+                    f"Subdim key {sub!r} appears under both {owner[sub]!r} and {key!r}; "
+                    f"dims selected together need distinct subdim keys"
+                )
+
+
+def _subdim_keys_under(spec: dict[str, Any]) -> set[str]:
+    """The keys of every dim nested below the dim *spec*.
+
+    A subdim's own dot keys are its branches (its values), not dims, so only
+    the dot keys inside a branch count, at every depth.
+    """
+    found: set[str] = set()
+    for branch_key, branch in spec.items():
+        if not branch_key.startswith(".") or not isinstance(branch, dict):
+            continue
+        for child_key, child in branch.items():
+            if child_key.startswith(".") and isinstance(child, dict):
+                found.add(child_key)
+                found |= _subdim_keys_under(child)
+    return found
 
 
 # ── Variation generation ───────────────────────────────────────────────────────

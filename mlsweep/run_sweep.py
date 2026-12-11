@@ -53,10 +53,13 @@ from mlsweep._writers import (
 from mlsweep._shared import (
     DEFAULT_MANAGER_URL, _BOLD, _GREEN, _RED, _YELLOW, _CYAN, _MAGENTA, _BLUE,
     _RESET, _git_root, _mlsweep_dir, mlsweep_dir_id, set_color, spec_note, strip_color_flag, validate_campaign,
-    validate_experiment_dir,
+    safe_extract_tar, validate_experiment_dir,
 )
 
 _PROJECT_ROOT = _git_root(os.getcwd()) or os.getcwd()
+
+# What the manager accepts for a new experiment (``_sanitize_experiment_id``).
+_NEW_EXPERIMENT_ID_RE = re.compile(r"^[a-zA-Z0-9_\-]{1,128}$")
 
 _DIM_COLORS = [_CYAN, _YELLOW, _MAGENTA, _BLUE]
 
@@ -442,7 +445,8 @@ class _WebSocket:
 
         header, body = resp.split(b"\r\n\r\n", 1)
         header_str = header.decode("utf-8", errors="replace")
-        if "101" not in header_str.splitlines()[0] if header_str else "":
+        status_line = header_str.splitlines()[0] if header_str else ""
+        if status_line.split()[1:2] != ["101"]:  # "HTTP/1.1 101 Switching Protocols"
             raise ConnectionError(_ws_refusal(header_str, body))
 
         # Store any leftover data after headers
@@ -705,12 +709,12 @@ def manager_get_job_metrics(
     status, resp = _http_request(
         "GET",
         _manager_url(manager, _with_campaign(
-            f"/api/experiments/{experiment_id}/jobs/{run_id}/metrics", campaign)),
+            f"/api/experiments/{quote(experiment_id, safe='')}/jobs/{quote(run_id, safe='')}/metrics", campaign)),
         token,
     )
-    if status == 200 and isinstance(resp, str):
+    if status == 200:
         lines: list[dict[str, Any]] = []
-        for line in resp.strip().splitlines():
+        for line in (resp if isinstance(resp, str) else "").strip().splitlines():
             if line.strip():
                 try:
                     lines.append(json.loads(line))
@@ -827,7 +831,7 @@ def manager_cancel_job(
     status, resp = _http_request(
         "POST",
         _manager_url(manager, _with_campaign(
-            f"/api/jobs/{run_id}/cancel?experiment_id={experiment_id}", campaign)),
+            f"/api/jobs/{quote(run_id, safe='')}/cancel?experiment_id={quote(experiment_id)}", campaign)),
         token,
     )
     if status == 200 and isinstance(resp, dict):
@@ -847,7 +851,7 @@ def manager_retry_job(
     status, resp = _http_request(
         "POST",
         _manager_url(manager, _with_campaign(
-            f"/api/jobs/{run_id}/retry?experiment_id={experiment_id}", campaign)),
+            f"/api/jobs/{quote(run_id, safe='')}/retry?experiment_id={quote(experiment_id)}", campaign)),
         token,
     )
     if status == 200 and isinstance(resp, dict):
@@ -867,7 +871,7 @@ def manager_set_job_label(
     """Set a run's display name, or clear it with *label* None."""
     status, resp = _http_request(
         "PUT",
-        _manager_url(manager, _with_campaign(f"/api/jobs/{run_id}/label", campaign)),
+        _manager_url(manager, _with_campaign(f"/api/jobs/{quote(run_id, safe='')}/label", campaign)),
         token,
         json_data={"experiment_id": experiment_id, "label": label},
     )
@@ -954,11 +958,11 @@ def manager_get_job_logs(
     status, resp = _http_request(
         "GET",
         _manager_url(manager, _with_campaign(
-            f"/api/experiments/{experiment_id}/jobs/{run_id}/logs", campaign)),
+            f"/api/experiments/{quote(experiment_id, safe='')}/jobs/{quote(run_id, safe='')}/logs", campaign)),
         token,
     )
-    if status == 200 and isinstance(resp, str):
-        return resp
+    if status == 200:
+        return resp if isinstance(resp, str) else ""  # "": nothing logged yet
     return None
 
 
@@ -1267,7 +1271,9 @@ def manager_download_experiment(
                 return False
             sweep_print(f"  Downloading and extracting to {out}...")
             with tarfile.open(fileobj=resp, mode="r|gz") as tar:
-                _safe_tar_extract(tar, str(out))
+                skipped = safe_extract_tar(tar, out)
+        if skipped:
+            sweep_print(f"  {_YELLOW}NOTE{_RESET}  skipped {skipped} link(s) or special file(s) in the archive")
         sweep_print(f"  {_GREEN}OK{_RESET}    Experiment downloaded to {out}")
         return True
     except HTTPError as e:
@@ -1282,25 +1288,6 @@ def manager_download_experiment(
     except Exception as e:
         sweep_print(f"  {_RED}FAIL{_RESET}  Download error: {e}")
         return False
-
-
-def _safe_tar_extract(tar: tarfile.TarFile, dest: str) -> None:
-    """Extract a tar archive with path-traversal protection."""
-    try:
-        tar.extractall(path=dest, filter="data")
-    except TypeError:
-        pass
-    else:
-        return
-
-    resolved_dest = os.path.realpath(dest)
-    for member in tar.getmembers():
-        member_path = os.path.realpath(os.path.join(resolved_dest, member.name))
-        if os.path.commonpath([member_path, resolved_dest]) != resolved_dest:
-            raise ValueError(
-                f"tar member {member.name!r} escapes destination"
-            )
-    tar.extractall(path=dest)
 
 
 # ===============================================================================
@@ -1457,7 +1444,7 @@ def _stream_status_live(
         ws.connect()
     except Exception as e:
         sweep_print(f"  {_RED}FAIL{_RESET}  WebSocket connection failed: {e}")
-        sweep_print(f"  Check: {ws_url}")
+        sweep_print(f"  Check: {ws_url.split('?', 1)[0]}")  # without the ?token=
         return
 
     sweep_print(f"  {_GREEN}OK{_RESET}    Streaming events from {experiment_id}\n")
@@ -1486,7 +1473,7 @@ def _stream_status_live(
                 return v["combo"]  # type: ignore[no-any-return]
         status, job = _http_request(
             "GET",
-            _manager_url(manager, _with_campaign(f"/api/jobs/{run_id}?experiment_id={experiment_id}", campaign)),
+            _manager_url(manager, _with_campaign(f"/api/jobs/{quote(run_id, safe='')}?experiment_id={quote(experiment_id)}", campaign)),
             token,
             quiet=True,
         )
@@ -1981,7 +1968,9 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
         for event in ws.iter_events():
             event_type = event.get("type", "unknown")
             run_id = event.get("run_id", "")
-            if event_type == "job_done" and not event.get("success", False):
+            # A run skipped by a skip rule (xfailed) did not fail.
+            if event_type == "job_done" and not event.get("success", False) \
+                    and event.get("status") != "xfailed":
                 failed = True
 
             if emit_json:
@@ -2000,10 +1989,13 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
                 success = event.get("success", False)
                 elapsed = event.get("elapsed")
                 elapsed_str = f" ({elapsed:.1f}s)" if isinstance(elapsed, (int, float)) else ""
+                ended_as = str(event.get("status") or "failed")
                 if success:
                     sweep_print(f"  {_GREEN}✓ DONE {_RESET} {run_id}{elapsed_str}")
-                else:
+                elif ended_as == "failed":
                     sweep_print(f"  {_RED}✗ FAIL {_RESET} {run_id}{elapsed_str}")
+                else:
+                    sweep_print(f"  {_YELLOW}■ {ended_as.upper()} {_RESET} {run_id}{elapsed_str}")
 
             elif event_type == "job_dispatched":
                 sweep_print(f"  {_YELLOW}→ DISPATCHED {_RESET} {run_id}")
@@ -2333,8 +2325,9 @@ def _main() -> None:
         _check_duplicate_run_names(all_variations)
         if args.compare:
             _validate_against(args, campaign, all_variations, list(command), list(extra), info["findings"])
-        expected = count_expected(options)
-        excluded = expected - len(all_variations)
+        # Counted by generating without the filter: count_expected treats each
+        # singular dim as one run, while every probe is generated.
+        excluded = len(generate_variations(sweep_name, options, None, extra_flags)) - len(all_variations)
         dim_names = [k[1:] for k in options]
         sweep_print(f"{_BOLD}Sweep:{_RESET} {_CYAN}{sweep_name}{_RESET}")
         sweep_print(f"{_BOLD}Dimensions:{_RESET} {', '.join(dim_names) if dim_names else '(none)'}")
@@ -2359,11 +2352,20 @@ def _main() -> None:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
     rand_suffix = secrets.token_hex(2)  # 4 hex chars
     experiment_id = args.experiment or f"{sweep_name}_{timestamp}_{rand_suffix}"
+    # Checked before it names a local directory: the manager refuses a bad ID,
+    # but only after this would have created a directory somewhere else.
+    try:
+        validate_experiment_dir(experiment_id)
+        if not args.append and not _NEW_EXPERIMENT_ID_RE.match(experiment_id):
+            raise ValueError("an experiment ID is 1-128 characters of letters, digits, '_' and '-'")
+    except ValueError as exc:
+        sweep_print(f"{_RED}Error: bad --experiment {experiment_id!r}: {exc}{_RESET}")
+        sys.exit(1)
     output_dir = os.path.abspath(args.output_dir or str(_mlsweep_dir() / "submissions"))
     exp_dir = os.path.join(output_dir, experiment_id)
-    os.makedirs(exp_dir, exist_ok=True)
 
-    if not args.dry_run:
+    if not args.dry_run:  # a dry run leaves nothing behind
+        os.makedirs(exp_dir, exist_ok=True)
         _log_file = open(os.path.join(exp_dir, "sweep.log"), "w")
 
     if spec is not None:

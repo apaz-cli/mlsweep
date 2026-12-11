@@ -19,6 +19,7 @@ all threads, so the process does not exit until every run has finished uploading
 import os
 import queue
 import re
+import sys
 import threading
 import uuid
 from typing import Any
@@ -49,16 +50,21 @@ class WandbRunWriter:
         self._thread.start()
 
     def _run(self, wandb: Any, init_kwargs: dict[str, Any]) -> None:
-        run = wandb.init(**init_kwargs)
-        while True:
-            item = self._q.get()  # blocks until work arrives, yields scheduler
-            kind: str = item[0]
-            if kind == "metric":
-                run.log(item[2], step=item[1])
-            elif kind == "finish":
-                run.summary["elapsed"] = item[2]
-                run.finish(exit_code=0 if item[1] == "done" else 1)
-                break
+        name = init_kwargs.get("name") or init_kwargs.get("id") or "run"
+        try:
+            run = wandb.init(**init_kwargs)
+            while True:
+                item = self._q.get()  # blocks until work arrives, yields scheduler
+                kind: str = item[0]
+                if kind == "metric":
+                    run.log(item[2], step=item[1])
+                elif kind == "finish":
+                    run.summary["elapsed"] = item[2]
+                    run.finish(exit_code=0 if item[1] == "done" else 1)
+                    break
+        except Exception as exc:
+            # A daemon thread dies silently: say why this run has no W&B data.
+            print(f"mlsweep: W&B logging for {name} stopped: {exc!r}", file=sys.stderr, flush=True)
 
     def on_metric(self, step: int, data: dict[str, Any]) -> None:
         self._q.put(("metric", step, data))

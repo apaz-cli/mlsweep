@@ -42,6 +42,7 @@ from mlsweep._manager_db import RunEvent, list_due_moves
 from mlsweep._shared import _resolve_safe_subpath, validate_run_id
 from mlsweep._manager_db import (
     MISSING_METRIC_REASON,
+    FINISHED_JOB_STATUSES,
     JobNodeRecord,
     JobRecord,
     JobStatus,
@@ -53,6 +54,7 @@ from mlsweep._manager_db import (
     get_job,
     get_metrics_for_run,
     get_worker,
+    idle_running_experiments,
     last_log_seq,
     latest_metric_rows,
     list_active_jobs,
@@ -122,6 +124,29 @@ _SCHEDULE_INTERVAL = 5.0
 # ===============================================================================
 
 
+def _check_worker_entry(path: str, n: int, entry: dict[str, Any]) -> None:
+    """Raise ValueError, naming the file, entry and field, for a value of the wrong type."""
+    def bad(field: str, want: str) -> ValueError:
+        return ValueError(f"{path}: workers entry {n}: '{field}' must be {want}, got {entry[field]!r}")
+
+    def is_int(v: Any) -> bool:
+        return isinstance(v, int) and not isinstance(v, bool)
+
+    for field in ("remote_dir", "pass", "ssh_key", "venv", "scratch_dir"):
+        if entry.get(field) is not None and not isinstance(entry[field], str):
+            raise bad(field, "a string")
+    if entry.get("jobs") is not None and not (is_int(entry["jobs"]) and entry["jobs"] >= 0):
+        raise bad("jobs", "a non-negative integer (0 = unlimited)")
+    if "port" in entry and not (is_int(entry["port"]) and 0 <= entry["port"] <= 65535):
+        raise bad("port", "an integer port (0 to 65535)")
+    devices = entry.get("devices")
+    if devices is not None and not (isinstance(devices, list)
+                                    and all(is_int(d) and d >= 0 for d in devices)):
+        raise bad("devices", "a list of GPU indices, like [0, 1]")
+    if "tunnel" in entry and not isinstance(entry["tunnel"], bool):
+        raise bad("tunnel", "true or false")
+
+
 def _parse_workers_file(
     path: str,
 ) -> list[dict[str, Any]]:
@@ -151,6 +176,7 @@ def _parse_workers_file(
                 f"{path}: workers entry {i + 1} missing required field 'host' or 'remote_dir'"
             )
         validate_worker_host(host)
+        _check_worker_entry(path, i + 1, entry)
         result.append(
             {
                 "host": host,
@@ -204,11 +230,14 @@ def _worker_shell_cmd(candidates: list[str], worker_args: list[str]) -> str:
     """Return a self-contained shell command that execs the first available worker binary."""
     args_str = shlex.join(worker_args)
     paths_str = " ".join(shlex.quote(c) for c in candidates)
+    # The message is quoted as a whole: a path is already quoted, and nesting
+    # it inside another pair of single quotes would let a ' in it end them.
+    message = shlex.quote(f"mlsweep: mlsweep_worker not found (tried: {' '.join(candidates)})")
     return (
         f"for _p in {paths_str}; do\n"
         f"    [ -x \"$_p\" ] && exec \"$_p\" {args_str}\n"
         f"done\n"
-        f"echo 'mlsweep: mlsweep_worker not found (tried: {paths_str})' >&2; exit 1"
+        f"echo {message} >&2; exit 1"
     )
 
 
@@ -979,6 +1008,7 @@ async def declare_worker_dead(
                                   why=f"worker {worker_id} {'was removed' if shutdown else 'died: ' + reason}")
         if wc is not None and wc.status != "dead":
             wc.status = "dead"
+            wc.conn_gen += 1  # tasks of the connection, a hello already read included, stand down
             _disconnect(wc, shutdown=shutdown)
             _close_tunnel(wc)
         await state.db_writer.update_worker_status(worker_id, "dead", last_error=reason or None)
@@ -1047,6 +1077,10 @@ async def _handle_worker_hello(
     results: list[MsgResult] = []
     async with state.lock:
         if wc.conn_gen != gen:
+            return
+        if wc.status == "dead" or wc.worker_id in state.retired or state.workers.get(wc.worker_id) is not wc:
+            # Removed, retired or replaced while this hello was on its way.
+            _close_writer(wc.writer)
             return
         if not wc.hello_seen:
             # Every GPU the worker offers joins the pool; the unhealthy and pending
@@ -1323,6 +1357,16 @@ async def _handle_result(
         subdir = _node_subdir(nodes, wc.worker_id)
         async with state.sync_lock(run.key):  # a mid-run sync must not delete what this one copies
             synced = await _run_rsync(state, wc, eid, rid, subdir)
+            # The outputs exist only on the worker until they are copied, so a
+            # failed copy is tried again, with backoff, while the run is still ours.
+            for delay in state.sync_retry_delays:
+                if synced or _find_run(state, wc, eid, rid, msg.attempt) is not run:
+                    break
+                print(f"  {_YELLOW}RETRY{_RESET} copying {eid}/{rid} from {wc.host} in {delay:g}s")
+                await asyncio.sleep(delay)
+                synced = await _run_rsync(state, wc, eid, rid, subdir)
+            if not synced:
+                run.sync_failed.append(wc.host)
             if synced and wc.worker_id == run.primary:
                 await _store_log_tail(state, run, subdir)
                 # Only a file this sync just copied is this attempt's.  The output dir is
@@ -1335,13 +1379,15 @@ async def _handle_result(
             if _find_run(state, wc, eid, rid, msg.attempt) is not run:
                 _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=synced))
                 return
+            # A run whose outputs could not be copied failed, however it exited.
+            node_success = msg.success and synced
             if nodes:
-                await state.db_writer.mark_job_node_result(rid, eid, wc.worker_id, msg.success, msg.elapsed)
+                await state.db_writer.mark_job_node_result(rid, eid, wc.worker_id, node_success, msg.elapsed)
                 del run.nodes[wc.worker_id]
                 remaining, success, elapsed = await multinode_progress(db, rid, eid)
                 finished = remaining == 0
             else:
-                finished, success, elapsed = True, msg.success, msg.elapsed
+                finished, success, elapsed = True, node_success, msg.elapsed
 
             if finished:
                 del state.runs[run.key]
@@ -1350,6 +1396,9 @@ async def _handle_result(
                 status, reason = run.ending if run.ending is not None else (None, None)
                 if status is not None:
                     success = False
+                if run.sync_failed and reason is None:
+                    reason = (f"its outputs could not be copied from {', '.join(run.sync_failed)} "
+                              f"(they are still in the worker's scratch dir)")
                 def finished_event(job: JobRecord | None) -> RunEvent:
                     ended_as = status or (job.status if job is not None else ("done" if success else "failed"))
                     return RunEvent(
@@ -1362,21 +1411,33 @@ async def _handle_result(
                 )
                 if nodes:
                     await state.db_writer.delete_job_nodes(rid, eid)
-                # A pruned run ran fine, so for skip rules it is a success.
-                xfailed = await state.db_writer.apply_result_rules(eid, rid, success or status == "pruned")
+                # The job is finished now.  Nothing below may stop the event or
+                # the completion check, which nothing else would retry.
+                xfailed: list[str] = []
+                try:
+                    # A pruned run ran fine, so for skip rules it is a success.
+                    xfailed = await state.db_writer.apply_result_rules(eid, rid, success or status == "pruned")
+                except Exception as e:
+                    print(f"  {_RED}ERROR{_RESET} applying skip rules after {eid}/{rid}: {e!r}")
+                    traceback.print_exc()
                 state.broadcast(eid, {
                     "type": "job_done", "run_id": rid, "worker_id": wc.worker_id,
                     "success": success, "elapsed": elapsed, "exit_code": msg.exit_code,
                     "xfailed": xfailed, **({"status": status, "reason": reason} if status else {}),
                 })
-                check = state.controls.get(eid, {}).get("metric_check")
-                if success and check and not run.metric_seen:
-                    await _check_run_metric_locked(db, state, eid, rid, check)
-                await _check_experiments_complete_locked(db, state, {eid})
+                for skipped in xfailed:  # one event per run, as cancels and ends send
+                    state.broadcast(eid, {"type": "job_done", "run_id": skipped, "success": False,
+                                          "status": "xfailed", "reason": f"settled by the result of {rid}"})
+                try:
+                    check = state.controls.get(eid, {}).get("metric_check")
+                    if success and check and not run.metric_seen:
+                        await _check_run_metric_locked(db, state, eid, rid, check)
+                finally:
+                    await _check_experiments_complete_locked(db, state, {eid})
         state.request_schedule()
-        # The outputs are safe on the manager; the worker may delete its scratch.
-        if synced:
-            _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=True))
+        # With the outputs safe on the manager the worker may delete its scratch.
+        # Without, the result is still acknowledged, and the scratch kept.
+        _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=synced))
     finally:
         run.results_pending.discard(wc.worker_id)
 
@@ -1511,11 +1572,19 @@ _HANDLERS: dict[type, Any] = {
 async def _run_rsync(
     state: ManagerState, wc: WorkerConn, experiment_id: str, run_id: str, subdir: str | None = None,
 ) -> bool:
-    """Copy *wc*'s scratch for a run into the manager's output dir (in a thread)."""
-    return await asyncio.to_thread(
-        _rsync_sync, wc.host, os.path.join(wc.scratch_dir, experiment_id, run_id),
-        str(_run_output_dir(state, experiment_id, run_id, subdir)), run_id, wc.password, wc.ssh_key,
-    )
+    """Copy *wc*'s scratch for a run into the manager's output dir (in a thread).
+
+    Never raises: a sync that cannot even start (no parsync binary, a failed
+    spawn) is a failed sync, so the result is still recorded.
+    """
+    try:
+        return await asyncio.to_thread(
+            _rsync_sync, wc.host, os.path.join(wc.scratch_dir, experiment_id, run_id),
+            str(_run_output_dir(state, experiment_id, run_id, subdir)), run_id, wc.password, wc.ssh_key,
+        )
+    except Exception as e:
+        print(f"  {_YELLOW}WARN{_RESET}  syncing {experiment_id}/{run_id} from {wc.host} failed: {e!r}")
+        return False
 
 
 # ===============================================================================
@@ -1687,11 +1756,15 @@ async def _check_experiments_complete_locked(
             continue
         if counts.get("pending", 0) + counts.get("dispatched", 0) + counts.get("running", 0):
             continue
-        done = counts.get("done", 0) + counts.get("pruned", 0)
-        if exp.expected_jobs and done < exp.expected_jobs:
+        # Every run that ended counts, whatever its outcome: a failed run is
+        # settled too, and failures show in the counts, not as a sweep that
+        # never completes.  ``expected_jobs`` holds it open only for runs not
+        # submitted yet.
+        settled = sum(counts.get(s, 0) for s in FINISHED_JOB_STATUSES)
+        if exp.expected_jobs and settled < exp.expected_jobs:
             continue
         await state.db_writer.update_experiment_status(eid, "completed")
-        state.broadcast(eid, {"type": "experiment_done", "experiment_id": eid, "submitted_count": done})
+        state.broadcast(eid, {"type": "experiment_done", "experiment_id": eid, "submitted_count": settled})
 
 
 # ── Run controls: MAX_RUNTIME, PRUNE, METRIC_CHECK (see _manager_controls) ──────
@@ -1822,8 +1895,19 @@ async def _load_prune_tracker_locked(
 
 async def enforce_controls_locked(db: aiosqlite.Connection, state: ManagerState) -> None:
     """Reload the run controls, then stop runs past MAX_RUNTIME and prune what is behind."""
-    state.controls = {e.experiment_id: json.loads(e.controls) for e in await list_controlled_experiments(db)
-                      if e.controls}
+    state.controls = {}
+    for e in await list_controlled_experiments(db):
+        if not e.controls:
+            continue
+        try:
+            controls = json.loads(e.controls)
+        except ValueError:
+            controls = None
+        if not isinstance(controls, dict):
+            # One bad row must not stop scheduling for every experiment.
+            print(f"  {_YELLOW}WARN{_RESET}  ignoring the unreadable run controls of {e.experiment_id}")
+            continue
+        state.controls[e.experiment_id] = controls
     for eid in list(state.prune):
         if state.controls.get(eid, {}).get("prune") != state.prune[eid].spec:
             del state.prune[eid]
@@ -1896,11 +1980,17 @@ async def _pause_for_controls_locked(
 
 async def requeue_jobs_of_unknown_workers(db: aiosqlite.Connection, state: ManagerState) -> None:
     """After startup, requeue jobs the database has running on workers no longer configured."""
+    def known(worker_id: str | None) -> bool:
+        return worker_id in state.workers or worker_id in state.launching
+
     async with state.lock:
-        keys = [
-            j.key for j in await list_active_jobs(db)
-            if j.worker_id not in state.workers and j.worker_id not in state.launching
-        ]
+        keys = []
+        for j in await list_active_jobs(db):
+            # A multi-node run is lost if any node still running was on a gone worker.
+            nodes = [n.worker_id for n in await list_job_nodes(db, j.run_id, j.experiment_id)
+                     if n.status not in ("done", "failed")] if j.nodes_per_run > 1 else []
+            if not known(j.worker_id) or not all(known(w) for w in nodes):
+                keys.append(j.key)
         await requeue_runs_locked(db, state, keys, lost=True, why="its worker is no longer configured")
 
 
@@ -2214,6 +2304,12 @@ async def update_worker(
         state.outdated.discard(worker_id)
         handed_off = True
         await connect_single_worker(db, state, **args, manager_port=state.manager_port)
+    except Exception as e:
+        if handed_off:
+            raise
+        # Before the relaunch: without this the worker would show "updating" forever.
+        print(f"  {_RED}FAIL{_RESET}  Updating worker {worker_id}: {e!r}")
+        await state.db_writer.update_worker_status(worker_id, "dead", last_error=f"update failed: {e}")
     finally:
         if not handed_off:
             state.launching.discard(worker_id)
@@ -2222,6 +2318,9 @@ async def update_worker(
 # ===============================================================================
 # Scheduling
 # ===============================================================================
+
+
+_COMPLETION_CHECK_INTERVAL = 60.0  # seconds between rechecks of missed completions
 
 
 async def scheduler_loop(db: aiosqlite.Connection, state: ManagerState) -> None:
@@ -2233,6 +2332,7 @@ async def scheduler_loop(db: aiosqlite.Connection, state: ManagerState) -> None:
     pending jobs until the last dispatch, so nothing it planned on can change
     underneath it.
     """
+    last_completion_check = 0.0
     while True:
         try:
             await asyncio.wait_for(state.schedule_event.wait(), timeout=_SCHEDULE_INTERVAL)
@@ -2244,6 +2344,13 @@ async def scheduler_loop(db: aiosqlite.Connection, state: ManagerState) -> None:
                 await enforce_controls_locked(db, state)
                 await advance_optimizers_locked(db, state)
                 await _schedule_pass_locked(db, state)
+                if time.monotonic() - last_completion_check >= _COMPLETION_CHECK_INTERVAL:
+                    # Completion is checked when a run ends; this catches one that
+                    # was missed.  Only experiments with nothing left to run are read.
+                    last_completion_check = time.monotonic()
+                    idle = await idle_running_experiments(db)
+                    if idle:
+                        await _check_experiments_complete_locked(db, state, idle)
         except Exception as e:
             print(f"  {_RED}ERROR{_RESET} scheduling pass failed: {e!r}")
             traceback.print_exc()
@@ -2569,7 +2676,7 @@ async def _dispatch_locked(
             return_files=json.loads(claimed.return_files),
             artifact_id=claimed.artifact_id or "",
             artifact_url=artifact_url,
-            setup_command=shlex.split(claimed.setup_command) if claimed.setup_command else [],
+            setup_command=claimed.setup_command or "",  # a shell command, as documented
             attempt=claimed.attempt,
         ))
         state.broadcast(job.experiment_id, {
@@ -2675,18 +2782,21 @@ def _rsync_sync(
         os.makedirs(local_run_dir, exist_ok=True)
         src_artifacts = os.path.join(remote_scratch, "artifacts")
         dst_artifacts = os.path.join(local_run_dir, "artifacts")
-        if src_artifacts != dst_artifacts and os.path.isdir(src_artifacts):
+        # Compared resolved: the same directory under two spellings would be
+        # deleted here before it is copied.
+        same_dir = os.path.realpath(remote_scratch) == os.path.realpath(local_run_dir)
+        if not same_dir and os.path.isdir(src_artifacts):
             try:
                 if os.path.exists(dst_artifacts):
                     shutil.rmtree(dst_artifacts)
-                shutil.copytree(src_artifacts, dst_artifacts)
+                shutil.copytree(src_artifacts, dst_artifacts, symlinks=True)  # as parsync -l: never copy what a link points at
             except OSError as e:
                 ok = False
                 print(f"  {_YELLOW}WARN{_RESET}  parsync failed for {run_id}: {e}")
         for fname in _RUN_FILES:
             src_f = os.path.join(remote_scratch, fname)
             dst_f = os.path.join(local_run_dir, fname)
-            if src_f == dst_f:
+            if same_dir:
                 continue
             try:
                 if os.path.isfile(src_f):

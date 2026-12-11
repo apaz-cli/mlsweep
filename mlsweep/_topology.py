@@ -1,7 +1,6 @@
-"""GPU topology discovery and group selection.
+"""GPU discovery, health probing, topology and group selection.
 
-Extracted verbatim from run_sweep.py. No logic changes.
-_discover_remote_gpus removed — workers now report their own GPUs via MsgWorkerHello.
+Workers report their own GPUs to the manager in MsgWorkerHello.
 """
 
 import functools
@@ -16,19 +15,60 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 
+def _nvidia_uuid_indices() -> dict[str, int]:
+    """``{uuid: index}`` of the GPUs nvidia-smi lists; empty without nvidia-smi."""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+                           capture_output=True, text=True, check=True)
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return {}
+    out: dict[str, int] = {}
+    for line in r.stdout.splitlines():
+        index, _, uuid = (x.strip() for x in line.partition(","))
+        if index.isdigit() and uuid:
+            out[uuid] = int(index)
+    return out
+
+
+def _parse_visible(value: str) -> list[int]:
+    """GPU indices named by a ``CUDA_VISIBLE_DEVICES`` value.
+
+    Indices and ``a-b`` ranges are read as they are.  GPU UUIDs are mapped to
+    indices through nvidia-smi.  Anything else (a MIG device, ``none``) names
+    no whole GPU this worker can hand out, and is skipped with a warning.
+    """
+    devs: list[int] = []
+    uuids: dict[str, int] | None = None
+    for p in (x.strip() for x in value.split(",")):
+        if not p:
+            continue
+        if p.isdigit():
+            devs.append(int(p))
+            continue
+        a, sep, b = p.partition("-")
+        if sep and a.isdigit() and b.isdigit():
+            devs.extend(range(int(a), int(b) + 1))
+            continue
+        if p.startswith("GPU-"):
+            if uuids is None:
+                uuids = _nvidia_uuid_indices()
+            if p in uuids:
+                devs.append(uuids[p])
+                continue
+        print(f"mlsweep: ignoring {p!r} in CUDA_VISIBLE_DEVICES: not a GPU index or a known GPU UUID",
+              file=sys.stderr)
+    return devs
+
+
 def visible_devices() -> list[int]:
-    """Get list of visible GPU device indices."""
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "") or os.environ.get("HIP_VISIBLE_DEVICES", "")
-    if cvd:
-        devs: list[int] = []
-        for p in cvd.split(","):
-            p = p.strip()
-            if "-" in p:
-                a, b = p.split("-", 1)
-                devs.extend(range(int(a), int(b) + 1))
-            else:
-                devs.append(int(p))
-        return devs
+    """Get list of visible GPU device indices.
+
+    A set but empty ``CUDA_VISIBLE_DEVICES`` (or ``HIP_VISIBLE_DEVICES``)
+    hides every GPU, as it does for CUDA itself.
+    """
+    for var in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
+        if var in os.environ:
+            return _parse_visible(os.environ[var])
     try:
         r = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
                            capture_output=True, text=True, check=True)

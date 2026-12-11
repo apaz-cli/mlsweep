@@ -681,6 +681,8 @@ def logs_cmd(argv: list[str]) -> None:
     if text is None:
         sweep_print(f"{_RED}No log found{_RESET} for {args.run} in {args.experiment}")
         sys.exit(1)
+    if not text and not args.json:
+        sweep_print(f"{_DIM}{args.run} has logged nothing yet.{_RESET}")
 
     lines = text.splitlines()
     if args.tail:
@@ -1263,7 +1265,7 @@ def reschedule_cmd(argv: list[str]) -> None:
     if args.to:
         body = {"worker_id": args.to, **({"gpus": _parse_ints(args.gpus)} if args.gpus else {})}
     url = _manager_url(manager, _with_campaign(
-        f"/api/jobs/{args.run}/reschedule?experiment_id={args.experiment}", campaign))
+        f"/api/jobs/{quote(args.run, safe='')}/reschedule?experiment_id={quote(args.experiment)}", campaign))
     status, resp = _http_request("POST", url, token, json_data=body)
     ok = status == 200 and isinstance(resp, dict)
     where = ""
@@ -1785,7 +1787,8 @@ def _wait_many(args: argparse.Namespace, manager: str, token: str, campaign: str
         per: dict[str, tuple[list[dict[str, Any]] | None, WaitVerdict | None]] = {}
         for eid in experiments:
             jobs = manager_list_experiment_jobs(manager, token, eid, campaign=campaign)
-            if whole_campaign and not _live_since(jobs or [], since) and eid not in between_trials:
+            # A failed fetch (None) is not "no live runs": it reaches wait_outcome as unknown.
+            if whole_campaign and jobs is not None and not _live_since(jobs, since) and eid not in between_trials:
                 continue  # settled before this wait began (or deleted): not something to wait on
             verdict = wait_outcome(
                 eid, jobs, args.until, args.stalled_after,

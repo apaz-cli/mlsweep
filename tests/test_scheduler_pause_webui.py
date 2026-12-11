@@ -51,9 +51,9 @@ def test_a_paused_worker_shows_it_and_offers_to_unpause(mgr, page):
     worker = {"worker_id": "gpu1:7000", "host": "gpu1", "status": "connected", "gpus": [0],
               "gpu_runs": {}, "max_jobs_per_gpu": 1, "paused": True}
     page.eval(f"refresh = async () => {{}}; renderWorkers([{json.dumps(worker)}])")
-    assert page.eval("[...document.querySelectorAll('.worker-header .badge')].map(b => b.textContent)") \
-        == ["connected", "paused"]
+    warnings = "[...document.querySelectorAll('.worker-card .worker-warning')].map(b => b.textContent)"
+    assert any("paused on this worker" in t for t in page.eval(warnings))
     assert page.eval("workerItems('gpu1:7000')[0].label") == "Unpause scheduling here"
     page.eval(f"renderWorkers([{json.dumps({**worker, 'paused': False})}])")
-    assert page.eval("document.querySelectorAll('.worker-header .badge').length") == 1
+    assert not any("paused on this worker" in t for t in page.eval(warnings))
     assert page.eval("workerItems('gpu1:7000')[0].label") == "Pause scheduling here"

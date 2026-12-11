@@ -36,16 +36,17 @@ import os
 import re
 import shutil
 import sqlite3
+import sys
 import tempfile
 import time
 import zipfile
 from collections import OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, AsyncContextManager, Awaitable, Callable, Iterable, TypeGuard
+from typing import Any, AsyncContextManager, Awaitable, Callable, Iterable, Sequence, TypeGuard
 
 import aiosqlite
-from aiohttp import WSMsgType, web
+from aiohttp import WSCloseCode, WSMsgType, web
 
 from mlsweep._export import (
     ExportRun,
@@ -98,7 +99,7 @@ from mlsweep._manager_optimizer import (
     read_progress,
     status_view,
 )
-from mlsweep._manager_state import PLACEMENTS, InFlightRun, ManagerState, Pin, RunKey
+from mlsweep._manager_state import PLACEMENTS, STREAM_OVERFLOW, InFlightRun, ManagerState, Pin, RunKey
 from mlsweep._manager_workers import (
     move_runs_locked,
     _check_experiments_complete_locked,
@@ -299,28 +300,50 @@ async def _serve_temp_zip(
     _schedule_cleanup(tmp_path)
     return web.FileResponse(
         tmp_path,
-        headers={"Content-Disposition": f'attachment; filename="{dl_name}"'},
+        headers={"Content-Disposition": f'attachment; filename="{_download_name(dl_name)}"'},
     )
+
+
+def _regular_files(root: Path) -> list[Path]:
+    """Regular files under *root*, without following symlinks.
+
+    A run can create a symlink in its artifacts, and reading through it
+    would put a file from elsewhere on the manager into a download.
+    """
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        base = Path(dirpath)
+        found.extend(base / f for f in sorted(filenames)
+                     if (base / f).is_file() and not (base / f).is_symlink())
+    return found
 
 
 def _zip_directory(tmp_path: str, source_dir: Path) -> None:
     """Write all files under *source_dir* into a new zip at *tmp_path* (sync, for executor)."""
     with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for p in sorted(source_dir.rglob("*")):
-            if p.is_file():
-                zf.write(p, p.relative_to(source_dir))
+        for p in _regular_files(source_dir):
+            zf.write(p, p.relative_to(source_dir))
 
 
-def _zip_experiment_artifacts(tmp_path: str, exp_dir: Path) -> None:
-    """Write artifacts from every run under *exp_dir* into a zip (sync, for executor)."""
+def _zip_experiment_artifacts(tmp_path: str, exp_dir: Path, run_ids: Sequence[str]) -> None:
+    """Write the artifacts of every run in *run_ids* into a zip (sync, for executor).
+
+    A run ID with a ``/`` lives in a nested directory, so runs are found by
+    ID rather than by listing *exp_dir*.
+    """
     with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        for run_dir in sorted(exp_dir.iterdir()):
-            artifacts_dir = run_dir / "artifacts"
-            if not artifacts_dir.is_dir():
+        for run_id in sorted(set(run_ids)):
+            artifacts_dir = exp_dir / run_id / "artifacts"
+            if artifacts_dir.is_symlink() or not artifacts_dir.is_dir():
                 continue
-            for p in sorted(artifacts_dir.rglob("*")):
-                if p.is_file():
-                    zf.write(p, Path(run_dir.name) / p.relative_to(artifacts_dir))
+            for p in _regular_files(artifacts_dir):
+                zf.write(p, Path(run_id) / p.relative_to(artifacts_dir))
+
+
+def _download_name(name: str) -> str:
+    """*name* reduced to characters that are safe in a Content-Disposition filename."""
+    return re.sub(r"[^A-Za-z0-9._=+-]", "_", name).strip(".") or "download"
 
 
 # ===============================================================================
@@ -652,7 +675,8 @@ def untrusted_file_headers(name: str, *, as_text: bool, download: bool = False) 
     """
     ext = PurePosixPath(name).suffix.lower()
     headers = {"Cache-Control": "no-cache"}   # _add_security_headers adds the rest
-    safe_name = PurePosixPath(name).name.replace('"', "")
+    # Artifact names come from training code: no quotes, slashes or control characters.
+    safe_name = re.sub(r'[\x00-\x1f\x7f"\\]', "", PurePosixPath(name).name) or "file"
     if ext in _INLINE_MIME and not download:
         ctype = _INLINE_MIME[ext]
         headers["Content-Disposition"] = f'inline; filename="{safe_name}"'
@@ -809,6 +833,33 @@ async def handle_list_experiments(request: web.Request) -> web.Response:
     return _json_response(experiments)
 
 
+def _bad_experiment_field(body: dict[str, Any]) -> str | None:
+    """Why a create body's plain fields would be stored wrong, or None.
+
+    SQLite keeps any value in any column, and the scheduler and result
+    handling read these on every pass, so a wrong type there stops them.
+    """
+    status = body.get("status", "running")
+    if status not in _VALID_EXPERIMENT_STATUSES:
+        return f"'status' must be one of {', '.join(_VALID_EXPERIMENT_STATUSES)}"
+    for field in ("expected_jobs", "max_concurrent"):
+        value = body.get(field, 0)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            return f"'{field}' must be a non-negative integer"
+    for field in ("name", "note", "metric", "controller_id"):
+        if body.get(field) is not None and not isinstance(body[field], str):
+            return f"'{field}' must be a string"
+    dims = body.get("singular_dims")
+    if dims is not None and not (isinstance(dims, list) and all(isinstance(d, str) for d in dims)):
+        return "'singular_dims' must be a list of strings"
+    rules = body.get("skip_rules")
+    if rules is not None and not (
+            isinstance(rules, dict)
+            and all(isinstance(k, str) and isinstance(r, dict) for k, r in rules.items())):
+        return "'skip_rules' must be an object of per-dim rule objects"
+    return None
+
+
 async def _experiment_fields(
     request: web.Request,
     db: aiosqlite.Connection,
@@ -862,6 +913,9 @@ async def _experiment_fields(
             "optimize": spec, "metric": spec["metric"], "goal": spec["goal"], "expected_jobs": 0,
             "singular_dims": spec_singular_dims(spec), "skip_rules": {},
         }
+    bad = _bad_experiment_field(body)
+    if bad is not None:
+        return _error_response(bad)
     return {
         "experiment_id": experiment_id,
         "name": body.get("name") or experiment_id,
@@ -914,7 +968,12 @@ async def handle_create_experiment(request: web.Request) -> web.Response:
     # The first trials exist by the time this returns, so a client never sees a sweep with no runs.
     async with state.lock:
         exp = await state.db_writer.create_experiment(**fields)
-        await advance_optimizer_locked(db, state, exp)
+        try:
+            await advance_optimizer_locked(db, state, exp)
+        except Exception as exc:
+            # Leave nothing behind, so the same ID can be submitted again.
+            await state.db_writer.delete_experiment(experiment_id)
+            return _error_response(f"could not start the Bayesian sweep: {exc}", status=500)
     state.request_schedule()
     return _json_response(exp, status=201)
 
@@ -1353,27 +1412,30 @@ async def handle_download_experiment(request: web.Request) -> web.StreamResponse
     proc = await asyncio.create_subprocess_exec(
         "tar", "czf", "-", "-C", str(exp_dir), ".",
         stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.DEVNULL,  # never read, so a pipe could fill and stall tar
     )
 
     assert proc.stdout is not None
+    finished = False
     try:
         while True:
             chunk = await proc.stdout.read(65536)
             if not chunk:
                 break
             await response.write(chunk)
+        finished = True
     finally:
-        # Ensure the subprocess is cleaned up
-        if proc.returncode is None:
-            proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-        await response.write_eof()
-
+        if not finished:
+            proc.kill()
+        rc = await proc.wait()
+    if rc != 0:
+        # The 200 is already sent.  Drop the connection instead of ending the
+        # stream, so the client sees a broken download, not a short archive.
+        print(f"WARN: tar of experiment {experiment_id} exited {rc}; download aborted", file=sys.stderr)
+        if request.transport is not None:
+            request.transport.close()
+        return response
+    await response.write_eof()
     return response
 
 
@@ -1446,6 +1508,8 @@ async def handle_insert_job(request: web.Request) -> web.Response:
     experiment_id = body.get("experiment_id")
     if not run_id or not experiment_id:
         return _error_response("'run_id' and 'experiment_id' are required")
+    if (problem := _api_job_problem(body)) is not None:
+        return _error_response(problem)
 
     try:
         job = await state.db_writer.insert_job(
@@ -1477,6 +1541,23 @@ async def handle_insert_job(request: web.Request) -> web.Response:
     return _json_response(job, status=201)
 
 
+def _api_job_problem(job: Any) -> str | None:
+    """Why a job from a client cannot be inserted, beyond the DB's own checks.
+
+    Only the scheduler puts a job in dispatched or running: inserted that way
+    it would be on no worker and could never finish.  An empty command would
+    only fail on the worker.
+    """
+    if not isinstance(job, dict):
+        return "each job must be a JSON object"
+    if job.get("status") in ("dispatched", "running"):
+        return "a job is inserted 'pending' (or already finished); the scheduler starts it"
+    command = job.get("command")
+    if command is None or (isinstance(command, (str, list)) and not (command.strip() if isinstance(command, str) else command)):
+        return "'command' must not be empty"
+    return None
+
+
 @routes.post("/api/jobs/bulk")
 async def handle_insert_jobs_bulk(request: web.Request) -> web.Response:
     """Insert multiple jobs in a single transaction."""
@@ -1491,6 +1572,8 @@ async def handle_insert_jobs_bulk(request: web.Request) -> web.Response:
 
     if not jobs_data or not isinstance(jobs_data, list):
         return _error_response("provide a JSON array of job objects")
+    if (problem := next(filter(None, map(_api_job_problem, jobs_data)), None)) is not None:
+        return _error_response(problem)
 
     try:
         records = await state.db_writer.insert_jobs_bulk(jobs_data)
@@ -1528,6 +1611,8 @@ async def handle_create_experiment_with_jobs(request: web.Request) -> web.Respon
         return _error_response("'jobs' must be a non-empty array of job objects")
     for job in jobs:
         job["experiment_id"] = experiment_id
+    if (problem := next(filter(None, map(_api_job_problem, jobs)), None)) is not None:
+        return _error_response(problem)
 
     if body.get("optimize") is not None:
         return _error_response("a Bayesian sweep is created without jobs; the manager chooses them")
@@ -2005,6 +2090,9 @@ def _orphan_dirs(root: Path, orphans: dict[str, Any], active: set[Any], now: flo
     if not root.is_dir():
         return []
     found: list[dict[str, Any]] = []
+    runs_of: dict[str, set[str]] = {}
+    for e, rid in (*orphans["runs"], *active):
+        runs_of.setdefault(e, set()).add(rid)
     for exp_dir in sorted(root.iterdir()):
         if not exp_dir.is_dir() or exp_dir.is_symlink():
             continue
@@ -2013,11 +2101,20 @@ def _orphan_dirs(root: Path, orphans: dict[str, Any], active: set[Any], now: flo
                 found.append({"path": f"experiments/{exp_dir.name}", "reason": "experiment deleted",
                               "bytes": _dir_size(exp_dir)})
             continue
-        for run_dir in sorted(exp_dir.iterdir()):
-            key = (exp_dir.name, run_dir.name)
-            if key not in orphans["runs"] and key not in active and run_dir.is_dir() \
-                    and not run_dir.is_symlink() and now - run_dir.stat().st_mtime > _GC_MIN_AGE:
-                found.append({"path": f"experiments/{exp_dir.name}/{run_dir.name}",
+        # A run ID with a "/" is a nested directory: its parents are not runs,
+        # and must not be taken for deleted ones.
+        runs = runs_of.get(exp_dir.name, set())
+        parents = {"/".join(parts[:i]) for parts in (r.split("/") for r in runs)
+                   for i in range(1, len(parts))}
+        stack = [(d, d.name) for d in sorted(exp_dir.iterdir())]
+        while stack:
+            run_dir, rel = stack.pop(0)
+            if rel in runs or not run_dir.is_dir() or run_dir.is_symlink():
+                continue
+            if rel in parents:
+                stack.extend((d, f"{rel}/{d.name}") for d in sorted(run_dir.iterdir()))
+            elif now - run_dir.stat().st_mtime > _GC_MIN_AGE:
+                found.append({"path": f"experiments/{exp_dir.name}/{rel}",
                               "reason": "run deleted", "bytes": _dir_size(run_dir)})
     return found
 
@@ -2169,9 +2266,18 @@ async def handle_get_job_metrics(request: web.Request) -> web.Response:
     run_id = request.match_info["run_id"]
     rows = await get_metrics_for_run(db, run_id, experiment_id)
     if not rows:
-        return _not_found("metrics")
+        return await _nothing_logged(db, run_id, experiment_id, "metrics")
     jsonl = "\n".join(_json_dumps(row) for row in rows)
     return web.Response(text=jsonl, content_type="text/plain")
+
+
+async def _nothing_logged(db: aiosqlite.Connection, run_id: str, experiment_id: str, what: str) -> web.Response:
+    """404 for a run that does not exist; for one that logged nothing yet, an
+    empty 200 whose ``X-Mlsweep-Note`` says so (the body stays valid JSONL/text)."""
+    if await get_job(db, run_id, experiment_id) is None:
+        return _not_found("job")
+    return web.Response(text="", content_type="text/plain",
+                        headers={"X-Mlsweep-Note": f"no {what} logged yet", "X-Log-Seq": "0"})
 
 
 @routes.get("/api/experiments/{experiment_id}/jobs/{run_id}/logs")
@@ -2185,7 +2291,7 @@ async def handle_get_job_log(request: web.Request) -> web.Response:
     # snapshot even while a worker appends more log chunks.
     text, seq = await get_logs_with_seq_for_run(db, run_id, experiment_id)
     if not text:
-        return _not_found("log")
+        return await _nothing_logged(db, run_id, experiment_id, "output")
 
     # The client follows the live WebSocket at the same time.  Telling it the
     # offset this snapshot ends at lets it discard live chunks already included
@@ -2249,9 +2355,10 @@ async def handle_zip_experiment_artifacts(request: web.Request) -> web.StreamRes
     exp_dir = mlsweep_dir / "experiments" / experiment_id
     if not exp_dir.is_dir():
         return _error_response("no experiment artifacts", status=404)
+    run_ids = [j.run_id for j in await list_jobs_by_experiment(request.config_dict[DB_KEY], experiment_id)]
     loop = asyncio.get_running_loop()
     return await _serve_temp_zip(
-        lambda tmp_path: loop.run_in_executor(None, _zip_experiment_artifacts, tmp_path, exp_dir),
+        lambda tmp_path: loop.run_in_executor(None, _zip_experiment_artifacts, tmp_path, exp_dir, run_ids),
         f"{experiment_id[:16]}-artifacts.zip",
     )
 
@@ -2692,9 +2799,19 @@ async def handle_list_exports(request: web.Request) -> web.Response:
     return _json_response(out)
 
 
+def _scoped_export(request: web.Request) -> Any:
+    """The export the path names, or None.  With ``?campaign=``, only one
+    whose experiments are all in that campaign, as in the list."""
+    export = _exports(request).get(request.match_info["export_id"])
+    campaign = request.query.get("campaign")
+    if export is None or (campaign is not None and not export.scope.campaigns <= {campaign}):
+        return None
+    return export
+
+
 @routes.get("/api/exports/{export_id}")
 async def handle_get_export(request: web.Request) -> web.Response:
-    export = _exports(request).get(request.match_info["export_id"])
+    export = _scoped_export(request)
     if export is None:
         return _not_found("export")
     return _json_response(export.to_dict())
@@ -2703,7 +2820,7 @@ async def handle_get_export(request: web.Request) -> web.Response:
 @routes.post("/api/exports/{export_id}/cancel")
 async def handle_cancel_export(request: web.Request) -> web.Response:
     """Stop an export.  The run being uploaded is finished early and marked failed in W&B."""
-    export = _exports(request).get(request.match_info["export_id"])
+    export = _scoped_export(request)
     if export is None:
         return _not_found("export")
     export.cancel.set()
@@ -3275,30 +3392,9 @@ async def handle_register_artifact(request: web.Request) -> web.Response:
     if size_bytes is not None and (not isinstance(size_bytes, int) or isinstance(size_bytes, bool) or size_bytes < 0):
         return _error_response("'size_bytes' must be a non-negative integer")
 
-    artifact = await state.db_writer.register_artifact(
-        artifact_id=artifact_id,
-        size_bytes=size_bytes,
-        setup_command=body.get("setup_command"),
-    )
+    artifact = await state.db_writer.register_artifact(artifact_id=artifact_id, size_bytes=size_bytes)
 
     return _json_response(artifact, status=201)
-
-
-@routes.put("/api/artifacts/{artifact_id}/ref")
-async def handle_increment_artifact_ref(request: web.Request) -> web.Response:
-    """Increment or decrement an artifact's reference count."""
-    state: ManagerState = request.config_dict[STATE_KEY]
-    artifact_id = request.match_info["artifact_id"]
-    body = await _json_body(request)
-
-    delta = body.get("delta", 1)
-    if not isinstance(delta, int) or isinstance(delta, bool):
-        return _error_response("'delta' must be an integer")
-
-    artifact = await state.db_writer.increment_artifact_ref(artifact_id, delta=delta)
-    if artifact is None:
-        return _not_found("artifact")
-    return _json_response(artifact)
 
 
 @routes.put("/api/artifacts/{artifact_id}/data")
@@ -3397,7 +3493,7 @@ async def handle_ws_experiment(request: web.Request) -> web.StreamResponse:
             # Replay job_started events for jobs started since `since`
             started_jobs = await list_jobs_since(
                 db, experiment_id,
-                statuses=['dispatched', 'running', 'done', 'failed', 'cancelled'],
+                statuses=['dispatched', 'running', *FINISHED_JOB_STATUSES],
                 since_col='start_time',
                 since_ts=since_epoch,
             )
@@ -3409,10 +3505,10 @@ async def handle_ws_experiment(request: web.Request) -> web.StreamResponse:
                     "worker_id": job.worker_id,
                 }, dumps=_json_dumps)
 
-            # Replay job_done events for done/failed jobs finished since `since`
+            # Replay job_done events for every run that ended since `since`
             done_jobs = await list_jobs_since(
                 db, experiment_id,
-                statuses=['done', 'failed'],
+                statuses=list(FINISHED_JOB_STATUSES),
                 since_col='finish_time',
                 since_ts=since_epoch,
             )
@@ -3434,6 +3530,11 @@ async def handle_ws_experiment(request: web.Request) -> web.StreamResponse:
             try:
                 while True:
                     event = await queue.get()
+                    if event is STREAM_OVERFLOW:
+                        await ws.send_json({"type": "error", "error": "this client fell too far "
+                                            "behind the event stream; reconnect with ?since="})
+                        await ws.close(code=WSCloseCode.TRY_AGAIN_LATER, message=b"too far behind")
+                        break
                     try:
                         await ws.send_json(event, dumps=_json_dumps)
                     except Exception:

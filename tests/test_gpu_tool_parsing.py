@@ -151,3 +151,14 @@ def test_gpu_stats_from_rocm_smi_when_nvidia_smi_fails(tmp_path):
 def test_gpu_stats_with_no_tools_or_bad_output_is_empty(tmp_path):
     assert _call(tmp_path, "worker._query_gpu_stats()", {}) == []
     assert _call(tmp_path / "bad", "worker._query_gpu_stats()", {"rocm-smi": ("{not json", 0)}) == []
+
+
+def test_an_empty_cuda_visible_devices_hides_every_gpu(tmp_path):
+    assert _call(tmp_path, "_topology.visible_devices()", {"nvidia-smi": ("0\n1\n", 0)},
+                 CUDA_VISIBLE_DEVICES="") == []
+
+
+def test_gpu_uuids_map_to_indices_and_mig_ids_are_skipped(tmp_path):
+    uuids = "0, GPU-aaaa\n1, GPU-bbbb\n"
+    assert _call(tmp_path, "_topology.visible_devices()", {"nvidia-smi": (uuids, 0)},
+                 CUDA_VISIBLE_DEVICES="GPU-bbbb,MIG-cccc/1/0,0") == [1, 0]

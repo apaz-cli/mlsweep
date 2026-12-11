@@ -487,7 +487,6 @@ function renderWorkers(workers) {
       <div class="worker-header">
         <span class="worker-host">${escHtml(w.host)}${w.port ? `:${escHtml(w.port)}` : ""}</span>
         ${badge(status)}
-        ${w.paused ? `<span class="badge-wrap" title="The scheduler starts no new jobs here">${badge("paused")}</span>` : ""}
         <span class="worker-summary">${poolSummary(w)}</span>
         ${isLive ? `<label class="jobs-per-gpu" title="Most runs the scheduler puts on one GPU (0 = no limit)">jobs/GPU
           <input class="worker-control-input worker-control-narrow" type="number" min="0" value="${escHtml(maxJobs)}"
@@ -495,6 +494,7 @@ function renderWorkers(workers) {
         <button class="btn-link btn-manage" aria-haspopup="true" title="Pause, pool, update, disconnect" ${act("toggleWorkerMenu", w.worker_id)}>⋯</button>
       </div>
       ${w.last_error ? `<div class="worker-error">${escHtml(w.last_error)}</div>` : ""}
+      ${w.paused ? `<div class="worker-warning">Scheduling is paused on this worker. No new jobs start here until you unpause; running jobs carry on.</div>` : ""}
       ${w.outdated && isLive ? `<div class="worker-warning">Runs older mlsweep code than the manager.</div>` : ""}
       ${gpus.length ? `<div class="gpu-grid">${gpus.map(g => gpuTile(w, g)).join("")}</div>` : `<div class="no-data">No GPUs reported.</div>`}
       ${isLive ? selectionBar(w) : ""}

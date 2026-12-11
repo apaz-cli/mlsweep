@@ -58,7 +58,6 @@ from mlsweep._manager_db import (
     DbWriter,
     register_artifact,
     get_artifact,
-    increment_artifact_ref,
     get_setting,
     set_setting,
 )
@@ -1014,30 +1013,11 @@ def test_register_and_get_artifact():
                                           size_bytes=1024)
             assert art.artifact_id == "sha256:abc"
             assert art.size_bytes == 1024
-            assert art.ref_count == 1
             art2 = await register_artifact(db, artifact_id="sha256:abc",
                                            size_bytes=2048)
-            assert art2.ref_count == 2
             assert art2.size_bytes == 2048
             fetched = await get_artifact(db, "sha256:abc")
-            assert fetched is not None
-            assert fetched.ref_count == 2
-        finally:
-            await db.close()
-
-    asyncio.run(run())
-
-
-def test_increment_artifact_ref():
-    async def run():
-        db = await _init_db()
-        try:
-            await register_artifact(db, artifact_id="sha256:abc")
-            art = await increment_artifact_ref(db, "sha256:abc", delta=1)
-            assert art.ref_count == 2
-            art = await increment_artifact_ref(db, "sha256:abc", delta=-1)
-            assert art.ref_count == 1
-            assert await increment_artifact_ref(db, "sha256:nope") is None
+            assert fetched is not None and fetched.size_bytes == 2048
         finally:
             await db.close()
 

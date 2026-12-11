@@ -516,6 +516,8 @@ async def notes_upload(request: web.Request) -> web.Response:
                 break
             size += len(chunk)
             if size > limit:
+                if saved:
+                    svc.kick()  # commit the files saved before this one
                 return _error_response(f"{name} is larger than the {limit / 1048576:g} MB limit for synced files", status=413)
             chunks.append(chunk)
         payload = b"".join(chunks)

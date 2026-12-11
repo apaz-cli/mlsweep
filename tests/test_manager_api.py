@@ -581,12 +581,11 @@ def test_artifact_register(manager_server):
         "artifact_id": "sha256:abc123", "size_bytes": 1024,
     })
     assert art["artifact_id"] == "sha256:abc123"
-    assert art["ref_count"] == 1
 
     art2 = _api_post(url, _TOKEN, "/api/artifacts", {
         "artifact_id": "sha256:abc123", "size_bytes": 2048,
     })
-    assert art2["ref_count"] == 2
+    assert art2["size_bytes"] == 2048
 
 
 def test_artifact_head(manager_server):
@@ -651,15 +650,6 @@ def test_artifact_meta(manager_server):
         assert e.code == 404
 
 
-def test_artifact_ref(manager_server):
-    _, url = manager_server
-    _api_post(url, _TOKEN, "/api/artifacts", {"artifact_id": "sha256:ref"})
-
-    updated = _api_put(url, _TOKEN, "/api/artifacts/sha256:ref/ref",
-                       {"delta": 5})
-    assert updated["ref_count"] == 6
-
-
 def _api_put_raw(url, token, path, body):
     headers = {"Authorization": f"Bearer {token}",
                "Content-Type": "application/octet-stream"}
@@ -696,3 +686,57 @@ def test_live_progress_adds_a_running_jobs_eta():
         d = {}
         _add_live_progress(d, other, state, 130.0)
         assert d == {}
+
+
+# ── Input checks and nested run IDs (2026-12 review) ────────────────────────────
+
+
+@pytest.mark.parametrize("job", [
+    {"status": "running"}, {"status": "dispatched"}, {"command": []}, {"command": ""},
+    {"nodes_per_run": 0}, {"return_files": ["ok", 3]}, {"env": {"A": 1}},
+])
+def test_a_job_no_manager_path_could_run_is_refused(manager_server, job):
+    from conftest import _api_status
+    _, url = manager_server
+    _api_post(url, _TOKEN, "/api/experiments", {"campaign": "test", "experiment_id": "e_bad_job"})
+    status, _ = _api_status(url, _TOKEN, "POST", "/api/jobs",
+                            {"run_id": "r", "experiment_id": "e_bad_job", "command": ["echo"], **job})
+    assert status == 400
+
+
+def test_an_experiment_field_of_the_wrong_type_is_refused(manager_server):
+    from conftest import _api_status
+    _, url = manager_server
+    status, body = _api_status(url, _TOKEN, "POST", "/api/experiments",
+                               {"campaign": "test", "experiment_id": "e_cap_bad", "max_concurrent": "many"})
+    assert status == 400 and "max_concurrent" in body["error"]
+
+
+def test_a_run_id_with_a_slash_works_through_the_client(manager_server):
+    from mlsweep.run_sweep import manager_cancel_job, manager_get_job_logs
+    _, url = manager_server
+    _api_post(url, _TOKEN, "/api/experiments", {"campaign": "test", "experiment_id": "e_nested"})
+    _api_post(url, _TOKEN, "/api/jobs", {"run_id": "lr/0.1 x", "experiment_id": "e_nested", "command": ["echo"]})
+    manager_get_job_logs(url, _TOKEN, "e_nested", "lr/0.1 x", campaign="test")
+    assert manager_cancel_job(url, _TOKEN, "lr/0.1 x", "e_nested", campaign="test") is not None
+    job = _api_get(url, _TOKEN, "/api/experiments/e_nested/jobs")[0]
+    assert (job["run_id"], job["status"]) == ("lr/0.1 x", "cancelled")
+    assert job["finish_time"] is not None
+
+
+def test_a_run_that_logged_nothing_yet_is_not_a_404(manager_server):
+    _, url = manager_server
+    _api_post(url, _TOKEN, "/api/experiments", {"campaign": "test", "experiment_id": "e_quiet"})
+    _api_post(url, _TOKEN, "/api/jobs", {"run_id": "r", "experiment_id": "e_quiet", "command": ["echo"]})
+    for what in ("logs", "metrics"):
+        with _api_head_get(url, f"/api/experiments/e_quiet/jobs/r/{what}") as resp:
+            assert resp.status == 200 and resp.read() == b""
+            assert "logged yet" in resp.headers["X-Mlsweep-Note"]
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _api_head_get(url, f"/api/experiments/e_quiet/jobs/nope/{what}")
+        assert err.value.code == 404
+
+
+def _api_head_get(url, path):
+    req = urllib.request.Request(f"{url}{path}", headers={"Authorization": f"Bearer {_TOKEN}"})
+    return urllib.request.urlopen(req, timeout=10)

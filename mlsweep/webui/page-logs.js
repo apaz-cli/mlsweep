@@ -231,6 +231,7 @@ async function loadLogHistory(job) {
     resetLog();
     appendLog(text || "");
   }
+  logOutput.dataset.run = runId;  // loaded: with no text, the page says nothing is logged yet
   for (const evt of buffered) {
     if (evt.run_id !== currentRunId) continue;
     if (text != null && lastSeq >= 0 && typeof evt.seq === "number" && evt.seq <= lastSeq) continue;
@@ -365,6 +366,7 @@ async function selectExperiment(expId) {
 
   currentExpId = expId;
   currentRunId = null;
+  delete logOutput.dataset.run;
   jobsData     = [];
   MLStepTimer.clear();
 
@@ -455,6 +457,7 @@ function clearExperiment() {
   if (ws) { ws.close(); ws = null; }
   currentExpId = null;
   currentRunId = null;
+  delete logOutput.dataset.run;
   historyLoading = false;
   pendingLogEvents = [];
   jobsData = [];

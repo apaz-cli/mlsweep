@@ -255,7 +255,7 @@ def _expect(name, mgr, eid, code, out, campaign):
     if name == "ls":
         assert code == 0 and "r1" in out and "r2" in out
     elif name == "logs":
-        assert code == 1 and "No log found" in out
+        assert code == 0 and "logged nothing yet" in out
     elif name == "metrics":
         assert code == 1 and "No metrics" in out
     elif name == "cancel":

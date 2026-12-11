@@ -814,8 +814,19 @@ def _onnx(f: BinaryIO, size: int) -> dict[str, Any]:
 def inspect_file(path: Path) -> dict[str, Any]:
     """A JSON-ready summary of the model or array file at *path*.
 
-    Raises ``InspectError`` when the contents match no supported format.
+    Raises ``InspectError`` when the contents match no supported format, or
+    are damaged in a way the format readers did not anticipate.
     """
+    try:
+        return _inspect_file(path)
+    except (InspectError, OSError):
+        raise
+    except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError,
+            struct.error, RecursionError, MemoryError) as exc:
+        raise InspectError(f"damaged or unsupported file ({type(exc).__name__}: {exc})") from None
+
+
+def _inspect_file(path: Path) -> dict[str, Any]:
     ext = path.suffix.lower()
     size = path.stat().st_size
     with open(path, "rb") as f:

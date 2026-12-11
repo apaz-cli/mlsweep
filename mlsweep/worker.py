@@ -6,9 +6,10 @@ connection to the controller, and manages a scratch directory.
 
 Lifetime
 --------
-The worker is started by mlsweep_run at sweep start and receives MsgShutdown
-when the controller exits cleanly.  If the controller crashes or is killed
-before sending MsgShutdown, the worker detects the TCP connection close:
+The manager sends MsgShutdown when it removes or updates the worker, after
+taking its runs back.  The worker then stops its runs (SIGTERM, and SIGKILL
+after MLSWEEP_WORKER_SHUTDOWN_GRACE seconds, default 120) and exits.  When
+the manager goes away without one, the worker detects the TCP connection close:
 
   - If no runs are in flight, it exits immediately.
   - If runs are in flight, it keeps them running to completion and exits
@@ -35,11 +36,13 @@ import importlib.metadata
 import json
 import os
 import queue
+import select
 import shutil
 import signal
 import socket
 import hmac
 import subprocess
+import tarfile
 import sys
 import tempfile
 import threading
@@ -74,6 +77,7 @@ from mlsweep._shared import (
     code_fingerprint,
     PROTOCOL_VERSION,
     _resolve_safe_subpath,
+    safe_extract_tar,
     validate_experiment_dir,
     validate_run_id,
     decode,
@@ -157,20 +161,24 @@ _unacked_results: dict[RunKey, MsgResult] = {}
 _DEFAULT_UNACKED_GRACE = 1800.0
 
 
+def _env_seconds(name: str, default: float, env: Mapping[str, str] = os.environ) -> float:
+    """The env var *name* in seconds, or *default* if it is unset or not a number."""
+    raw = env.get(name)
+    if raw is None:
+        return default
+    try:
+        seconds = float(raw)
+    except ValueError:
+        seconds = -1.0
+    if not 0 <= seconds < float("inf"):
+        print(f"{name}={raw!r} is not a number of seconds; using {default:g}", file=sys.stderr, flush=True)
+        return default
+    return seconds
+
+
 def _unacked_grace(env: Mapping[str, str] = os.environ) -> float:
     """MLSWEEP_WORKER_UNACKED_GRACE in seconds, or the default if it is unset or not a number."""
-    raw = env.get("MLSWEEP_WORKER_UNACKED_GRACE")
-    if raw is None:
-        return _DEFAULT_UNACKED_GRACE
-    try:
-        grace = float(raw)
-    except ValueError:
-        grace = -1.0
-    if not 0 <= grace < float("inf"):
-        print(f"MLSWEEP_WORKER_UNACKED_GRACE={raw!r} is not a number of seconds; "
-              f"using {_DEFAULT_UNACKED_GRACE:g}", file=sys.stderr, flush=True)
-        return _DEFAULT_UNACKED_GRACE
-    return grace
+    return _env_seconds("MLSWEEP_WORKER_UNACKED_GRACE", _DEFAULT_UNACKED_GRACE, env)
 
 
 _UNACKED_GRACE = _unacked_grace()
@@ -513,6 +521,8 @@ def _handle_msg(msg: Any, conn: ConnState) -> None:
     elif isinstance(msg, MsgReplay):
         _handle_replay(msg, conn)
     elif isinstance(msg, MsgShutdown):
+        global _stop_runs_on_exit
+        _stop_runs_on_exit = True  # removed on purpose: nothing of ours may outlive us
         _shutdown_event.set()
     elif isinstance(msg, MsgPing):
         if not conn.closed:
@@ -742,6 +752,9 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
     log_path = os.path.join(scratch_path, "training.log")
     metrics_path = os.path.join(scratch_path, "metrics.jsonl")
     artifacts_path = os.path.join(scratch_path, "artifacts")
+    # Each attempt starts with no artifacts, as with its log and metrics: an
+    # earlier attempt's files would otherwise be synced back as this one's.
+    shutil.rmtree(artifacts_path, ignore_errors=True)
     os.makedirs(artifacts_path, exist_ok=True)
 
     # Create buffer files
@@ -784,10 +797,8 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
                 tarball_path = os.path.join(scratch_path, "artifact.tar.gz")
                 _download_file(tarball_url, tarball_path)
                 try:
-                    subprocess.run(
-                        ["tar", "-xzf", tarball_path, "-C", workspace],
-                        check=True,
-                    )
+                    with tarfile.open(tarball_path, "r:gz") as tar:
+                        safe_extract_tar(tar, workspace)
                 finally:
                     try:
                         os.unlink(tarball_path)
@@ -911,12 +922,45 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
     t.start()
 
 
-def _wait_for_ranks(procs: "list[subprocess.Popen[bytes]]", state: RunState) -> int:
-    """Stream rank-0 stdout to the log until every rank exits; return the run's exit code."""
-    assert procs[0].stdout is not None
-    for raw_line in procs[0].stdout:
-        _append_log(state, raw_line)
+# After every rank has exited, how long rank 0's output is still read.  A child
+# it left behind (a dataloader worker, a daemon) can hold the pipe open forever.
+_OUTPUT_GRACE_SECONDS = 5.0
+
+
+def _wait_for_ranks(
+    procs: "list[subprocess.Popen[bytes]]", state: RunState, grace: float = _OUTPUT_GRACE_SECONDS,
+) -> int:
+    """Stream rank-0 stdout to the log until every rank exits; return the run's exit code.
+
+    The run ends when its ranks do, not when the pipe closes: output is read
+    for *grace* seconds more, then the pipe is left to whoever still holds it.
+    """
+    out = procs[0].stdout
+    assert out is not None
+    fd = out.fileno()
+    partial = b""
+    exited_at: float | None = None
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break  # EOF: nothing holds the pipe any more
+            partial += chunk
+            cut = partial.rfind(b"\n") + 1
+            if cut or len(partial) >= LOG_CHUNK_BYTES:  # whole lines, or a very long one
+                cut = cut or len(partial)
+                _append_log(state, partial[:cut])
+                partial = partial[cut:]
+        if exited_at is None:
+            if all(p.poll() is not None for p in procs):
+                exited_at = time.monotonic()
+        elif time.monotonic() - exited_at > grace:
+            break
+    if partial:
+        _append_log(state, partial)
     _close_log(state)
+    out.close()
     rcs = [p.wait() for p in procs]
     return next((rc for rc in rcs if rc != 0), 0)
 
@@ -959,7 +1003,7 @@ def _run_thread(
                 dst = _resolve_safe_subpath(artifacts_path, rel_path)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
                 shutil.copy2(src, dst)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             _append_log(state, f"[mlsweep] could not return {rel_path!r}: {exc}\n".encode())
             _close_log(state)
 
@@ -973,7 +1017,10 @@ def _run_thread(
     )
     # The processes are gone, but their loggers' last metrics may still be unread
     # in the IPC sockets.  Record them before the result, which ends the run.
-    _drain_ipc(state)
+    try:
+        _drain_ipc(state)
+    except Exception as exc:  # the result must still be sent
+        print(f"[worker] ERROR draining metrics of {state.run_id}: {exc!r}", file=sys.stderr, flush=True)
 
     # Free the workspace (large extracted artifact copy); keep logs and output
     # artifacts.  Done while the run is still in flight, so a newer attempt
@@ -1008,6 +1055,10 @@ def _handle_cleanup(msg: MsgCleanup, conn: ConnState) -> None:
             del _unacked_results[key]
         current = _in_flight.get(key)
         newer_in_flight = current is not None and not same_attempt(msg.attempt, current.attempt)
+        # A newer attempt that already finished waits in _unacked_results for its
+        # sync; its files are in the same directory.
+        unacked = _unacked_results.get(key)
+        newer_in_flight |= unacked is not None and not same_attempt(msg.attempt, unacked.attempt)
     if msg.final and msg.experiment and not newer_in_flight:
         _remove_run_dir(msg.experiment, msg.run_id)
     if not conn.closed:
@@ -1084,6 +1135,32 @@ def _handle_cancel(msg: MsgCancel) -> None:
         timer = threading.Timer(msg.kill_after, _kill_if_still_running, args=((msg.experiment, msg.run_id), state))
         timer.daemon = True
         timer.start()
+
+
+# A worker told to shut down (MsgShutdown) stops its runs before it exits:
+# SIGTERM, then SIGKILL for whatever is still running after the grace.  Its
+# runs are in their own sessions, so they would otherwise outlive it, keep
+# their GPUs, and run alongside the copies the manager requeued.
+_SHUTDOWN_GRACE_SECONDS = _env_seconds("MLSWEEP_WORKER_SHUTDOWN_GRACE", 120.0)
+_stop_runs_on_exit = False
+
+
+def _stop_runs(grace: float) -> None:
+    """SIGTERM every in-flight run, wait up to *grace* seconds, then SIGKILL the rest."""
+    def groups() -> list[int]:
+        with _lock:
+            states = list(_in_flight.values())
+        return [pid for rs in states for pid in
+                [*rs.pids, *([rs.setup_proc.pid] if rs.setup_proc is not None else [])]]
+
+    _signal_ranks(groups(), signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline:
+        with _lock:
+            if not _in_flight:
+                return
+        time.sleep(0.2)
+    _signal_ranks(groups(), signal.SIGKILL)
 
 
 def _kill_if_still_running(key: RunKey, state: RunState) -> None:
@@ -1716,6 +1793,8 @@ def main() -> None:
 
         # Enter accept loop (blocks until _shutdown_event is set)
         _accept_loop(server_sock)
+        if _stop_runs_on_exit:
+            _stop_runs(_SHUTDOWN_GRACE_SECONDS)
 
 
     except KeyboardInterrupt:

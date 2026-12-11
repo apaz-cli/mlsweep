@@ -53,9 +53,9 @@ _TOO_OLD_MARK = "loading a sweep file needs Python 3.10 or newer"
 _BOOT = """\
 import sys
 if sys.version_info < (3, 10):
-    sys.stderr.write("%s is Python %d.%d, and loading a sweep file needs Python 3.10 or newer\\n"
+    sys.stderr.write("%s is Python %d.%d, and """ + _TOO_OLD_MARK + """\\n"
                      % (sys.executable, sys.version_info[0], sys.version_info[1]))
-    sys.exit(3)
+    sys.exit(""" + str(_TOO_OLD) + """)
 from mlsweep._sweep_eval import child_main
 child_main(sys.argv[1:])
 """
@@ -89,8 +89,10 @@ def project_python(sweep_file: str, env: Mapping[str, str] = os.environ, prefix:
     here = Path(sweep_file).resolve().parent
     for base in (here, *here.parents):
         venv = base / ".venv"
-        if (venv / "pyvenv.cfg").is_file():
-            return None if os.path.realpath(venv) == own else str(venv / "bin" / "python")
+        venv_python = venv / "bin" / "python"
+        # A half-deleted venv keeps its pyvenv.cfg: look further up instead.
+        if (venv / "pyvenv.cfg").is_file() and os.access(venv_python, os.X_OK):
+            return None if os.path.realpath(venv) == own else str(venv_python)
     return None
 
 

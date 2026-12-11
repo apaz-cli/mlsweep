@@ -9,6 +9,7 @@ import socket
 import struct
 import shutil
 import subprocess
+import tarfile
 import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
@@ -165,6 +166,32 @@ def mlsweep_dir_id(mlsweep_dir: str | Path, *, create: bool = False) -> str:
         return ""
 
 
+def safe_extract_tar(tar: "tarfile.TarFile", dest: str | Path) -> int:
+    """Extract *tar* into *dest*, refusing anything that could land outside it.
+
+    Only regular files and directories are extracted.  Links, devices and
+    the like are skipped, since a link can point anywhere, and the count of
+    skipped members is returned.  A member with an absolute path or a ``..``
+    that leaves *dest* raises ValueError.  Works on a stream (``r|gz``) and on
+    every supported Python, with or without ``tarfile.data_filter``.
+    """
+    root = os.path.realpath(dest)
+    data_filter = getattr(tarfile, "data_filter", None)
+    if data_filter is not None:
+        tar.extraction_filter = data_filter
+    skipped = 0
+    for member in tar:
+        target = os.path.realpath(os.path.join(root, member.name))
+        if os.path.isabs(member.name) or os.path.commonpath([root, target]) != root:
+            raise ValueError(f"tar member {member.name!r} escapes the destination")
+        if not (member.isfile() or member.isdir()):
+            skipped += 1
+            continue
+        member.mode = (member.mode & 0o755) | (0o700 if member.isdir() else 0o600)
+        tar.extract(member, root, set_attrs=member.isfile())
+    return skipped
+
+
 def _resolve_safe_subpath(base: str | Path, sub: str | None) -> str:
     """Join *base* and relative *sub*; raise ValueError if *sub* escapes *base*."""
     base = str(base)
@@ -317,9 +344,10 @@ class MsgRun:
     artifact_url: str = ""
     # Where to get it: for a snapshot, its manifest URL (objects come from
     # /api/objects/ on the same manager); for a tarball, the tarball itself.
-    setup_command: list[str] = field(default_factory=list)
-    # Command list executed in the workspace after artifact extraction
-    # and before training. Run without shell for safety.
+    setup_command: str | list[str] = ""
+    # Run in the workspace after artifact extraction and before training.  A
+    # str is a shell command (``SETUP_COMMAND``: ``&&``, pipes, redirection);
+    # a list, from an older manager, is run as argv.
     attempt: int = 0
     t: str = "run"
 

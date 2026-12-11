@@ -62,7 +62,7 @@ import socket
 import sys
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
@@ -416,6 +416,7 @@ class SessionState:
     started_at: float = 0.0
     last_seen_at: float = 0.0
     offset: int = 0          # transcript bytes read so far
+    inode: int = 0           # the transcript file read so far (0: not seen yet)
     uploaded_seq: int = 0    # highest seq the manager has
     last_upload_at: float = 0.0
     closed: bool = False
@@ -505,11 +506,20 @@ class CaptureClient:
     # ── persistence ──────────────────────────────────────────────────
 
     def load(self) -> None:
+        self.sessions = {}
         try:
-            raw = json.loads(self.state_path.read_text())
-            self.sessions = {s["session_id"]: SessionState(**s) for s in raw.get("sessions", [])}
-        except (OSError, ValueError, TypeError, KeyError):
-            self.sessions = {}
+            records = json.loads(self.state_path.read_text()).get("sessions", [])
+        except (OSError, ValueError, AttributeError):
+            return
+        known = {f.name for f in fields(SessionState)}
+        for s in records if isinstance(records, list) else []:
+            # One record at a time: one bad or older-format record must not
+            # forget every other session's progress.
+            try:
+                state = SessionState(**{k: v for k, v in s.items() if k in known})
+            except (TypeError, AttributeError):
+                continue
+            self.sessions[state.session_id] = state
 
     def save(self) -> None:
         """Write ``followed.json``, when anything in it changed."""
@@ -603,8 +613,12 @@ class CaptureClient:
             stat = path.stat()
         except OSError:
             return
-        if stat.st_size < state.offset:  # truncated or replaced: read it again
+        if stat.st_size < state.offset or (state.inode and stat.st_ino != state.inode):
+            # Truncated, or replaced by another file (of any size): read it
+            # again.  Events already stored come back with the same src, and
+            # the manager drops those.
             state.offset = 0
+        state.inode = stat.st_ino
         if stat.st_size <= state.offset:
             return
         if state.closed:
@@ -623,8 +637,13 @@ class CaptureClient:
         cut = raw.rfind(b"\n") + 1
         if not cut:
             return
-        state.offset += cut
-        self._consume(state, spec, raw[:cut])
+        before = state.offset
+        state.offset += cut  # saved together with the spool, inside _consume
+        try:
+            self._consume(state, spec, raw[:cut])
+        except BaseException:
+            state.offset = before  # not spooled: read these lines again next time
+            raise
 
     def _consume(self, state: SessionState, spec: AgentSpec, raw: bytes) -> None:
         meta: dict[str, Any] = {
@@ -1005,10 +1024,10 @@ def _turn_on(manager: str, token_arg: str | None, agents: list[str]) -> str:
     # The credential answers "is this machine's capture on".  Its absence,
     # with an off marker, is what the watcher checks every loop.
     capture_dir().mkdir(parents=True, exist_ok=True)
-    _on_path().write_text(json.dumps({
+    # Private from the first byte, and never seen half-written.
+    atomic_write(_on_path(), json.dumps({
         "manager": url, "token": token, "agents": agents, "by": _whoami(), "at": time.time(),
-    }))
-    os.chmod(_on_path(), 0o600)
+    }).encode(), mode=0o600)
     _off_path().unlink(missing_ok=True)
     return url
 

@@ -63,6 +63,7 @@ def _node_result(tmp_path, *, success=True, in_flight=True, before=None, mid_run
 
             state = ManagerState(output_dir=str(out_dir))
             state.db_writer = writer
+            state.sync_retry_delays = (0.0,)  # one quick retry, not minutes of them
             workers = {}
             for wid in ("w0", "w1"):
                 scratch = tmp_path / f"scratch_{wid}"
@@ -113,9 +114,12 @@ def test_node_result_skips_cleanup_when_sync_fails(tmp_path):
         node_dir.mkdir(parents=True)
         (node_dir / "artifacts").write_text("in the way")
 
-    _, _, w1, _ = _node_result(tmp_path, before=block_artifacts)
-    # Sync failed, so the worker must NOT be told to delete its scratch.
-    assert _sent(w1) == []
+    state, _, w1, _ = _node_result(tmp_path, before=block_artifacts)
+    # Sync failed (and its retry), so the result is acknowledged but the worker
+    # must NOT be told to delete its scratch.
+    [ack] = _sent(w1)
+    assert isinstance(ack, MsgCleanup) and ack.final is False
+    assert state.runs[("exp1", "run1")].sync_failed == ["localhost"]
 
 
 def test_failed_node_stops_its_peers(tmp_path):

@@ -59,6 +59,7 @@ def _second_attempt_result(tmp_path, *, block_sync):
             assert job.attempt == 2
 
             state = ManagerState(output_dir=str(out_dir))
+            state.sync_retry_delays = (0.0,)  # one quick retry, not minutes of them
             state.db_writer = writer
             wc = WorkerConn(worker_id="w0", host="localhost", port=0, scratch_dir=str(scratch))
             state.workers = {"w0": wc}

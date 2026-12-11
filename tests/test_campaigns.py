@@ -316,8 +316,8 @@ _ROUTES = {
     "list_exports": ("GET", "/api/exports?experiment_id={e}", None, 200),
     "scoped_tensorboard_zip": ("GET", "/api/export/tensorboard.zip?experiment_id={e}", None, 404),  # no metrics logged
     "scoped_export_wandb": ("POST", "/api/export/wandb?experiment_id={e}", {}, 400),
-    "run_metrics": ("GET", "/api/experiments/{e}/jobs/r1/metrics", None, 404),  # none logged
-    "run_logs": ("GET", "/api/experiments/{e}/jobs/r1/logs", None, 404),  # none logged
+    "run_metrics": ("GET", "/api/experiments/{e}/jobs/r1/metrics", None, 200),  # none logged yet
+    "run_logs": ("GET", "/api/experiments/{e}/jobs/r1/logs", None, 200),  # none logged yet
     "run_artifacts": ("GET", "/api/experiments/{e}/jobs/r1/artifacts", None, 200),
     "run_artifacts_zip": ("GET", "/api/experiments/{e}/jobs/r1/artifacts.zip", None, 200),
     "run_artifact_file": ("GET", "/api/experiments/{e}/jobs/r1/artifacts/f.txt", None, 200),

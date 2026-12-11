@@ -8,6 +8,7 @@ version control state when the project has any.
 
 from __future__ import annotations
 
+import re
 import socket
 import subprocess
 import sys
@@ -98,6 +99,32 @@ def git_provenance(root: Path, manifest: Manifest) -> dict[str, Any] | None:
     return info
 
 
+_SECRET_FLAG_RE = re.compile(r"^--?[\w-]*(token|key|pass|password|secret)$", re.IGNORECASE)
+_URL_USERINFO_RE = re.compile(r"(?<=://)[^/@\s]+@")
+
+
+def redact_argv(argv: list[str]) -> list[str]:
+    """*argv* with the values of secret-looking flags (``--token`` and the like)
+    and URL credentials replaced, for a record others can read."""
+    out: list[str] = []
+    hide_next = False
+    for arg in argv:
+        if hide_next:
+            out.append("<redacted>")
+            hide_next = False
+            continue
+        flag, eq, _ = arg.partition("=")
+        if _SECRET_FLAG_RE.match(flag):
+            if eq:
+                out.append(f"{flag}=<redacted>")
+            else:
+                out.append(arg)
+                hide_next = True
+            continue
+        out.append(_URL_USERINFO_RE.sub("<redacted>@", arg))
+    return out
+
+
 def submit_provenance(
     *,
     root: Path,
@@ -115,7 +142,7 @@ def submit_provenance(
         "snapshot": snapshot_id,
         "sweep_file": rel or str(sweep_path),
         "sweep_file_in_snapshot": bool(rel) and rel in manifest.by_path(),
-        "argv": sys.argv[1:],
+        "argv": redact_argv(sys.argv[1:]),
         "host": socket.gethostname(),
         "root": str(root),
     }
