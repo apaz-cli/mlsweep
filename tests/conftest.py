@@ -28,23 +28,56 @@ os.environ.pop("MLSWEEP_CAMPAIGN", None)
 # Helpers
 # ---------------------------------------------------------------------------
 
-# Ports for test servers come from a block per xdist worker, below the kernel's
+# Ports for test servers come from a block per test process, below the kernel's
 # ephemeral range and the [20000, 30000) range of hashed dist master ports.
 # Asking the kernel instead (bind to port 0, close, hand out the number) lets
 # two test processes get the same port before either binds it, and a manager
 # then adopts the other test's worker on its "fixed" port.
+#
+# A process claims its block with a lock file, held until it exits.  Naming the
+# block after the xdist worker alone is not enough: two pytest sessions at once
+# both have a gw0, and their clusters then cross (a manager resumes the other
+# session's runs).  The kernel drops the lock when the process dies, however.
 _PORT_BASE = 10000
-_PORT_BLOCK = 400  # 25 blocks fit below 20000; more xdist workers wrap around
+_PORT_BLOCK = 400
+_PORT_BLOCKS = 25  # below 20000
 _ports_handed_out = 0
+_port_block: tuple[object, int] | None = None  # (the held lock file, the block)
+
+
+def _claim_port_block() -> int:
+    """This process's port block: its xdist worker's, or the next one no other
+    test process holds.  With every block held, it waits for its own."""
+    global _port_block
+    if _port_block is None:
+        import fcntl
+        import tempfile
+
+        locks = os.path.join(tempfile.gettempdir(), f"mlsweep-test-ports-{os.getuid()}")
+        os.makedirs(locks, exist_ok=True)
+        worker = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
+        n = int(worker[2:]) % _PORT_BLOCKS if worker[2:].isdigit() else 0
+        for block in [(n + k) % _PORT_BLOCKS for k in range(_PORT_BLOCKS)]:
+            f = open(os.path.join(locks, f"block-{block}"), "w")  # noqa: SIM115 (held open: closing it drops the lock)
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                f.close()
+                continue
+            _port_block = (f, block)
+            break
+        else:
+            f = open(os.path.join(locks, f"block-{n}"), "w")  # noqa: SIM115 (held open: closing it drops the lock)
+            fcntl.flock(f, fcntl.LOCK_EX)
+            _port_block = (f, n)
+    return _port_block[1]
 
 
 def _find_free_port():
     """Return a TCP port on localhost that is free and that no other test
     process will be handed."""
     global _ports_handed_out
-    worker = os.environ.get("PYTEST_XDIST_WORKER", "gw0")
-    n = int(worker[2:]) if worker[2:].isdigit() else 0
-    start = _PORT_BASE + (n % 25) * _PORT_BLOCK
+    start = _PORT_BASE + _claim_port_block() * _PORT_BLOCK
     for _ in range(_PORT_BLOCK):
         port = start + _ports_handed_out % _PORT_BLOCK
         _ports_handed_out += 1

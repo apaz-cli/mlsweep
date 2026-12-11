@@ -22,10 +22,16 @@ def uid(prefix):
 
 
 def shared_manager(tmp_path_factory, name):
-    """Yield one manager (no workers) for a module; its tests use fresh ids."""
+    """Yield one manager (no workers) for a module; its tests use fresh ids.
+
+    Closing the generator stops the manager (GeneratorExit is raised at the
+    yield, so the teardown has to be in a finally).
+    """
     proc, server, _ = _start_manager(tmp_path_factory.mktemp(name))
-    yield server
-    _teardown_manager(proc)
+    try:
+        yield server
+    finally:
+        _teardown_manager(proc)
 
 
 def call(server, method, path, body=None, raw=None):

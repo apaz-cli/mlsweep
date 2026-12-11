@@ -788,7 +788,8 @@ def test_traces_page_renders_a_session(tmp_path_factory):
         import pytest
         pytest.skip("no Chromium")
 
-    server = next(shared_manager(tmp_path_factory, "capture_webui"))
+    managers = shared_manager(tmp_path_factory, "capture_webui")  # held: closing it stops the manager
+    server = next(managers)
     call(server, "POST", "/api/capture/sessions", {
         "session": _SESSION, "events": _EVENTS,
     })
@@ -872,6 +873,7 @@ def test_traces_page_renders_a_session(tmp_path_factory):
                       ".map(x => x.textContent)") == ["Run the sweep"]
     finally:
         b.close()
+        managers.close()
 
 
 # ── continued sessions ────────────────────────────────────────────────────────
