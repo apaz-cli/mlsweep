@@ -8,7 +8,9 @@ browser tests are skipped when no Chromium-family browser is installed.
 from __future__ import annotations
 
 import json
+import sqlite3
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
@@ -404,8 +406,26 @@ def test_code_page_details_show_the_uncommitted_diff(page, mgr, exps) -> None:  
 
 
 def test_results_run_bar_links_to_code(page, mgr, exps) -> None:  # type: ignore[no-untyped-def]
-    src = (Path(__file__).parent.parent / "mlsweep" / "webui" / "page-results.js").read_text()
-    assert 'runLink("code", r.hash)' in src
+    # The highlighted run's bar has a Code button opening that run's code.
+    con = sqlite3.connect(mgr.mlsweep_dir.parent / "manager.db")
+    try:
+        job_key, attempt = con.execute("SELECT job_key, attempt FROM jobs WHERE experiment_id = ? AND run_id = 'r1'",
+                                       (exps["a"],)).fetchone()
+        for step, loss in ((1, 1.0), (2, 0.5)):
+            con.execute("INSERT OR REPLACE INTO metrics (job_key, attempt, step, data) VALUES (?, ?, ?, ?)",
+                        (job_key, attempt, step, json.dumps({"loss": loss})))
+        con.commit()
+    finally:
+        con.close()
+    page.goto(static_url(mgr, "results.html", experiment=exps["a"]))
+    page.wait_for(f"typeof LOADED_EXP !== 'undefined' && LOADED_EXP === {json.dumps(exps['a'])}")
+    page.eval("setSelectedRun('r1')")
+    page.wait_for("!!document.querySelector('#run-bar-links a')")
+    href = page.eval("[...document.querySelectorAll('#run-bar-links a')]"
+                     ".find(a => a.textContent.startsWith('Code'))?.getAttribute('href') ?? null")
+    assert href is not None and href.startswith("code.html?"), href
+    q = dict(urllib.parse.parse_qsl(href.split("?", 1)[1]))
+    assert (q["experiment"], q["run"]) == (exps["a"], "r1")
 
 
 

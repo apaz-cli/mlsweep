@@ -69,11 +69,17 @@ def test_a_second_manager_is_refused_while_the_first_holds_the_lock(tmp_path):
         _release(second)
 
 
-def test_a_live_manager_from_before_the_lock_is_still_detected(tmp_path):
-    # It wrote its PID but holds no lock.  This test's own process stands in for it.
+def test_a_live_pid_without_the_lock_is_taken_over(tmp_path):
+    # A folder copied from another machine keeps that machine's PID, which here
+    # may be any live process, even an mlsweep one.  Only the lock counts.
+    # This test's own process (pytest, mlsweep in its command line) stands in.
     pid_file = tmp_path / "manager.pid"
     pid_file.write_text(f"{os.getpid()}\n")
-    assert f"manager already running with PID {os.getpid()}" in _refused(pid_file)
+    proc = _holder(pid_file)
+    try:
+        assert pid_file.read_text() == f"{proc.pid}\n"
+    finally:
+        _release(proc)
 
 
 def test_a_stale_or_garbled_pid_file_is_taken_over(tmp_path):

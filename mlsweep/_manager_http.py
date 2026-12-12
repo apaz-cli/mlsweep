@@ -2857,6 +2857,7 @@ def _enrich_worker(wr: WorkerRecord, state: ManagerState) -> dict[str, Any]:
         d["pending_gpus"] = wc.pending_gpus
         d["gpu_occupancy"] = state.occupancy(wc)
         d["gpu_stats"] = wc.gpu_stats
+        d["scratch_disk"] = wc.scratch_disk
         d["max_jobs_per_gpu"] = wc.max_jobs_per_gpu
     else:
         # devices holds every GPU the worker considered; the probe-excluded
@@ -2868,6 +2869,7 @@ def _enrich_worker(wr: WorkerRecord, state: ManagerState) -> dict[str, Any]:
         d["pending_gpus"] = []
         d["gpu_occupancy"] = {}
         d["gpu_stats"] = {}
+        d["scratch_disk"] = {}
         d["max_jobs_per_gpu"] = 1
     # Every GPU's runs, including GPUs out of the pool whose runs are finishing,
     # and the jobs pinned to start here next.

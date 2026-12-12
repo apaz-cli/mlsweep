@@ -90,7 +90,7 @@ from mlsweep._shared import (
 )
 from mlsweep._snapshot import ObjectStore, fetch_object, is_snapshot_id, materialize, parse_manifest
 from mlsweep._topology import _gpu_topology, probe_devices, visible_devices
-from mlsweep import _env
+from mlsweep import _env, _scratch
 
 # Taken at import, so a worker reports the code it runs, not what is on disk later.
 CODE_FINGERPRINT = code_fingerprint()
@@ -122,6 +122,8 @@ class RunState:
     log_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     # Open logger (IPC) connections of this run; its result waits for them to drain.
     ipc_conns: int = 0
+    # The cached env the run uses, kept from being pruned while it runs.
+    env_dir: str | None = None
 
 
 # ── Connection state ────────────────────────────────────────────────────────────
@@ -625,6 +627,11 @@ def _materialize_snapshot(msg: MsgRun, rs: RunState, workspace: str) -> None:
         fetch_object(cache, f"{base}/api/objects/{h}" + (f"?{query}" if query else ""), h)
 
     materialize(manifest, workspace, cache, fetch=fetch)
+    total = sum(f.size for f in manifest.files)
+    if total > _object_cache_limit():
+        _append_log(rs, f"[mlsweep] this snapshot's code ({total / 1e9:.1f} GB) is larger than the "
+                        f"worker's object cache (MLSWEEP_OBJECT_CACHE_GB); it is kept in full while "
+                        f"in use, so the cache exceeds its limit\n".encode())
     # The cache only grows by fetching, so a run that fetched nothing has nothing to trim.
     if missing:
         try:
@@ -723,16 +730,20 @@ def _default_env(rs: RunState, project_dir: str) -> str | None:
         _append_log(rs, b"[mlsweep] no .venv, pyproject.toml, requirements.txt or setup.py "
                         b"found; running with the worker's PATH\n")
         return None
-    return _env.ensure(
+    venv_dir = _env.ensure(
         spec, project_dir, rs.scratch_path,
         run=lambda cmd, cwd: _run_setup_proc(rs, cmd, cwd),
         log=lambda text: _append_log(rs, text.encode()),
     )
+    if spec.cache_key is not None:
+        rs.env_dir = venv_dir
+    return venv_dir
 
 
 def _finish_unstarted(msg: MsgRun, rs: RunState, exit_code: int) -> None:
     """Report a failed result for a run that never spawned its training processes."""
     _close_log(rs)
+    _remove_workspace(rs.scratch_path)
     _end_run(rs, MsgResult(run_id=msg.run_id, experiment=msg.experiment, attempt=rs.attempt,
                            success=False, elapsed=0.0, exit_code=exit_code))
 
@@ -1022,32 +1033,39 @@ def _run_thread(
     except Exception as exc:  # the result must still be sent
         print(f"[worker] ERROR draining metrics of {state.run_id}: {exc!r}", file=sys.stderr, flush=True)
 
-    # Free the workspace (large extracted artifact copy); keep logs and output
-    # artifacts.  Done while the run is still in flight, so a newer attempt
-    # never starts in a workspace that is about to be deleted.
-    workspace_dir = os.path.join(state.scratch_path, "workspace")
-    if os.path.isdir(workspace_dir):
-        try:
-            shutil.rmtree(workspace_dir)
-        except OSError:
-            pass
-
+    _remove_workspace(state.scratch_path)
     _end_run(state, result)
+
+
+def _remove_workspace(scratch_path: str) -> None:
+    """Free a finished run's workspace (its copy of the code, a per-run venv);
+    keep its log, metrics and artifacts for the manager to copy.
+
+    Done while the run is still in flight, so a newer attempt never starts in a
+    workspace that is about to be deleted.
+    """
+    for name in ("workspace", "venv"):
+        path = os.path.join(scratch_path, name)
+        if os.path.isdir(path) and not os.path.islink(path):
+            _scratch.remove_tree(path)
 
 
 def _handle_cleanup(msg: MsgCleanup, conn: ConnState) -> None:
     """Handle a cleanup request.
 
-    The controller sends ``final=True`` only after it has rsynced the run's
-    artifacts, logs, and metrics into the persistent output directory, so the
-    scratch directory is safe to delete at that point.  Mid-run syncs arrive
-    with ``final=False`` and must leave the scratch intact.
+    The controller sends ``final=True`` once it has rsynced the run's
+    artifacts, logs, and metrics into the persistent output directory, or once
+    it has given the run up (cancelled, requeued, deleted), so the scratch
+    directory is safe to delete at that point.  Mid-run syncs, and results
+    whose outputs could not be copied, arrive with ``final=False`` and leave
+    the scratch intact; ``_sweep_scratch`` removes it later.
 
     A cleanup naming an attempt applies to that attempt only.  It neither
     acknowledges another attempt's result nor deletes the directory of a newer
     attempt that is in flight.
     """
     key = (msg.experiment, msg.run_id)
+    trashed = None
     with _lock:
         # Any MsgCleanup for a run means the manager has processed its result.
         unacked = _unacked_results.get(key)
@@ -1059,14 +1077,19 @@ def _handle_cleanup(msg: MsgCleanup, conn: ConnState) -> None:
         # sync; its files are in the same directory.
         unacked = _unacked_results.get(key)
         newer_in_flight |= unacked is not None and not same_attempt(msg.attempt, unacked.attempt)
-    if msg.final and msg.experiment and not newer_in_flight:
-        _remove_run_dir(msg.experiment, msg.run_id)
+        # Moved aside under the lock, so a newer attempt arriving now starts in
+        # a fresh directory instead of one being deleted.
+        if msg.final and msg.experiment and not newer_in_flight:
+            trashed = _discard_run_dir_locked(msg.experiment, msg.run_id)
+    if trashed is not None:
+        _scratch.remove_tree(trashed)
+        _remove_empty_parents(msg.experiment, msg.run_id)
     if not conn.closed:
         conn.send_queue.put(encode(MsgCleaned(run_id=msg.run_id, experiment=msg.experiment)))
 
 
-def _remove_run_dir(experiment: str, run_id: str) -> None:
-    """Delete a run's scratch dir, and the parents a nested run_id made if now empty.
+def _run_dir_paths(experiment: str, run_id: str) -> tuple[str, str] | None:
+    """(experiment dir, run dir) in the scratch dir, or None for names that would leave it.
 
     Both names come from the message, so they are checked to stay inside the
     scratch dir.  A run_id with ``/`` (from sweep option values) is nested.
@@ -1075,10 +1098,26 @@ def _remove_run_dir(experiment: str, run_id: str) -> None:
         exp_dir = _resolve_safe_subpath(_scratch_dir, validate_experiment_dir(experiment))
         run_dir = _resolve_safe_subpath(exp_dir, validate_run_id(run_id))
     except ValueError:
+        return None
+    if run_dir == exp_dir:
+        return None
+    return exp_dir, run_dir
+
+
+def _discard_run_dir_locked(experiment: str, run_id: str) -> str | None:
+    """Move a run's scratch dir to the trash; returns where it went, to delete it from there."""
+    paths = _run_dir_paths(experiment, run_id)
+    if paths is None or not os.path.isdir(paths[1]):
+        return None
+    return _scratch.discard(_scratch_dir, paths[1])
+
+
+def _remove_empty_parents(experiment: str, run_id: str) -> None:
+    """Remove the parents a nested run_id made, now that they may be empty."""
+    paths = _run_dir_paths(experiment, run_id)
+    if paths is None:
         return
-    if run_dir == exp_dir or not os.path.isdir(run_dir):
-        return
-    shutil.rmtree(run_dir, ignore_errors=True)
+    exp_dir, run_dir = paths
     parent = os.path.dirname(run_dir)
     while parent != exp_dir and os.path.commonpath([parent, exp_dir]) == exp_dir:
         try:
@@ -1104,6 +1143,75 @@ def _signal_ranks(pids: list[int], sig: int) -> None:
 def _cancel_covers(cancel_attempt: int, attempt: int) -> bool:
     """Whether a cancel for *cancel_attempt* stops *attempt* (0 is unknown and matches)."""
     return not cancel_attempt or not attempt or attempt <= cancel_attempt
+
+
+# ── Reclaiming scratch space ─────────────────────────────────────────────────
+#
+# A run's scratch dir normally goes when the manager acknowledges its result
+# with final=True.  The sweep removes the rest, the dirs of runs this worker no
+# longer holds whose files are older than MLSWEEP_SCRATCH_TTL (outputs the
+# manager could not copy, runs of a worker that was killed or restarted).  It
+# also empties the trash, trims the object cache, removes dead workers'
+# .worker-<port> dirs and prunes cached envs unused for MLSWEEP_ENV_CACHE_TTL.
+# It runs at startup and then every _SWEEP_INTERVAL seconds.  A TTL of 0
+# turns its part off.
+
+_DEFAULT_SCRATCH_TTL = 7 * 86400.0
+_DEFAULT_ENV_CACHE_TTL = 30 * 86400.0
+_SWEEP_INTERVAL = 3600.0
+_INCOMING_TTL = 3600.0  # partial object downloads; a live one is written to continually
+
+
+def _sweep_scratch(scratch_ttl: float, env_ttl: float, env_root: str | None, now: float) -> None:
+    """Reclaim what no run of this worker uses any more (see above)."""
+    if scratch_ttl > 0:
+        def claim(key: RunKey, discard_it: Callable[[], object]) -> bool:
+            with _lock:
+                if key in _in_flight or key in _unacked_results or key in _deferred:
+                    return False
+                discard_it()
+                return True
+
+        for experiment, run_id in _scratch.sweep_runs(_scratch_dir, scratch_ttl, now=now, claim=claim):
+            print(f"[worker] removed the scratch dir of {experiment}/{run_id}, unused for "
+                  f"{scratch_ttl / 86400:g} days", file=sys.stderr, flush=True)
+
+        def busy(experiment: str) -> bool:
+            with _lock:
+                return any(k[0] == experiment for k in (*_in_flight, *_unacked_results, *_deferred))
+
+        _scratch.remove_empty_dirs(_scratch_dir, keep=busy)
+        for path in _scratch.unclaimed_worker_dirs(_scratch_dir, scratch_ttl, now=now):
+            print(f"[worker] removed {path}, left by a worker that is no longer running",
+                  file=sys.stderr, flush=True)
+    _scratch.empty_trash(_scratch_dir)
+
+    cache = _object_cache()
+    _scratch.remove_stale_files(str(cache.root), ".incoming-", _INCOMING_TTL, now=now)
+    try:
+        cache.trim(_object_cache_limit())
+    except OSError as exc:
+        print(f"[worker] object cache trim failed: {exc}", file=sys.stderr, flush=True)
+
+    if env_ttl > 0 and env_root is not None:
+        with _lock:
+            in_use = [rs.env_dir for rs in _in_flight.values() if rs.env_dir]
+        for env_dir in in_use:
+            _env.touch(env_dir)
+        for env_dir in _env.prune(env_root, env_ttl, now=now):
+            print(f"[worker] removed the cached env {env_dir}, unused for {env_ttl / 86400:g} days",
+                  file=sys.stderr, flush=True)
+
+
+def _sweep_thread() -> None:
+    scratch_ttl = _env_seconds("MLSWEEP_SCRATCH_TTL", _DEFAULT_SCRATCH_TTL)
+    env_ttl = _env_seconds("MLSWEEP_ENV_CACHE_TTL", _DEFAULT_ENV_CACHE_TTL)
+    while not _shutdown_event.is_set():
+        try:
+            _sweep_scratch(scratch_ttl, env_ttl, _env.cache_root(), time.time())
+        except Exception as exc:  # a failed sweep must not take the worker down
+            print(f"[worker] scratch sweep failed: {exc!r}", file=sys.stderr, flush=True)
+        _shutdown_event.wait(_SWEEP_INTERVAL)
 
 
 def _handle_cancel(msg: MsgCancel) -> None:
@@ -1532,9 +1640,14 @@ def _gpu_stats_thread() -> None:
         # Not filtered to --devices: the manager can add GPUs to a live worker
         # (PATCH /api/workers/{id}/devices) and the UI needs stats for them at
         # once.  The UI only renders the GPUs the manager assigned.
-        if not stats:
+        try:
+            usage = shutil.disk_usage(_scratch_dir)
+            disk = {"free": usage.free, "total": usage.total}
+        except OSError:
+            disk = {}
+        if not stats and not disk:
             continue
-        wire = encode(MsgGpuStats(stats=stats))
+        wire = encode(MsgGpuStats(stats=stats, scratch_disk=disk))
         for conn in _live_connections():
             if not conn.closed:
                 try:
@@ -1790,6 +1903,7 @@ def main() -> None:
             # Started before the accept loop, so the probes run while the manager connects.
             threading.Thread(target=_probe_thread, daemon=True).start()
         threading.Thread(target=_log_flush_thread, daemon=True).start()
+        threading.Thread(target=_sweep_thread, daemon=True, name="scratch-sweep").start()
 
         # Enter accept loop (blocks until _shutdown_event is set)
         _accept_loop(server_sock)

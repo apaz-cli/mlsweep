@@ -1108,8 +1108,10 @@ async def _handle_worker_hello(
                                     attempt=r.get("attempt", 0)))
         for r in msg.completed:
             if not current(r):
+                attempt = r.get("attempt", 0)
+                final = await _outputs_abandoned(db, r["experiment"], r["run_id"], attempt)
                 _send(wc, MsgCleanup(run_id=r["run_id"], experiment=r["experiment"],
-                                     attempt=r.get("attempt", 0), final=False))
+                                     attempt=attempt, final=final))
 
         lost: list[JobRecord] = []
         for key, job in expected.items():
@@ -1330,14 +1332,16 @@ async def _handle_result(
 
     A result for a run not in flight on *wc* (cancelled, requeued or deleted,
     before or during the sync), or for an earlier attempt of it, is only
-    acknowledged.  A copy of a result already being handled (re-sent in a
-    hello) is dropped; the first copy's handling acknowledges it.
+    acknowledged, with ``final`` set if its outputs were given up (see
+    ``_outputs_abandoned``).  A copy of a result already being handled (re-sent
+    in a hello) is dropped; the first copy's handling acknowledges it.
     """
     async with state.lock:
         run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
         if run is None:
+            final = await _outputs_abandoned(db, msg.experiment, msg.run_id, msg.attempt)
             _send(wc, MsgCleanup(run_id=msg.run_id, experiment=msg.experiment,
-                                 attempt=msg.attempt, final=False))
+                                 attempt=msg.attempt, final=final))
             return
         if wc.worker_id in run.results_pending:
             return
@@ -1377,7 +1381,8 @@ async def _handle_result(
 
         async with state.lock:
             if _find_run(state, wc, eid, rid, msg.attempt) is not run:
-                _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=synced))
+                final = synced or await _outputs_abandoned(db, eid, rid, run.attempt)
+                _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=final))
                 return
             # A run whose outputs could not be copied failed, however it exited.
             node_success = msg.success and synced
@@ -1398,7 +1403,8 @@ async def _handle_result(
                     success = False
                 if run.sync_failed and reason is None:
                     reason = (f"its outputs could not be copied from {', '.join(run.sync_failed)} "
-                              f"(they are still in the worker's scratch dir)")
+                              f"(they stay in the worker's scratch dir for MLSWEEP_SCRATCH_TTL, "
+                              f"7 days by default)")
                 def finished_event(job: JobRecord | None) -> RunEvent:
                     ended_as = status or (job.status if job is not None else ("done" if success else "failed"))
                     return RunEvent(
@@ -1440,6 +1446,18 @@ async def _handle_result(
         _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=synced))
     finally:
         run.results_pending.discard(wc.worker_id)
+
+
+async def _outputs_abandoned(db: aiosqlite.Connection, experiment: str, run_id: str, attempt: int) -> bool:
+    """Whether nothing will want the outputs of *attempt* of a run, reported by a
+    worker it is no longer in flight on.  That is so once the job was deleted,
+    cancelled, or dispatched again.  The worker may then delete them.
+
+    Otherwise it keeps them until its scratch sweep.  They may be a finished
+    attempt's outputs that could not be copied.
+    """
+    job = await get_job(db, run_id, experiment)
+    return job is None or not same_attempt(attempt, job.attempt) or job.status == "cancelled"
 
 
 def _node_subdir(nodes: Sequence[JobNodeRecord], worker_id: str) -> str | None:
@@ -1513,8 +1531,10 @@ async def _handle_gpu_health(
 async def _handle_gpu_stats(
     db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgGpuStats,
 ) -> None:
-    """Keep the latest GPU utilization for the UI."""
-    wc.gpu_stats = {s["gpu"]: s for s in msg.stats if "gpu" in s}
+    """Keep the latest GPU utilization and scratch disk space for the UI."""
+    if msg.stats:
+        wc.gpu_stats = {s["gpu"]: s for s in msg.stats if "gpu" in s}
+    wc.scratch_disk = msg.scratch_disk
 
 
 async def _handle_heartbeat(
@@ -1777,7 +1797,8 @@ async def end_runs_locked(
 
     For a stopped run whose result never came, or whose worker was lost.  The
     worker kills the process; its late result is only acknowledged, as for a
-    cancel, so its outputs are not synced.  The metrics already stored are kept
+    cancel, so its outputs are not synced (nor deleted, until the worker's
+    scratch sweep).  The metrics already stored are kept
     and packed.  ``stop_runs_locked`` is the graceful way.
     """
     for key in keys:

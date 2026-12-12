@@ -285,12 +285,12 @@ def _expect(name, mgr, eid, code, out, campaign):
         assert code == 0 and exp["campaign"] == "zeta"
 
 
-@pytest.mark.parametrize("how", ["flag", "env", "all", "all_underscore"])
-@pytest.mark.parametrize("name", sorted(_COMMANDS))
+# watch is tested with --campaign only: it runs in-process only, where its events
+# can be replayed, and the env and --all-campaigns cases of resolving are covered above.
+@pytest.mark.parametrize(("name", "how"), [
+    (name, how) for name in sorted(_COMMANDS) for how in ("flag", "env", "all", "all_underscore")
+    if name != "watch" or how == "flag"])
 def test_command_works_in_its_campaign(mgr, capsys, fake_ws, name, how):
-    if name == "watch" and how != "flag":
-        pytest.skip("watch runs in-process only, where its events can be replayed; "
-                    "the env and --all-campaigns cases of resolving are covered above")
     eid = seed(mgr, "alpha")
     argv = _argv(name, eid) + _base(mgr)
     campaign, env = "alpha", None

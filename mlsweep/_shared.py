@@ -258,7 +258,7 @@ def line_chunks(data: bytes) -> list[bytes]:
 # to reach it.  tests/test_worker_update.py checks this against what importing
 # the worker loads.  Edits to other modules (manager, notes, CLI) leave the
 # fingerprint alone, so they do not mark workers outdated.
-WORKER_MODULES = ("__init__.py", "_colors.py", "_env.py", "_shared.py", "_snapshot.py", "_topology.py",
+WORKER_MODULES = ("__init__.py", "_colors.py", "_env.py", "_scratch.py", "_shared.py", "_snapshot.py", "_topology.py",
                   "logger.py", "worker.py")
 
 
@@ -499,6 +499,9 @@ class MsgGpuStats:
     stats: list[dict[str, Any]] = field(default_factory=list)
     # Each entry: {"gpu": int, "util_pct": int, "mem_used_mb": int, "mem_total_mb": int,
     # "name": str}.  Older workers send no "name".
+    # The filesystem of the worker's scratch dir: {"free": bytes, "total": bytes}.
+    # Older workers send none.
+    scratch_disk: dict[str, int] = field(default_factory=dict)
     t: str = "gpu_stats"
 
 

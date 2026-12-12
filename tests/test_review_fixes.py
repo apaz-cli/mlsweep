@@ -64,7 +64,6 @@ from mlsweep._shared import (
 )
 from mlsweep._snapshot import parse_manifest
 from mlsweep._sweep import generate_variations, sweep_info, validate_options
-from mlsweep.manager import _is_manager_pid
 
 from test_worker_cleanup import _recv, worker  # noqa: F401  (pytest fixture)
 
@@ -268,16 +267,6 @@ def test_the_worker_launch_script_survives_a_quote_in_a_path(tmp_path):
     proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
     assert proc.returncode == 1 and "not found" in proc.stderr
     assert not marker.exists()
-
-
-def test_a_reused_pid_of_another_program_is_not_a_manager(tmp_path):
-    sleeper = subprocess.Popen(["sleep", "30"])
-    try:
-        assert not _is_manager_pid(str(sleeper.pid))
-    finally:
-        sleeper.kill()
-        sleeper.wait()
-    assert not _is_manager_pid(str(sleeper.pid))  # and a dead one is not either
 
 
 # ── Manager state ────────────────────────────────────────────────────────────

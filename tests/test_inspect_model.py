@@ -57,6 +57,9 @@ def test_training_checkpoint_keeps_its_scalars(tmp_path):
     assert t["rng.1"]["kind"] == "ndarray" and t["rng.1"]["dtype"] == "uint32"
 
 
+# TorchScript files are still a format people have on disk, and making one
+# needs torch.jit.script, which torch now warns is deprecated.
+@pytest.mark.filterwarnings("ignore:`torch.jit.script` is deprecated:DeprecationWarning")
 def test_whole_module_legacy_and_torchscript(tmp_path):
     m = _model()
     torch.save(m, tmp_path / "full.pth")

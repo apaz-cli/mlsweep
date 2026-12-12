@@ -22,6 +22,10 @@ import pytest
 os.environ["MLSWEEP_CONFIG"] = os.path.join(os.devnull, "no-client-config.toml")
 os.environ.pop("MLSWEEP_CONTEXT", None)
 os.environ.pop("MLSWEEP_CAMPAIGN", None)
+# Test workers must not prune the developer's env cache or sweep a scratch dir
+# they share with a real worker.  The sweep's own tests turn it back on.
+os.environ["MLSWEEP_SCRATCH_TTL"] = "0"
+os.environ["MLSWEEP_ENV_CACHE_TTL"] = "0"
 
 
 # ---------------------------------------------------------------------------

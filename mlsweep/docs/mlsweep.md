@@ -559,6 +559,17 @@ GPU or puts it back. Click tiles to select several, then drain, remove or return
 together. Drag a run onto another GPU, on any worker, to restart it there. The run's menu
 has its pages, Requeue anywhere and Cancel.
 
+A worker keeps each run's log, metrics and artifacts in its scratch directory
+(`/tmp/mlsweep` unless set otherwise) until the manager has copied them, and then deletes
+them. Outputs of runs that were cancelled, deleted or dispatched again go too. A failed copy
+is different. The job fails with a reason that says so, and the worker keeps the outputs for
+you to fetch by hand. The worker also sweeps its scratch directory at startup and once an
+hour. It removes the run directories it no longer holds that nothing has written to for 7
+days (`MLSWEEP_SCRATCH_TTL` on the worker, in seconds, 0 to keep them), the directories of
+workers that have stopped, and cached envs no run has used for 30 days
+(`MLSWEEP_ENV_CACHE_TTL`), and it trims the code object cache. The System page shows each
+worker's free scratch space, with a warning when it runs low.
+
 `pack` fills busy GPUs first, keeping whole GPUs and machines free for big jobs. `spread`
 puts each job on the least busy GPU. `mlsweep rename EXP --experiment-name NAME` renames an
 experiment; its ID never changes. `--description TEXT` sets its description (the

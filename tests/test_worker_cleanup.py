@@ -90,6 +90,19 @@ def test_cleanup_final_deletes_scratch(worker):
     run_dir = _make_run_dir(scratch, "exp_1", "run_1")
     _cleanup(sock, "exp_1", "run_1", final=True)
     assert not os.path.exists(run_dir)
+    assert os.listdir(os.path.join(scratch, ".trash")) == []  # moved there, then deleted
+
+
+def test_a_failed_setup_frees_the_runs_workspace(worker):
+    scratch, sock = worker
+    sock.sendall(encode(MsgRun(
+        command=["true"], run_id="bad_setup", experiment="e",
+        files={"big.txt": "x" * 1000}, setup_command=["sh", "-c", "exit 3"])))
+    result, _ = _result_and_log(sock, "bad_setup")
+    assert not result.success
+    run_dir = os.path.join(scratch, "e", "bad_setup")
+    assert not os.path.exists(os.path.join(run_dir, "workspace"))
+    assert os.path.exists(os.path.join(run_dir, "training.log"))  # kept for the manager
 
 
 def test_cleanup_midrun_keeps_scratch(worker):

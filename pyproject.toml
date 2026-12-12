@@ -61,6 +61,9 @@ markers = [
     "gpu: tests that require GPU hardware",
     "xdist_group(name): run on the same xdist worker as the rest of the group",
 ]
+# mlsweep._bayes turns this off when it is imported, but pytest undoes filters
+# added during a test, and that is when the module is first imported.
+filterwarnings = ["ignore::optuna.exceptions.ExperimentalWarning"]
 
 # `pytest -n 16 --cov` measures the managers, workers and CLIs the tests start
 # as well: "subprocess" makes every Python child process record its own data.

@@ -16,6 +16,7 @@ wandb/**
 **/.pytest_cache/**
 **/mlsweep_downloads/**
 
+workers.toml
 
 # pytest --cov
 .coverage

@@ -130,32 +130,12 @@ def _resolve_notes_dir(arg: str, mlsweep_dir: Path) -> Path | None:
 _pid_lock_fd: int | None = None
 
 
-def _is_manager_pid(pid: str, proc: Path = Path("/proc")) -> bool:
-    """Whether *pid* is a live process that may be an mlsweep manager.
-
-    A manager that crashed leaves its PID in the file, and the OS can hand
-    that PID to an unrelated process.  Where ``/proc`` shows the command
-    line, only one that mentions mlsweep counts.
-    """
-    try:
-        os.kill(int(pid), 0)  # signal 0 just checks existence
-    except PermissionError:
-        pass  # alive, someone else's
-    except (OSError, ValueError, OverflowError):  # gone, or not a PID
-        return False
-    try:
-        cmdline = (proc / str(int(pid)) / "cmdline").read_bytes()
-    except OSError:
-        return True  # no /proc to tell: assume it is one, as before
-    return b"mlsweep" in cmdline
-
-
 def _check_pid_file(pid_file: Path) -> None:
     """Ensure only one manager is running.  Exit if another is alive.
 
-    The existence check and the write used to be separate, so two managers
-    starting at once could both pass and write the file.  The lock is taken on
-    the file itself, before it is read or truncated.
+    The lock on the file is the whole check.  A PID left in the file by a
+    manager that is gone, or by a copy of this folder made on another machine,
+    is simply overwritten.
     """
     global _pid_lock_fd
     pid_file.parent.mkdir(parents=True, exist_ok=True)
@@ -178,15 +158,6 @@ def _check_pid_file(pid_file: Path) -> None:
     except OSError:
         os.close(fd)
         raise
-    # A manager from before this lock existed may still be alive without it.
-    try:
-        old = os.pread(fd, 64, 0).decode(errors="replace").strip()
-    except OSError:
-        old = ""
-    if old and old != str(os.getpid()) and _is_manager_pid(old):
-        os.close(fd)
-        print(f"Error: manager already running with PID {old}", file=sys.stderr)
-        sys.exit(1)
     os.ftruncate(fd, 0)
     os.pwrite(fd, f"{os.getpid()}\n".encode(), 0)
     _pid_lock_fd = fd

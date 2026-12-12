@@ -327,6 +327,18 @@ function allGpusOf(w) {
   return [...ids].sort((a, b) => a - b);
 }
 
+// The worker's scratch filesystem: " · 120.00 GB free of 1800.00 GB", or "" if unknown.
+function scratchSpace(disk) {
+  if (!disk || disk.total == null) return "";
+  return ` · ${escHtml(fmtSize(disk.free))} free of ${escHtml(fmtSize(disk.total))}`;
+}
+
+// Under 5% or 5 GB free.
+function scratchLow(disk) {
+  if (!disk || disk.total == null) return false;
+  return disk.free < 0.05 * disk.total || disk.free < 5 * 1073741824;
+}
+
 function jobOf(expId, runId) {
   return inFlight.find(j => j.experiment_id === expId && j.run_id === runId);
 }
@@ -496,6 +508,7 @@ function renderWorkers(workers) {
       ${w.last_error ? `<div class="worker-error">${escHtml(w.last_error)}</div>` : ""}
       ${w.paused ? `<div class="worker-warning">Scheduling is paused on this worker. No new jobs start here until you unpause; running jobs carry on.</div>` : ""}
       ${w.outdated && isLive ? `<div class="worker-warning">Runs older mlsweep code than the manager.</div>` : ""}
+      ${isLive && scratchLow(w.scratch_disk) ? `<div class="worker-warning">The scratch disk is nearly full: ${escHtml(fmtSize(w.scratch_disk.free))} free. Runs that write there may fail.</div>` : ""}
       ${gpus.length ? `<div class="gpu-grid">${gpus.map(g => gpuTile(w, g)).join("")}</div>` : `<div class="no-data">No GPUs reported.</div>`}
       ${isLive ? selectionBar(w) : ""}
       <div class="worker-actions">
@@ -504,7 +517,7 @@ function renderWorkers(workers) {
           ${w.venv        ? `<div><span>venv</span> ${escHtml(w.venv)}</div>` : ""}
           ${w.ssh_key     ? `<div><span>key</span> ${escHtml(w.ssh_key)}</div>` : ""}
           ${w.tunnel      ? `<div><span>via</span> SSH tunnel</div>` : ""}
-          ${w.scratch_dir ? `<div><span>scratch</span> ${escHtml(w.scratch_dir)}</div>` : ""}
+          ${w.scratch_dir ? `<div><span>scratch</span> ${escHtml(w.scratch_dir)}${scratchSpace(w.scratch_disk)}</div>` : ""}
         </div>
         <span class="worker-actions-buttons">
           <span class="worker-last-seen">${w.last_seen ? relTime(w.last_seen) : ""}</span>

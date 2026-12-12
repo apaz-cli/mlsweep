@@ -61,6 +61,63 @@ def cache_root() -> str:
     return os.path.join(base, "mlsweep", "envs")
 
 
+def touch(venv_dir: str) -> None:
+    """Mark a cached env as used now, so ``prune`` keeps it."""
+    try:
+        os.utime(os.path.join(venv_dir, MARKER))
+    except OSError:
+        pass
+
+
+def prune(root: str, max_age: float, *, now: float) -> list[str]:
+    """Delete the cached envs in *root* unused for *max_age* seconds, and builds
+    that died part-way.  Returns the envs deleted.
+
+    An env's last use is its marker's mtime, which ``ensure`` and ``touch``
+    update.  Each env is checked under its build lock, so one being built or
+    picked up by a run meanwhile is left alone.  Envs that runs still use are
+    the caller's to ``touch`` first.
+    """
+    removed: list[str] = []
+    try:
+        names = sorted(os.listdir(root))
+    except OSError:
+        return removed
+    for name in names:
+        venv_dir = os.path.join(root, name)
+        if name.endswith(".lock") or name.startswith(".") or not os.path.isdir(venv_dir):
+            continue
+        try:
+            lock = open(venv_dir + ".lock", "a")
+        except OSError:
+            continue
+        with lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            try:
+                used = os.stat(os.path.join(venv_dir, MARKER)).st_mtime
+            except OSError:
+                used = None  # no marker, so a build that died, which ensure() would redo
+            if used is not None and now - used < max_age:
+                continue
+            # Moved aside under the lock, deleted after it, so a run waiting
+            # for the lock builds a fresh env instead of using a half-deleted one.
+            doomed = os.path.join(root, f".pruned-{name}-{os.getpid()}")
+            try:
+                os.rename(venv_dir, doomed)
+            except OSError:
+                continue
+        shutil.rmtree(doomed, ignore_errors=True)
+        removed.append(venv_dir)
+    # Left by a prune that was killed while deleting.
+    for name in names:
+        if name.startswith(".pruned-"):
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+    return removed
+
+
 def _key(source: str, deps: object) -> str:
     """Hash of everything that makes a cached env valid on this machine."""
     blob = json.dumps({

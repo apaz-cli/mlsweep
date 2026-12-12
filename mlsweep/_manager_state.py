@@ -164,6 +164,7 @@ class WorkerConn:
     pending_gpus: list[int] = field(default_factory=list)  # probe not finished yet
     topo: dict[str, int] = field(default_factory=dict)
     gpu_stats: dict[int, dict[str, Any]] = field(default_factory=dict)
+    scratch_disk: dict[str, int] = field(default_factory=dict)  # {"free", "total"} in bytes
     max_jobs_per_gpu: int = 1
     send_queue: asyncio.Queue[bytes | None] = field(default_factory=asyncio.Queue)
     status: str = "connecting"  # connecting → connected ⇄ reconnecting → dead

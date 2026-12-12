@@ -480,10 +480,6 @@ function showHiddenRuns() {
   buildActiveChart();
 }
 
-function runLink(page, hash) {
-  return MLCampaign.href(pageHref(`${page}.html`, { experiment: DATA.experiment, run: hash }));
-}
-
 function renderRunBar() {
   const r = selectedRun && activeTab === "curves" && DATA ? DATA.runs.find(x => x.hash === selectedRun) : null;
   document.getElementById("exp-bar").hidden = !!r;
