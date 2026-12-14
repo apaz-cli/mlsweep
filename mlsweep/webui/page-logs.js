@@ -9,8 +9,7 @@ function parseJSON(s, fallback) {
 
 
 
-MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
+MLChrome.sidebar(document.getElementById("sidebar"));
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 const expSelect    = document.getElementById("exp-select");
@@ -365,6 +364,7 @@ async function selectExperiment(expId) {
   pendingLogEvents = [];
 
   currentExpId = expId;
+  MLCampaign.setExperiment(expId);
   currentRunId = null;
   delete logOutput.dataset.run;
   jobsData     = [];
@@ -456,6 +456,7 @@ function clearExperiment() {
   wsExpId = null;
   if (ws) { ws.close(); ws = null; }
   currentExpId = null;
+  MLCampaign.setExperiment(null);
   currentRunId = null;
   delete logOutput.dataset.run;
   historyLoading = false;
@@ -485,18 +486,26 @@ async function showCampaign(prefer) {
 // Returns true when the shown experiment changed (see showCampaign).
 async function loadExperiments() {
   const seq = ++expsSeq;
+  const urlExp = firstLoad ? params.get("experiment") : null;
+  // On the first load, the list the last page fetched fills the sidebar now.
+  const cached = firstLoad && MLCampaign.cachedExperiments(urlExp);
+  firstLoad = false;
+  if (cached) {
+    allExps = cached;
+    MLCampaign.follow(allExps, urlExp);
+    showCampaign(urlExp);
+  }
   try {
     const r = await apiFetch("/api/experiments");
     if (!r.ok) { if (seq === expsSeq) setConnStatus("disconnected"); return false; }
     const data = await r.json();
     if (seq !== expsSeq) return false;   // a newer list was fetched meanwhile
     allExps = data;
+    MLCampaign.storeExperiments(data);
     setConnStatus("connected");
 
-    const urlExp = firstLoad ? params.get("experiment") : null;
-    firstLoad = false;
     MLCampaign.follow(allExps, urlExp);
-    return await showCampaign(urlExp);
+    return await showCampaign(cached ? null : urlExp);
   } catch {
     if (seq === expsSeq) setConnStatus("disconnected");
     return false;
@@ -512,7 +521,7 @@ refreshBtn.addEventListener("click", async () => {
 ["all", "done", "failed"].forEach(f => {
   document.getElementById(`filter-${f}`).addEventListener("click", () => {
     jobFilter = f;
-    document.querySelectorAll(".quick-btn").forEach(b => b.classList.toggle("active", b.id === `filter-${f}`));
+    document.querySelectorAll("#sidebar .chip").forEach(b => b.classList.toggle("active", b.id === `filter-${f}`));
     renderJobList();
   });
 });

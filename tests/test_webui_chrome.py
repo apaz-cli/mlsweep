@@ -154,7 +154,7 @@ def test_a_long_experiment_name_keeps_the_sidebar_buttons_inside(browser, mgr, p
     assert rights == [True, True, True]
 
 
-@pytest.mark.parametrize("page_name", ["experiments", "results", "system"])
+@pytest.mark.parametrize("page_name", ["experiments", "system"])
 def test_a_booting_page_shows_itself_once_its_first_data_is_in(browser, mgr, page_name) -> None:  # type: ignore[no-untyped-def]
     """The page calls MLChrome.ready() itself; the 1.5 s fallback is only for slow loads."""
     browser.goto(static_url(mgr, f"{page_name}.html"))
@@ -199,3 +199,30 @@ def test_a_status_badge_shares_its_middle_with_the_text_beside_it(browser, mgr) 
     # Flex rows center exactly; in running text, vertical-align: middle centers on
     # the font's x-height, which is close to but not exactly the glyphs' middle.
     assert offsets[0] <= 0.5 and offsets[1] <= 0.5 and offsets[2] <= 2, offsets
+
+
+@pytest.mark.parametrize("page_name", ["results", "logs", "files", "code", "traces"])
+def test_the_sidebar_starts_at_its_saved_size(mgr, page_name) -> None:  # type: ignore[no-untyped-def]
+    """The saved width and collapsed state apply before the page script runs, so it never jumps."""
+    b = Browser(CHROME)
+    try:
+        b.call("Emulation.setDeviceMetricsOverride", width=1400, height=800, deviceScaleFactor=1, mobile=False)
+        b.call("Page.enable")
+        # The sidebar's width the moment it is parsed.
+        b.call("Page.addScriptToEvaluateOnNewDocument", source="""new MutationObserver((m, o) => {
+          const s = document.getElementById('sidebar');
+          if (s) { window.firstWidth = Math.round(s.getBoundingClientRect().width); o.disconnect(); }
+        }).observe(document, { childList: true, subtree: true });""")
+        url = static_url(mgr, f"{page_name}.html")
+        for saved, want in ((f"localStorage.removeItem('mlsweep_sidebar_collapsed_{page_name}')", 400),
+                            (f"localStorage.setItem('mlsweep_sidebar_collapsed_{page_name}', 'true')", 34)):
+            b.goto(url)
+            b.eval(f"localStorage.setItem('mlsweep_sidebar_width', '400'); {saved}")
+            b.goto(url)
+            b.wait_for("typeof window.firstWidth === 'number'")
+            assert b.eval("window.firstWidth") == want
+            b.wait_for("!!document.querySelector('#sidebar .side-toggle')")
+            assert b.eval("Math.round(document.getElementById('sidebar').getBoundingClientRect().width)") == want
+        b.eval(f"localStorage.removeItem('mlsweep_sidebar_width'); localStorage.removeItem('mlsweep_sidebar_collapsed_{page_name}')")
+    finally:
+        b.close()

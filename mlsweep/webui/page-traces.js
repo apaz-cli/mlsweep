@@ -4,8 +4,7 @@
 
 const params = new URLSearchParams(location.search);
 
-MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 200, max: 520 });
+MLChrome.sidebar(document.getElementById("sidebar"));
 
 // ── DOM refs ──────────────────────────────────────────────────────────────────
 const searchEl = document.getElementById("search");

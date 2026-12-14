@@ -16,7 +16,7 @@ All three are reachable through one command: `mlsweep manager` / `mlsweep run` /
 
 The manager starts mlsweep on remote workers over SSH. A worker host needs Python 3.10 or newer and nothing else, because the worker uses the standard library only. One ssh command sends the manager's worker code (a zip of its Python files, about 500 KB) on stdin. The host unpacks it into `$TMPDIR/mlsweep-worker-<uid>/<version>-<hash>/` (`/tmp` when `TMPDIR` is unset) unless it already has that copy, and runs the worker from it with its `python3`. Nothing is pip-installed and no venv is made. Copies no worker has used for a day are deleted.
 
-When the worker code on the manager's disk changes (a new release, or an edit in a source checkout), each connected worker switches to it in place and its runs carry on. The manager sends the new code over the worker's connection. The worker unpacks it and checks that it starts. The manager then stops placing runs on that worker, which waits for runs still setting up and replaces its own code with `exec`. The process stays the same, so the training processes stay its children, and their output pipes, their loggers' sockets and the worker's port carry over. A switch takes about a second. No run is requeued, and no log line or metric is lost. If the new code cannot take over, it hands back to the old code, and the System page shows why. The manager switches workers by itself once the code on disk has stayed the same for 10 seconds (`MLSWEEP_UPDATE_SETTLE`). `mlsweep workers auto-update off`, or the System page's Auto-update toggle, turns that off. `mlsweep workers update W` (or `--all`) then updates by hand.
+When the worker code on the manager's disk changes (a new release, or an edit in a source checkout), each connected worker switches to it in place and its runs carry on. The manager sends the new code over the worker's connection. The worker unpacks it and checks that it starts. The manager then stops placing runs on that worker, which waits for runs still setting up and replaces its own code with `exec`. The process stays the same, so the training processes stay its children, and their output pipes, their loggers' sockets and the worker's port carry over. A switch takes about a second. No run is requeued, and no log line or metric is lost. If the new code cannot take over, it hands back to the old code, and the System page shows why. The manager switches workers by itself once the code on disk has stayed the same for 10 seconds (`MLSWEEP_UPDATE_SETTLE`). `mlsweep workers auto-update off` turns that off. `mlsweep workers update W` (or `--all`) then updates by hand.
 
 A worker started by older mlsweep code cannot switch. Updating it means restarting it, which would requeue its runs, so the manager restarts one only while it is idle. `mlsweep workers update W` makes such a worker drain. It takes no new runs and restarts with the new code once its runs end. `--now` restarts it at once and requeues its runs without spending a retry. The System page flags these workers, and a worker on a fixed port that the manager refused for speaking an older protocol.
 
@@ -89,8 +89,6 @@ exits 1 without one. `--all-campaigns` (or `--all_campaigns`) covers every campa
 - `ls` and `status` list only the current campaign's experiments.
 - Commands given an experiment ID from a different campaign exit 1 and print
   the campaign it is in, so the fix is to add `--campaign <that one>`.
-- The dashboard has a campaign selector at the top of the Experiments page and
-  above the experiment selector on the Results, Logs and Artifacts pages.
 
 Campaigns change neither scheduling nor where results are written.
 
@@ -206,7 +204,7 @@ For subdim branches and fixed dims, `flags` is a string (single token) or list o
 
 Subdim segments are dotted onto their parent: `sweep_optmuon.lrs0.1_bs32`. `"name": None` omits a dim. Boolean values abbreviate to `T`/`F`.
 
-A run can also carry a display name. Set it with `mlsweep rename` or the Rename button on the dashboard's Experiments and Logs pages, and remove it with `--clear` or by saving an empty name. The name shows next to the run ID in `ls`, `best`, and every dashboard page. It never replaces the run ID. Directories, `logs`, `cancel` and the API keep using the ID. Run IDs repeat across experiments of the same sweep, so a rename applies to one experiment only. Over HTTP it is `PUT /api/jobs/RUN_ID/label` with `{"experiment_id": ..., "label": NAME}`, where a null or blank label clears it.
+A run can also carry a display name. Set it with `mlsweep rename`, and remove it with `--clear`. The name shows next to the run ID in `ls`, `best`, and every dashboard page. It never replaces the run ID. Directories, `logs`, `cancel` and the API keep using the ID. Run IDs repeat across experiments of the same sweep, so a rename applies to one experiment only. Over HTTP it is `PUT /api/jobs/RUN_ID/label` with `{"experiment_id": ..., "label": NAME}`, where a null or blank label clears it.
 
 ## Skipping: singular and monotonic
 
@@ -421,8 +419,7 @@ passes, for example after a reset, the GPU goes back into scheduling on its own.
 Each excluded GPU carries a reason. It is either the failing CUDA call and error
 (`cuInit failed: CUDA_ERROR_SYSTEM_NOT_READY (802)`) or `CUDA probe timed out
 after 60s`. The worker and manager logs print it. `mlsweep status` shows
-`unhealthy=[...]` and the reasons under the worker's line. The System page shows
-the reason as a tooltip on the GPU tile. `/api/workers` returns `unhealthy_gpus`
+`unhealthy=[...]` and the reasons under the worker's line. `/api/workers` returns `unhealthy_gpus`
 and `unhealthy_reasons`.
 
 A timeout does not mean the GPU is broken. The driver creates contexts one at a
@@ -468,38 +465,13 @@ with the `X-Mlsweep-Client` header (`cli` or `dashboard`).
 
 `gc` finds files of deleted experiments and runs, database rows of deleted runs, code
 snapshots no run uses, and stored files that no remaining snapshot lists. Anything used in
-the last hour is left alone, in case it's about to be used again. The System page's Storage
-cleanup does the same.
+the last hour is left alone, in case it's about to be used again.
 
-Each row on the Experiments page has `View ▾` (Results, Logs, Artifacts, Code, Notes, Export)
-and `Manage` (Rename, Move to campaign, Delete). A run's row has the same two: `View ▾`
-for its Artifacts and Logs, `Manage` for Rename, Cancel or Retry, Move and Delete. The
-page has
-Pause, Unpause, Stop, Retry failed, Cancel active and Delete failed above an expanded
-experiment's runs. Right-click a row for both menus in one, with Copy ID added. The Code
-entry counts the files in the code: the experiment's latest version, or the run's own.
-
-Right-click works the same way across the dashboard. On the System page it covers a worker,
-one GPU (drain, remove or return it), a run chip and an in-flight run. Logs and Artifacts
-have it on their run lists, Artifacts also on files and compare cards, Traces on traces and
-events, and Export on uploads and their runs. Anywhere else a run or an experiment is named,
-right-click it for the same pages as its `View ▾` menu on the Experiments page, in the same
-order and with the same counts, and for copying its ID. That covers the experiment name, the highlighted run and
-each curve on Results, the run in the Logs, Artifacts and Code headers, a trace's linked
-experiments, and the experiments and evidence links in notes. On a link, a field or
-selected text you get the browser's own menu instead. A link that names a run or an
-experiment is the exception, and its menu starts with Open link in a new tab.
-
-The Artifacts page previews images, PDFs, video, audio and text files. CSV and TSV files
-show as a table you can sort by clicking a column heading. A file whose name says nothing,
-such as a `.out` log, shows as text if its contents are text. A large text file shows its
-first 4 MB, or its first 256 KB in a Compare card. For model and array files (safetensors,
-PyTorch `.pt`/`.pth`/`.ckpt`/`.bin`, TorchScript, pickle, NumPy `.npy`/`.npz`, GGUF and
-ONNX) it shows the tensor names, dtypes and shapes grouped by module, along with any
-metadata. For a checkpoint it also shows the values around the weights, such as the epoch
-and the optimizer settings. The manager reads only headers and pickle structure. It never
-imports torch, and a pickle's code is never run. Compare shows the same summary for each
-run, so you can see a checkpoint's epoch or step across runs.
+The Artifacts page summarizes model and array files (safetensors, PyTorch
+`.pt`/`.pth`/`.ckpt`/`.bin`, TorchScript, pickle, NumPy `.npy`/`.npz`, GGUF and ONNX):
+tensor names, dtypes and shapes, metadata, and a checkpoint's other values such as its
+epoch. The manager reads only headers and pickle structure. It never imports torch, and a
+pickle's code is never run.
 
 ## Exporting
 
@@ -538,8 +510,7 @@ those taken out by hand. Those stay out across reconnects and manager restarts u
 `workers rm` disconnects a worker and takes it out of the pool, in any state, including one
 that never started. Its runs are requeued without spending a retry. The worker stops its own
 copies of them (SIGTERM, then SIGKILL after two minutes, or `MLSWEEP_WORKER_SHUTDOWN_GRACE`
-seconds) and exits. A manager restart does not relaunch it. It stays in the list of known workers, so `workers add` or the System
-page's Connect dialog can bring it back. `workers forget` also drops it from that list.
+seconds) and exits. A manager restart does not relaunch it. It stays in the list of known workers, so `workers add` can bring it back. `workers forget` also drops it from that list.
 
 `mlsweep scheduler --pause` stops the scheduler from starting new jobs anywhere, and
 `--pause WORKER` stops it on one worker. Use it to place runs by hand without the scheduler
@@ -548,9 +519,7 @@ filling the GPUs first. Runs already going keep running. A run pinned with
 pause. `--unpause WORKER` lifts one worker's pause. If the whole cluster is paused, it
 pauses every other known worker by name instead, so only WORKER starts jobs. A worker added
 after that is not paused. `--unpause` on its own lifts every pause, the cluster's and each
-worker's. Pauses are saved across manager restarts. On the System
-page, the Pause scheduling button pauses every worker, and a worker's ⋯ menu pauses that
-worker alone.
+worker's. Pauses are saved across manager restarts.
 
 `workers add` waits up to `--wait` seconds (default 300) for the worker to connect, then prints
 its GPUs, or the reason it didn't connect and exits 1. `--tunnel` is the SSH connection
@@ -569,11 +538,6 @@ run starts over, unless the script resumes from a checkpoint in `MLSWEEP_RUN_DIR
 they are at their jobs-per-GPU limit. A pin that has not been used after ten minutes is
 dropped. Multi-node runs can be requeued but not pinned.
 
-On the System page each GPU is a tile with its runs on it. The switch on a tile drains the
-GPU or puts it back. Click tiles to select several, then drain, remove or return them
-together. Drag a run onto another GPU, on any worker, to restart it there. The run's menu
-has its pages, Requeue anywhere and Cancel.
-
 A worker keeps each run's log, metrics and artifacts in its scratch directory
 (`/tmp/mlsweep` unless set otherwise) until the manager has recorded the run's result and its
 final push of them is committed, and then deletes them. Outputs of runs that were cancelled,
@@ -583,8 +547,7 @@ the outputs for you to fetch by hand, and the run's outputs are marked failed (s
 hour. It removes the run directories it no longer holds that nothing has written to for 7
 days (`MLSWEEP_SCRATCH_TTL` on the worker, in seconds, 0 to keep them), the directories of
 workers that have stopped, and cached envs no run has used for 30 days
-(`MLSWEEP_ENV_CACHE_TTL`), and it trims the code object cache. The System page shows each
-worker's free scratch space, with a warning when it runs low.
+(`MLSWEEP_ENV_CACHE_TTL`), and it trims the code object cache.
 
 `pack` gives each job an idle GPU on the busiest machine, keeping whole machines free for
 big jobs. `spread` puts each job on the least busy GPU of the least busy machine. `mlsweep rename EXP --experiment-name NAME` renames an
@@ -678,20 +641,7 @@ experiments, newest first, each as its latest code. A file several of them share
 once, and its hits name the newest experiment and count the others. Binary files and files
 over 2 MB are skipped.
 
-The dashboard's Code tab shows the same. Pick an experiment to see its latest code, with
-the file tree in the sidebar, files with line numbers, and where it came from. A run's own
-code opens from its `View ▾` or right-click menu on any page, and the header then has a link
-back to the experiment's latest code.
-Model and array files (`.pt`, `.safetensors`, `.npy` and the like) get the same summary of
-tensors and shapes as on Artifacts, and images are shown. The Wrap box beside a file's path
-folds long lines.
-Details shows everything recorded at submit, the uncommitted diff included. The version
-menu picks any version of the experiment's code. Compare picks another version, a run that
-used other code, or any experiment from a list you can search, then marks the tree and
-shows each changed file's diff. Right-click a file, a folder, a line number or the header's run or
-experiment for the rest: comparing a file with the previous version, links for a note, and downloads. The
-download button gives the whole snapshot as a zip. Results, Logs and Artifacts, a run's
-details and `View ▾` menu on the Experiments page, and the search palette link to it. Notes can link to a file and lines there, and show code or a diff inline.
+Notes can link to a file and lines of a snapshot, and show code or a diff inline.
 See "Code links" in `mlsweep docs notes`.
 
 Where an experiment ID is accepted, a snapshot ID works too, or a unique prefix of one with

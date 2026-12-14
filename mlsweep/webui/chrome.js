@@ -259,6 +259,23 @@ const MLChrome = (() => {
   const prefersDark = () => MLPrefs.get("theme") !== "light";
   showTheme(prefersDark());   // now, in <head>, so a light page never flashes dark
 
+  // The left sidebar's saved width and collapsed state, also now: the page
+  // scripts that wire up the sidebar (sidebar() below) run after the first
+  // paint, which would otherwise show it at its default size and then jump.
+  // common.css sizes #sidebar from --sidebar-w and folds it on .side-collapsed.
+  const SIDEBAR = { name: "sidebar_width", min: 180, max: 520 };
+  const sidebarCollapsedName = page => `sidebar_collapsed_${page}`;
+  const setSidebarWidth = w => {
+    if (w == null) root.style.removeProperty("--sidebar-w");
+    else root.style.setProperty("--sidebar-w", `${w}px`);
+  };
+  {
+    const w = MLPrefs.get(SIDEBAR.name);
+    if (typeof w === "number") setSidebarWidth(Math.max(SIDEBAR.min, Math.min(SIDEBAR.max, w)));
+    const page = location.pathname.split("/").pop().replace(/\.html$/, "");
+    if (page && MLPrefs.get(sidebarCollapsedName(page), false)) root.classList.add("side-collapsed");
+  }
+
   function make(tag, props) { return Object.assign(document.createElement(tag), props); }
 
   function connIndicator() {
@@ -301,11 +318,12 @@ const MLChrome = (() => {
   // Lets *sidebar* fold to a thin rail and back, with a button in its corner
   // that stays on the rail.  Each page remembers its own choice.
   function collapsibleSidebar(sidebar) {
-    const name = `sidebar_collapsed_${pageName()}`;
+    const name = sidebarCollapsedName(pageName());
     const btn = make("button", { type: "button", className: "ghost-btn side-toggle" });
     btn.innerHTML = PANEL_ICON;
     const show = (collapsed, save) => {
       sidebar.classList.toggle("collapsed", collapsed);
+      root.classList.toggle("side-collapsed", collapsed);
       btn.title = collapsed ? "Show the sidebar" : "Hide the sidebar";
       btn.setAttribute("aria-expanded", String(!collapsed));
       if (save) MLPrefs.set(name, collapsed);
@@ -365,7 +383,14 @@ const MLChrome = (() => {
     h.addEventListener("dblclick", () => { MLPrefs.remove(name); set(null); refit(); });
   }
 
-  return { PAGES: PAGES.map(([page]) => page), pages: PAGES, nav, collapsibleSidebar, resizable, ready };
+  // A page's left sidebar: it folds to a rail, and its edge drags to a width
+  // that every page's sidebar shares.
+  function sidebar(el) {
+    collapsibleSidebar(el);
+    resizable(el, { ...SIDEBAR, apply: setSidebarWidth });
+  }
+
+  return { PAGES: PAGES.map(([page]) => page), pages: PAGES, nav, collapsibleSidebar, resizable, sidebar, ready };
 })();
 
 // The Ctrl/Cmd+K palette (palette.js, searching through search-core.js) on every page.

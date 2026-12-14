@@ -77,129 +77,33 @@ of it, as for the rest of the manager.
 
 ## The Notes tab
 
-### Layout
+`notes.html?path=FILE` opens a file, and `?q=WORDS` or `?mentions=EXPERIMENT` opens a
+search. Search matches every word, case-insensitively, or a `"quoted phrase"`, in file
+paths and in the text of markdown and text files (not PDFs). `?` in the tab lists its keys.
 
-The left sidebar has Files, Search, Changes and Lint. The centre holds one or more
-groups, each with its own tabs, toolbar and open file. The right panel shows
-details about the file in the group you last clicked into. Drag the edges to
-resize the sidebars. The toolbar buttons at the far left and far right hide them (`L` and `R`).
-Groups, their tabs and views, folder state and sizes are remembered per browser.
-`notes.html?path=FILE` links to a file, and `?q=WORDS` or `?mentions=EXPERIMENT`
-opens a search.
+Moving or renaming a file rewrites the links to it in every note. A pasted image is
+saved to `attachments/` beside the note. Uploads are limited to `max_file_mb`.
 
-The git status is at the top right and bottom left: click either to commit pending
-saves now, and hover the bottom one for the clone URL and current commit.
+Live view renders a note as blocks, and editing one rewrites only that block. Blocks
+you don't touch stay byte-for-byte as they were. A block is a run of lines up to a
+blank line, a whole list, a fenced code block, a `$$` math block, a `:::` or `<div>`
+container, or the frontmatter. Each renders on its own, which is the one difference
+from Split (see [Markdown](#markdown)).
 
-### Files
+### Saving and conflicts
 
-- Open: double-click a file to open it in a new tab. A single click only selects
-  it, so the tab you are reading stays put. Ctrl+click and middle-click also open
-  a new tab.
-- Create: right-click a folder, or empty space in the file tree, for New note or New folder. A note name
-  may include folders (`ideas/Depth plan`). Clicking a link to a note that doesn't
-  exist creates it in the same folder as the note you're in.
-- Rename: `F2`, double-click the title in the toolbar, or right-click. Moving
-  or renaming rewrites links to the file, in any note.
-- Move: drag onto a folder, or right-click → Move to.
-- Delete: right-click or the toolbar's `⋯` menu. It stays in git history.
-- Upload: the upload icon, or drop files. Dropped on a folder in the tree, they
-  go there; dropped elsewhere, beside the open note, and if you're editing, an embed
-  is inserted at the cursor. Pasting an image while editing saves it to
-  `attachments/` beside the note and embeds it. Uploads are limited to `max_file_mb`.
-- Right-click also has Download, History, Copy path and Copy wikilink. Dragging a
-  file from the tree into Source inserts a link to it.
-- A lock marks folders of originals. A dot marks a file another machine changed in
-  the last 15 minutes.
-
-What opens how: markdown in Live, with Live, Source and Split in the toolbar. CSV and
-TSV files open as a table, with Table, Source and Split; click a column heading to sort
-by it. Other text and code open in an editor with line numbers (no mode switch). A file
-whose name the dashboard doesn't know, such as a `.out` log, opens as text if its
-contents are text. Images, PDFs, video and audio show in place. Model and array files
-(safetensors, PyTorch, pickle, NumPy, GGUF, ONNX) show their tensors, as on the
-Artifacts page. Anything else, or a file over 8 MB, gets a download card.
-
-### Tabs and the toolbar
-
-Close a tab with `X`, its ×, or a middle-click. Right-click a tab to close others or
-all in its group, split it off, reveal it in the tree, or copy its path. `{` and `}`
-switch tabs within the group; `[` and `]` (or the arrows) go back and forward through
-what you've opened.
-
-### Splitting and arranging
-
-Drag a tab to arrange the centre:
-
-- Along a tab strip, to reorder it, or onto another group's strip to move it there.
-- Onto the edge of a group, to split that group and put the tab in the new half. A
-  highlight shows where it will land.
-- Onto the middle of another group, to move it there.
-
-`\` splits right and `|` splits down, as do Split right and Split down in the tab's
-menu and in `⋯`. A file is open in one group at a time, so splitting moves the tab.
-Splitting the only tab in a group leaves an empty group beside it to open something
-in. Alt+click a file in the tree, or choose Open to the side, to open it in the group
-to the right. Dragging a file from the tree works like dragging a tab, except over a
-text editor, where it inserts a link.
-
-A group closes when its last tab closes or moves away. Close an empty group with its
-× or `X`. Drag the line between two groups to resize them, and double-click it to
-make them equal. Clicking into a group makes its file the one the right panel,
-the keys and the `⋯` menu act on.
-
-The `⋯` menu has Rename, Move, Reveal in file tree, Show history, Local graph, Find
-mentions of this note, Copy path, Copy wikilink, Download, line width, and Delete.
-
-### Live view
-
-The default for notes. The note is rendered; click a block to edit its markdown in
-place, and it renders again when you press Esc or click elsewhere. Blocks you don't
-touch stay byte-for-byte as they were.
-
-| In a block | |
-|---|---|
-| Esc, or click elsewhere | done |
-| ↑ on the first line, ↓ on the last | into the block above or below |
-| Ctrl+Enter | new block below |
-| Backspace in an empty block | remove it |
-| `[[` | link completion (↑/↓, Enter or Tab, Esc) |
-| Ctrl+B, Ctrl+I | bold, italic |
-| Tab | two spaces |
-
-Outside a block: links and experiment chips act on a click (Ctrl+click for a new tab,
-Shift+click a chip for its Logs), checkboxes tick, and clicking anything else edits
-the block, images included. Use "+ click to add a block" at the end of a note, or
-Ctrl+Z / Ctrl+Shift+Z to undo.
-
-A block is: a run of lines up to a blank line; a whole list; a fenced code block; a
-`$$` math block; a `:::` or `<div>` container; or the frontmatter. Each renders on its
-own, which is the one difference from Split (see [Markdown](#markdown)). A chart or
-table block is a block too: click its header to edit the spec, click the chart itself
-to zoom or hover, and use the header's `↻` to refetch.
-
-### Source and Split views
-
-Source is the whole file in the same editor used for text and code files: monospace,
-line numbers, markdown colored by syntax. Frontmatter, links and embeds, callouts,
-footnotes, evidence links, tags and tables are colored too. Enter continues lists, brackets close
-themselves, `[[` or Ctrl+Space completes links, experiment IDs complete after `mlsweep:` and on
-the `experiment:`, `from:` and `to:` lines of data blocks, Ctrl+B and Ctrl+I format. `E` switches
-Live and Source; Esc returns to Live (in a text file, it just leaves the editor). `S`
-shows source beside a rendered preview that follows as you type and scroll; click an
-image there to enlarge it. These views are for notes and tables; other text and code
-files always use this editor.
+A save happens about a second after you stop typing and is checked against the
+version you opened. A few seconds later it becomes a commit, named after the manager
+repo's git identity. When a push changes the open file, the tab updates it if you have
+no unsaved edits. With unsaved edits nothing is overwritten, and you choose between
+yours, theirs, or both. Restoring an old version writes it back as a new change. An
+author name in the history is whatever that clone's git config says, and nothing
+verifies it.
 
 ### Terminals
 
-By default, the tab can open shells on the manager's machine; `mlsweep manager
---no-terminals` turns them off. Open one with the terminal icon after a group's
-tabs, or Open terminal here when you right-click
-in the file tree, which starts it in
-that folder of the notes. Right-click the icon for your commands and for terminals
-already running.
-A terminal is a tab like any other, so it splits and moves the same way. Nerd Font
-icons, as file managers and prompts such as yazi and starship draw, come with the
-dashboard, so they show whichever machine the browser is on.
+The tab can open shells on the manager's machine. `mlsweep manager --no-terminals`
+turns them off.
 
 The manager owns each shell. Closing the browser leaves it running, and the tab comes
 back attached to it, with what it printed meanwhile. Closing the tab ends the shell,
@@ -231,8 +135,7 @@ The shell holds the manager's token. Anyone who can open the tab already holds i
 an agent in a terminal can do what its user can, deleting experiments included.
 
 Terminals need `bwrap` (bubblewrap) on the manager's machine, and a system that
-allows unprivileged user namespaces. If either is missing, the icon is greyed out and
-says why.
+allows unprivileged user namespaces.
 
 #### terminals.json
 
@@ -256,7 +159,7 @@ the next one you open:
 | `tools` | folders of programs, visible read-only at the same path and on `$PATH` in this order |
 | `mounts` | files or folders visible read-only at the same path, not on `$PATH` |
 | `env` | `NAME` passes a variable through from the manager's environment; `NAME=value` sets one |
-| `commands` | what a new terminal can start with, from the icon's menu; the shell stays open after |
+| `commands` | what a new terminal can start with; the shell stays open after |
 | `shell` | the shell to run (default `/bin/bash`) |
 | `limits` | per terminal: `memory` (a size such as `8G` or `50%`, or `null`) and `processes`; and how many `terminals` can be open |
 
@@ -270,92 +173,6 @@ terminals with a message saying what to fix.
 
 Logins are your own business inside the sandbox. Run an agent's login there once,
 and it stays in the workspace.
-
-### Saving and conflicts
-
-Saving is automatic about a second after you stop typing (Ctrl+S to do it now), and
-every save is checked against the version you opened. A few seconds later it becomes
-a commit, named after the manager repo's git identity.
-
-When a push changes the open file and you have no unsaved edits, the tab simply
-updates. A block open in Live stays open when the change is elsewhere in the note. If
-the change rewrote that block, it closes and the new text stands. With unsaved edits,
-nothing is overwritten and a banner offers Compare (a line diff, with Keep both), Keep
-mine and Take theirs. If the file was deleted elsewhere, you can
-save your copy.
-
-### Right panel
-
-For a note: the experiments it cites with their status, its outline, backlinks with
-the linking line, outgoing links (missing ones create the note on click), and history.
-For other files: size, modified time, download, the notes linking to it, and history.
-With no file open: folder totals and the most cited experiments. Right-click a backlink
-or a link for Open in new tab, Open to the side, Reveal in file tree and Copy path. A
-history entry offers View this version and Restore this version.
-
-### History and Changes
-
-**Changes** lists every commit from every machine, by author and day. Click a commit
-for its full diff, a file to open it, or "diff" beside it for that file's change.
-A note's History follows renames. A commit's diff has **View this version** and
-**Restore this version**, which writes the old text back as a new change.
-
-An author name is whatever that clone's git config says; nothing verifies it.
-
-### Search
-
-`/` searches file paths and the text of markdown and text files. PDFs are left out. Every word
-must match, case-insensitively; `"quote"` a phrase. Click a result to open the file,
-or a line to open it at that line. A note opens in Live view, scrolled to that line, with
-the search words highlighted for a few seconds. Right-click a result, a changed file or a
-lint finding for the same menu as a backlink.
-
-### Graph
-
-`G` shows notes and their links, colored by top-level folder, sized by link count.
-Experiments are orange squares. `Shift+G` (or Local graph in `⋯`) shows the open note's
-neighborhood, with a depth slider.
-
-Drag to pan, scroll to zoom, double-click to reset, drag a node to move it, and hover to
-highlight its links. Click to open, Ctrl+click for a new tab, or click an experiment
-for its Results. The panel filters by path, toggles experiments, images and other
-files, and notes not written yet, and sets how many labels show.
-
-### From the rest of the dashboard
-
-The Experiments page counts the documents citing an experiment in its `View ▾` menu,
-next to Notes, and those citing a run in the run's `View ▾` menu. Every entry there
-shows what it leads to (results and export: finished runs, logs: every run, artifacts:
-runs with files, code: the files in it). Nothing cites the experiment yet, Notes is there with 0 but greyed
-out.
-
-### Keys
-
-Apart from Ctrl+S, everything is a single key that works when you're not typing, so
-nothing competes with the browser or your window manager. Esc leaves a text field. `?`
-shows this list in the tab.
-
-| Key | |
-|---|---|
-| Ctrl+S | save now (works while typing) |
-| `T` or `O` | open a file |
-| `X` | close tab |
-| `{` `}` | previous, next tab in the group |
-| `\` `\|` | split right, split down |
-| `[` `]` | back, forward |
-| `E` | notes: Live or Source |
-| `S` | notes: Split |
-| `/` | search |
-| `L`, `R` | hide or show the left, right panel |
-| `G`, `Shift+G` | graph, this note's graph |
-| `F2` | rename |
-| Ctrl+Z, Ctrl+Shift+Z | undo, redo in Live (outside a block) |
-| `?` | key list |
-
-In quick open: ↑/↓, Enter to open, Ctrl+Enter for a new tab, Shift+Enter to create
-a note with the typed name, Esc to close.
-
-The browser keeps Ctrl+W for itself, so that key closes the browser tab and can't close a note tab.
 
 ### Safety
 
@@ -396,7 +213,7 @@ line for a new paragraph.
 | `[text](https://…)` | opens in a new browser tab |
 
 If several files share a name, the one in the note's folder wins, then the shallowest;
-lint reports it. A link to a missing note is dashed, and clicking it creates the note.
+lint reports it.
 
 ### Embeds
 
@@ -447,13 +264,8 @@ of `experiments`/`runs` are required. Everything else is optional:
 | `limit` | most runs to read (default 60) |
 | `caption`, `title` | caption below the figure, and an explicit header; without `title` the header gives the metric and grouping, plus the experiments unless the legend already names them |
 
-The header gives the metric and grouping; the legend above the plot names the
-individual series, so names are not repeated in both. Names are the experiment's
-display name and the run's short name (its ID without the experiment prefix); hover
-a legend entry for the full IDs. The header's `↻` refetches and `⤓` downloads the
-chart as a PNG. Hover a legend name to dim the others, and click it to hide or show
-that line. Drag on the plot to zoom and double-click to reset. Charts read the
-manager, so they need it reachable; a block whose experiment or metric is missing
+Series are named by the experiment's display name and the run's short name (its ID
+without the experiment prefix). Charts read the manager, so they need it reachable; a block whose experiment or metric is missing
 shows the reason in place. Naming experiment IDs in the block also counts as citing
 them.
 
@@ -476,16 +288,8 @@ keys, plus `metrics` (the metric columns; default: the experiment's metric, else
 numeric keys the runs logged), `columns`
 (hyperparameter columns; default all), `agg` (`final` by default, or `min`,
 `max`, `mean`), `sort` (`metrics` sort on the summary `agg`), and `order`.
-`limit` defaults to 300 runs here. List `metrics`, or leave it out to infer them
-from the runs. Click a column header to sort by it; the arrow shows the current
-order. Run labels are short too (the full ID is in the link tooltip), and they link
-to Results (Shift+click for Logs). If you list `columns` and the run names are just
-one of those values, the run column is dropped and that parameter cell links to the
-run instead, so the same name is not shown twice. Each metric cell's tooltip has
-final/min/max/mean, and `⧉` copies the table as markdown in the order shown.
-Right-click a row for the run's Results, Logs, Artifacts and Code, or to copy its ID.
-On a metric cell it also copies the value, or an evidence link that cites it at the
-table's `agg`.
+`limit` defaults to 300 runs here. If you list `columns` and the run names are just one of those values,
+the run column is dropped, so the same name is not shown twice.
 
 ### Evidence links
 
@@ -496,12 +300,11 @@ Final validation loss was [0.412](mlsweep:baseline/seed0/val_loss@20000), 8% low
 ```
 
 The note says `baseline/seed0/val_loss@20000`; the tab looks the value up and shows
-✓ when it matches (within 0.5%) and ⚠ when it does not, with the logged value in
-the tooltip. Click opens the experiment's Results. `@` takes a step (the nearest logged
+✓ when it matches (within 0.5%) and ⚠ when it does not. `@` takes a step (the nearest logged
 step at or below it is used), or `final`, `min`, `max`, `mean`, or a percentile
 such as `@50%`. A metric name may contain `/` (`train/loss`); the first two
-segments are the experiment and run. Use it for every number about a run: it is one click of checking
-for the reader. Lint reports references to experiments or runs that do not exist,
+segments are the experiment and run. Use it for every number about a run, so the
+reader can check it. Lint reports references to experiments or runs that do not exist,
 and numbers that do not match the logged value. Elsewhere the link is just a link.
 
 ### Code links
@@ -524,11 +327,6 @@ Lint reports a code link or block whose file or lines aren't there, and a link w
 used more than one version of the code, since the link then shows only the latest. Name
 the snapshot instead to cite an older version. A code block longer than 400 lines, and a
 diff whose `path:` is in neither experiment's code, are reported too.
-
-On the code page, click a line number to select it, and shift-click to select a range.
-Right-click the line numbers, or use **Copy**, for the markdown that cites that
-selection, as a link or a `mlsweep-code` block. The code page is the
-dashboard's Code tab.
 
 Code that ran from a tarball, from before snapshots, can't be linked.
 
@@ -597,20 +395,14 @@ caption: Where the warmup idea came from.
 `trace` takes the trace's id or a unique prefix of it. It also accepts a link copied
 from the Traces tab, and then the link's `#E412` and `?kind=` count too. `events` is
 one event (`E412`) or a range (`E410-E415`). A block shows at most 200 events.
-`kind` keeps only the kinds you list, with the names of the Traces tab's kind
-buttons: user, assistant, thinking, tools, mlsweep. The block also takes `caption` and
+`kind` keeps only the kinds you list: user, assistant, thinking, tools, mlsweep. The block also takes `caption` and
 `title`.
 
-The rows look like the Traces tab's. A tool call shows how it ended, even when its
-result comes after the range. Long text is cut to a few lines with Show all. Each
-event's number opens the trace at that event, and the header's ↗ opens it at the
-first one.
+A tool call shows how it ended, even when its result comes after the range.
 
 The block reads the trace from the manager each time the note is shown. Nothing from
 the trace is copied into the note, so Obsidian or a plain clone shows only the block's
-source. In the Traces tab, select an event and use Copy as embed, or shift+click
-a second row to copy the range between them. A row's right-click menu has the same
-item. Lint reports a block whose trace or events the manager does not have.
+source. Lint reports a block whose trace or events the manager does not have.
 
 ### Footnotes
 
@@ -640,7 +432,7 @@ A heading can fix its own anchor too: `## Results {#results}`, linked as
 
 Any word that's an experiment ID on this manager becomes a chip with a status dot,
 linking to Results, in text or `inline code`. The chip shows the experiment's
-display name; hover it for the full ID. Inside a fenced block it stays plain but
+display name. Inside a fenced block it stays plain but
 still counts as a citation for backlinks, the citation counts and lint.
 
 ### Run IDs
@@ -648,7 +440,7 @@ still counts as a citation for backlinks, the citation counts and lint.
 A word that's a run ID on this manager counts as a citation the same way, so a note can
 talk about one run of an experiment. The Experiments page shows the documents citing an
 experiment (its own or any of its runs) beside its name, and the documents citing that
-run's `View ▾` menu. A run ID belongs to its experiment, not to the manager: two
+run's Notes badge. A run ID belongs to its experiment, not to the manager: two
 experiments can each have a `seed0`, and such a shared ID counts only for the
 experiments the same note also names.
 

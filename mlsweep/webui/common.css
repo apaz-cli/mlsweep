@@ -90,6 +90,26 @@ nav { background: var(--chrome); border-bottom: 1px solid var(--border); display
 /* Two controls per row: View ▾ for the pages, Manage for the verbs.  The menu is
    fixed-positioned, so it can overhang the table however narrow the window is. */
 .btn-menu, .btn-manage { padding: 2px 7px; }
+/* A row's pages as separate icon buttons (viewIconsHtml), stacked three to a
+   line, the same height and spacing as the Refs badges beside them. */
+.view-icons { display: grid; grid-template-columns: repeat(3, auto); gap: 2px 3px; flex-shrink: 0; }
+.view-icons .vi { padding: 0; font: inherit; display: flex; align-items: center; justify-content: center; width: 22px; height: 16px; box-sizing: border-box; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg); color: var(--text-dim); text-decoration: none; }
+.view-icons .vi svg { width: 11px; height: 11px; display: block; }
+/* Manage (⋯) always takes the last slot, so it lines up on rows with fewer pages. */
+.view-icons .vi-manage { grid-column: 3; grid-row: 2; }
+.view-icons button.vi { cursor: pointer; }
+.view-icons :is(a, button).vi:hover { background: var(--btn-hover); color: var(--text-strong); border-color: var(--accent); }
+.view-icons :is(a, button).vi:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+/* In a bar: one row, a little larger, every button a button. */
+.view-icons.inline { display: flex; gap: 3px; }
+.view-icons.inline .vi { width: 26px; height: 22px; }
+.view-icons.inline .vi svg { width: 13px; height: 13px; }
+.view-icons .vi-sep { width: 1px; align-self: stretch; margin: 3px; background: var(--border); }
+.view-icons .vi.disabled { color: var(--text-muted); background: none; border-style: dashed; opacity: .6; cursor: default; }
+/* Half a monitor: narrower icons. */
+@media (max-width: 920px) {
+  .view-icons .vi { width: 20px; }
+}
 .row-menu { position: fixed; z-index: 50; min-width: 170px; padding: 4px; background: var(--surface); border: 1px solid var(--border-input); border-radius: 5px; box-shadow: var(--shadow-md); display: flex; flex-direction: column; }
 .row-menu-item { display: flex; align-items: center; gap: 8px; width: 100%; text-align: left; font: inherit; font-size: 12px; padding: 5px 9px; border: 0; border-radius: 3px; background: none; color: var(--text); cursor: pointer; text-decoration: none; white-space: nowrap; }
 .row-menu-item:hover { background: var(--btn-hover); }
@@ -206,8 +226,31 @@ kbd { font-family: var(--font-mono); font-size: 9.5px; padding: 0 4px; border: 1
    in its top corner and stays on the rail. */
 .has-side-toggle { position: relative; }
 .side-toggle { position: absolute; top: 6px; right: 6px; z-index: 2; }
-.has-side-toggle.collapsed { flex: 0 0 34px !important; width: 34px; min-width: 34px; padding: 0 !important; }
-.has-side-toggle.collapsed > :not(.side-toggle) { display: none !important; }
+/* html.side-collapsed is the same, set from the saved setting before the page
+   script runs (chrome.js), so the sidebar never paints open and then folds. */
+:is(html.side-collapsed #sidebar, .has-side-toggle.collapsed) { flex: 0 0 34px !important; width: 34px; min-width: 34px; padding: 0 !important; }
+:is(html.side-collapsed #sidebar, .has-side-toggle.collapsed) > :not(.side-toggle) { display: none !important; }
+
+/* The left sidebar of Results, Logs, Artifacts, Code and Traces (MLChrome.sidebar).
+   Its width is --sidebar-w, the one the user dragged to, shared by every page
+   and set in <head> so the first paint has it. */
+#sidebar { flex: 0 0 min(var(--sidebar-w, clamp(200px, 28vw, 270px)), 45vw); min-width: 0; background: var(--surface);
+           border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
+#sidebar-top { padding: 10px 12px; border-bottom: 1px solid var(--border); flex-shrink: 0; display: flex; flex-direction: column; gap: 12px; }
+.sb-section { display: flex; flex-direction: column; gap: 6px; }
+.sb-title { font-size: 10px; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: .06em; }
+.sb-row { display: flex; gap: 6px; align-items: center; }
+#sidebar select { flex: 1; min-width: 0; padding: 5px 7px; border: 1px solid var(--border-input); border-radius: 4px;
+                  font-size: 12px; background: var(--btn-bg); color: var(--text); }
+#sidebar select:focus { outline: none; border-color: var(--accent); }
+
+/* Small toggle buttons in a row: a list's filters, a sidebar's options. */
+.chips { display: flex; flex-wrap: wrap; gap: 4px; }
+.chip { font-size: 10px; padding: 2px 8px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg);
+        color: var(--btn-text); cursor: pointer; font-family: inherit; white-space: nowrap; }
+.chip:hover { background: var(--btn-hover); }
+.chip.active { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color);
+               text-shadow: .35px 0 0 currentColor, -.35px 0 0 currentColor; }
 .has-side-toggle.collapsed .side-toggle { right: 4px; }
 .has-side-toggle.collapsed + .resizer { display: none; }
 

@@ -7,6 +7,9 @@
 const MLCampaign = (function () {
   const ALL = "*";
   const PAGES = new RegExp(`(^|/)(${[...MLChrome.PAGES, "index"].join("|")})\\.html$`);
+  // Pages that show one experiment.  Moving between them keeps it shown.
+  const EXP_PAGES = /(^|\/)(results|logs|files|code)\.html$/;
+  let experiment = null;   // the experiment this page shows, when it is one of them
 
   function load() {
     const c = MLPrefs.get("campaign");
@@ -22,19 +25,49 @@ const MLCampaign = (function () {
 
   function campaignOf(exp) { return exp ? exp.campaign : null; }
 
-  // A same-site dashboard URL with this campaign selected.
+  // A same-site dashboard URL with this campaign selected, and this page's
+  // experiment when both pages show one and the link names none of its own.
   function href(url) {
     const u = new URL(url, location.href);
     if (u.origin !== location.origin || !PAGES.test(u.pathname)) return url;
     u.searchParams.set("campaign", current);
+    if (experiment && EXP_PAGES.test(location.pathname) && EXP_PAGES.test(u.pathname)
+        && !["experiment", "snapshot", "ref"].some(k => u.searchParams.has(k))) {
+      u.searchParams.set("experiment", experiment);
+    }
     return u.pathname.split("/").pop() + u.search + u.hash;
   }
 
+  // From each nav link's own address, so a change of experiment replaces the old one.
   function linkNav() {
     document.querySelectorAll("a.nav-link").forEach(a => {
-      const raw = a.getAttribute("href");
-      if (raw && raw !== "#") a.setAttribute("href", href(raw));
+      const raw = a.dataset.baseHref ?? a.getAttribute("href");
+      if (!raw || raw === "#") return;
+      a.dataset.baseHref = raw;
+      a.setAttribute("href", href(raw));
     });
+  }
+
+  // The experiment list as the last page in this tab fetched it, so a page can
+  // fill its selectors at once and replace them when its own fetch answers.
+  // Only when *wanted* (the experiment the URL names) is in it: without one, a
+  // page shows the newest experiment, which a stale list could get wrong.
+  const CACHE_KEY = "mlsweep.experiments";
+  function cachedExperiments(wanted) {
+    if (!wanted) return null;
+    try {
+      const list = JSON.parse(sessionStorage.getItem(CACHE_KEY));
+      return Array.isArray(list) && list.some(e => e.experiment_id === wanted) ? list : null;
+    } catch { return null; }
+  }
+  function storeExperiments(list) {
+    try { sessionStorage.setItem(CACHE_KEY, JSON.stringify(list)); } catch { /* full, or storage off */ }
+  }
+
+  // The page now shows *id* (null: none).
+  function setExperiment(id) {
+    experiment = id || null;
+    linkNav();
   }
 
   // Show the selection in the address bar and in links to the other pages.
@@ -135,6 +168,7 @@ const MLCampaign = (function () {
   return {
     ALL,
     get: () => current,
-    set, campaignOf, names, filter, follow, fill, fillExperiments, bind, href, linkNav,
+    set, campaignOf, names, filter, follow, fill, fillExperiments, bind, href, linkNav, setExperiment,
+    cachedExperiments, storeExperiments,
   };
 })();

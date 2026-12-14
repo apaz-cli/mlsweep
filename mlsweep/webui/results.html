@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" class="booting">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <title>mlsweep — Results</title>
@@ -15,9 +15,8 @@ body { display: flex;
 /* Viz layout — sidebar + main — inside the remaining height */
 #viz-layout { flex: 1; display: flex; min-height: 0; }
 
-#sidebar { flex: 0 0 clamp(200px, 28vw, 270px); min-width: 0; background: var(--surface);
-           border-right: 1px solid var(--border); overflow-y: auto;
-           padding: 10px 12px; display: flex; flex-direction: column; gap: 12px; }
+/* The sidebar's look is in common.css; here it is one scrolling column. */
+#sidebar { overflow-y: auto; padding: 10px 12px; gap: 12px; }
 
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 12px; gap: 8px; }
 
@@ -60,13 +59,7 @@ body { display: flex;
   animation: rainbow-sweep 1s linear infinite;
 }
 
-.section { display: flex; flex-direction: column; gap: 6px; }
-.section-title { font-size: 10px; font-weight: 700; color: var(--text-dim);
-                 text-transform: uppercase; letter-spacing: 0.06em; }
-
-select { width: 100%; padding: 5px 7px; border: 1px solid var(--border-input);
-         border-radius: 4px; font-size: 12px; background: var(--btn-bg); color: var(--text); }
-select:focus { outline: none; border-color: var(--accent); }
+#sidebar .sb-section > select { flex: none; width: 100%; }
 
 
 .radio-row { display: flex; flex-wrap: wrap; gap: 3px; }
@@ -115,36 +108,43 @@ select:focus { outline: none; border-color: var(--accent); }
               color: var(--radio-checked-color); text-shadow: .35px 0 0 currentColor, -.35px 0 0 currentColor; }
 
 #statusbar { display: flex; align-items: center; gap: 8px; }
-#status { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
 
-/* Highlighted run (curves tab) */
-/* Always shown, at a fixed height, so the chart below never moves: it names the
-   highlighted run, or summarizes the experiment when none is highlighted. */
-#run-bar { display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); height: 36px; flex-shrink: 0; box-sizing: border-box; }
-#exp-bar, #run-bar-main { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; overflow: hidden; }
-#exp-bar[hidden], #run-bar-main[hidden] { display: none; }
-.rb-name { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--text-strong); white-space: nowrap; }
-.rb-status { display: flex; align-items: center; flex-shrink: 0; }
-/* Badges and setting pills mix fonts and sizes; one height with the text
-   centered keeps them on one line. */
-#run-bar .badge, .rb-pill { display: inline-flex; align-items: center; height: 20px;
-                            box-sizing: border-box; line-height: 1; }
-/* The monospace font draws its letters high in the line; drop them level
-   with the badge's and the buttons' text. */
-#run-bar .rb-pill { padding-top: 4px; padding-bottom: 0; }
-.rb-pills { display: flex; gap: 4px; flex-wrap: nowrap; overflow: hidden; }
-.rb-pill { font-size: 11px; padding: 1px 7px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--radio-bg); color: var(--text); cursor: pointer; white-space: nowrap; font-family: var(--font-mono); }
-.rb-pill:hover { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color); }
-.rb-pill .rb-k { color: var(--text-dim); }
-.rb-pill[hidden] { display: none; }
-.rb-more { flex-shrink: 0; }
-.rb-pill:hover .rb-k { color: inherit; }
+/* The bar above the chart.  Always shown, at a fixed height, so the chart
+   below never moves.  It reads as a path: the experiment, then › a legend
+   value picked out, then › the highlighted run (#crumbs), each step with its ×.
+   The buttons on the right act on the last step. */
+#run-bar { display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px;
+           background: var(--surface); height: 36px; flex-shrink: 0; box-sizing: border-box; container-type: inline-size; }
+#exp-bar { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; overflow: hidden; }
+#exp-bar-counts { display: flex; gap: 4px; flex-shrink: 0; }
+#run-bar .badge { display: inline-flex; align-items: center; height: 20px; box-sizing: border-box; line-height: 1; }
+#status { margin-left: auto; padding-left: 8px; font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+#exp-bar.picking #status { display: none; }   /* the steps give the counts */
 #run-bar-links { display: flex; gap: 4px; flex-shrink: 0; }
-.rb-counts { display: flex; gap: 4px; flex-wrap: nowrap; overflow: hidden; }
-.rb-muted { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
-.btn-link .rb-c { margin-left: 4px; color: var(--text-dim); }
-.btn-link.disabled { opacity: 0.5; cursor: default; }
-.btn-link.disabled:hover { background: var(--btn-bg); }
+
+#crumbs { display: flex; align-items: center; gap: 8px; min-width: 0; }
+#crumbs:empty { display: none; }
+.crumb-sep { color: var(--text-muted); font-size: 14px; }
+.crumb { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 4px 0 8px;
+         border: 1px solid var(--accent-border); border-radius: 12px; background: var(--accent-soft); white-space: nowrap; }
+.crumb-label { font: inherit; font-size: 12px; color: var(--text-strong); background: none; border: 0; padding: 0; cursor: pointer;
+               min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+button.crumb-label:hover { text-decoration: underline; }
+.crumb-label .rb-k { color: var(--text-dim); }
+.crumb-x { width: 18px; height: 18px; border: 0; border-radius: 50%; background: none; color: var(--text-dim);
+           font-size: 13px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
+.crumb-x:hover { background: var(--btn-hover); color: var(--text-strong); }
+.rb-name { font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--text-strong); white-space: nowrap;
+           min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.crumb .rb-name { min-width: 2.5em; }
+.rb-status { display: flex; align-items: center; }
+.rb-rank { font-size: 11px; color: var(--text-dim); font-variant-numeric: tabular-nums; cursor: help; }
+/* When space runs out, the experiment's and the run's names give way (with
+   "…"); everything else keeps its size, and a narrow bar drops the rank. */
+#exp-bar > .exp-name { min-width: 3em; }
+.crumb-sep, .crumb-group, .crumb-x, .rb-status, .rb-rank, .crumb .badge { flex-shrink: 0; }
+.crumb-run { min-width: 0; }
+@container (max-width: 760px) { .crumb .rb-rank { display: none; } }
 .link-btn { border: 0; background: none; padding: 0; font: inherit; color: var(--accent-text); cursor: pointer; }
 .link-btn:hover { text-decoration: underline; }
 /* "only" on a filter value, shown on hover */
@@ -162,6 +162,8 @@ select:focus { outline: none; border-color: var(--accent); }
 <script src="dialog.js"></script>
 <script src="viewmenu.js"></script>
 <script src="campaign.js"></script>
+<script src="actions.js"></script>
+<script src="rowmenu.js"></script>
 <script src="steptimer.js"></script>
 </head>
 <body>
@@ -171,42 +173,42 @@ select:focus { outline: none; border-color: var(--accent); }
 <script src="nav.js"></script>
 
 <!-- Visualization layout (literal copy from visualize.py HTML) -->
-<div id="viz-layout" class="boot-hide">
+<div id="viz-layout">
 <div id="sidebar">
-  <div class="section">
-    <div class="section-title">Campaign</div>
+  <div class="sb-section">
+    <div class="sb-title">Campaign</div>
     <select id="campaign-sel"></select>
   </div>
 
-  <div class="section">
-    <div class="section-title">Experiment</div>
+  <div class="sb-section">
+    <div class="sb-title">Experiment</div>
     <div class="row">
       <select id="experiment-sel"></select>
       <button class="icon-btn" id="refresh-experiments" title="Refresh experiment list">&#8635;</button>
     </div>
   </div>
 
-  <div class="section">
-    <div class="section-title">Metric</div>
+  <div class="sb-section">
+    <div class="sb-title">Metric</div>
     <select id="metric-sel"></select>
   </div>
 
   <!-- Curves-only controls -->
-  <div class="section curves-only">
-    <div class="section-title">Color by</div>
-    <div id="color-by" class="radio-row"></div>
-  </div>
-
-  <div class="section curves-only">
-    <div class="section-title">Smoothing (EMA)</div>
+  <div class="sb-section curves-only">
+    <div class="sb-title">Smoothing (EMA)</div>
     <div class="row">
       <input type="range" id="smoothing" min="0" max="0.99" step="0.01" value="0">
       <span id="smooth-val">0.00</span>
     </div>
   </div>
 
-  <div class="section">
-    <div class="section-title">Filters</div>
+  <div class="sb-section curves-only">
+    <div class="sb-title">Color by</div>
+    <div id="color-by" class="radio-row"></div>
+  </div>
+
+  <div class="sb-section">
+    <div class="sb-title">Filters</div>
     <div id="filters"></div>
   </div>
 </div>
@@ -227,10 +229,10 @@ select:focus { outline: none; border-color: var(--accent); }
   <div id="run-bar">
     <div id="exp-bar">
       <span class="exp-name loading" id="exp-name" tabindex="0">Fetching data…</span>
-      <span id="exp-bar-counts" class="rb-counts"></span>
+      <span id="exp-bar-counts"></span>
+      <span id="crumbs"></span>
       <span id="status"></span>
     </div>
-    <div id="run-bar-main" hidden></div>
     <span class="step-timer" id="run-bar-timer" style="display:none"></span>
     <div id="run-bar-links"></div>
   </div>

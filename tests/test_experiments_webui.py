@@ -126,6 +126,109 @@ def test_note_is_a_hover_description(mgr):
         b.close()
 
 
+def test_select_several_and_manage_them(mgr):
+    """Ctrl-click experiments (Shift-click for a range); a selected row's menu acts on them all."""
+    tag = uid("bulk")
+
+    def running(name):
+        # One run still pending keeps it running.
+        eid = uid("layout")
+        ok(mgr, "POST", "/api/experiments", {"campaign": "test", "experiment_id": eid, "name": name})
+        ok(mgr, "POST", "/api/jobs", {"experiment_id": eid, "run_id": "r1", "command": ["echo"]})
+        return eid
+
+    run_a = running(f"{tag} alpha")
+    run_b = running(f"{tag} beta")
+    done_c = _experiment(mgr, ["r1"], "completed", name=f"{tag} gamma")
+    ids = [run_a, run_b, done_c]
+    b = Browser(CHROME)
+
+    def exp(eid):
+        return next(e for e in ok(mgr, "GET", "/api/experiments") if e["experiment_id"] == eid)
+
+    def search(text):
+        b.eval(f"document.getElementById('exp-search').value = {json.dumps(text)}; "
+               "document.getElementById('exp-search').dispatchEvent(new Event('input'))")
+
+    def click(i, **mods):
+        # On a count cell: a plain spot of the row, with no control of its own.
+        b.eval(f"""[...document.querySelectorAll('#exp-tbody .exp-row')][{i}].querySelector('.count-cell')
+            .dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true, ...{json.dumps(mods)} }}))""")
+
+    def menu():
+        b.wait_for("!!document.querySelector('.row-menu')")
+        labels = b.eval("[...document.querySelectorAll('.row-menu .mi-label')].map(e => e.textContent)")
+        b.eval("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))")
+        return labels
+
+    try:
+        b.goto(static_url(mgr, "experiments.html", campaign="test"))
+        search(tag)
+        b.wait_for("shownExpIds.length === 3")
+        # Rows come newest first: gamma, beta, alpha.
+        assert b.eval("shownExpIds") == [done_c, run_b, run_a]
+
+        # A plain click selects nothing; Ctrl-click one, then Shift-click for the range.
+        click(0)
+        assert b.eval("selectedExps.size") == 0
+        click(0, ctrlKey=True)
+        click(2, shiftKey=True)
+        assert sorted(b.eval("[...selectedExps]")) == sorted(ids)
+        assert b.eval("document.querySelectorAll('#exp-tbody .exp-row.selected').length") == 3
+        assert b.eval("document.getElementById('exp-selected').textContent") == "3 selected"
+        # Ctrl-click again drops one.
+        click(0, ctrlKey=True)
+        assert sorted(b.eval("[...selectedExps]")) == sorted([run_a, run_b])
+
+        # A selected row's ⋯ opens the selection's menu, only with verbs that apply.
+        b.eval(f"document.querySelector('#exp-row-{run_a} .vi-manage').click()")
+        assert menu() == ["2 experiments selected", "Pause 2", "Stop 2…", "Move to campaign…",
+                          "Delete 2 experiments…", "Clear selection"]
+        # An unselected row keeps its own menu.
+        b.eval(f"document.querySelector('#exp-row-{done_c} .vi-manage').click()")
+        assert menu()[0] == "Rename\u2026"
+
+        b.eval(f"document.querySelector('#exp-row-{run_a} .vi-manage').click()")
+        b.wait_for("!!document.querySelector('.row-menu')")
+        b.eval("[...document.querySelectorAll('.row-menu-item')].find(e => e.textContent === 'Pause 2').click()")
+        b.wait_for(f"(experiments.find(e => e.experiment_id === {json.dumps(run_b)}) || {{}}).status === 'paused'", timeout=10)
+        assert exp(run_a)["status"] == "paused" and exp(done_c)["status"] == "completed"
+
+        # Narrowing the search drops what it hides from the selection; Esc clears the rest.
+        search(tag + " alpha")
+        assert b.eval("[...selectedExps]") == [run_a]
+        b.eval("document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))")
+        assert b.eval("selectedExps.size") == 0
+        assert b.eval("document.getElementById('exp-selected').textContent") == ""
+
+        # Move and Delete take the whole selection, from a right-click.
+        search(tag)
+        b.wait_for("shownExpIds.length === 3")
+        click(0, ctrlKey=True)
+        click(2, shiftKey=True)
+        b.eval(f"window.mlPick = async () => {json.dumps(tag + '_moved')}")
+        b.eval(f"""document.querySelector('#exp-row-{run_b} .count-cell').dispatchEvent(
+            new MouseEvent('contextmenu', {{ bubbles: true, cancelable: true, clientX: 50, clientY: 50 }}))""")
+        b.wait_for("!!document.querySelector('.row-menu')")
+        b.eval("[...document.querySelectorAll('.row-menu-item')].find(e => e.textContent === 'Move to campaign…').click()")
+        b.wait_for("shownExpIds.length === 0", timeout=10)
+        assert {exp(e)["campaign"] for e in ids} == {tag + "_moved"}
+
+        b.goto(static_url(mgr, "experiments.html", campaign=tag + "_moved"))
+        b.wait_for("shownExpIds.length === 3")
+        click(0, ctrlKey=True)
+        click(2, shiftKey=True)
+        b.eval("window.confirmed = []; window.mlConfirm = async m => (confirmed.push(m), true)")
+        b.eval("bulkDelete()")
+        b.wait_for("document.querySelectorAll('#exp-tbody .exp-row').length === 0", timeout=10)
+        asked = b.eval("confirmed")
+        assert len(asked) == 1 and asked[0].startswith("Delete 3 experiments"), asked
+        assert not {e["experiment_id"] for e in ok(mgr, "GET", "/api/experiments")} & set(ids)
+        assert b.eval("selectedExps.size") == 0
+    finally:
+        b.close()
+
+
 @pytest.fixture(scope="module")
 def notes_mgr(tmp_path_factory):
     """A manager whose notes cite one experiment and one of its runs."""
@@ -135,6 +238,16 @@ def notes_mgr(tmp_path_factory):
     proc, server, _ = _start_manager(root, extra_args=("--notes", str(notes)))
     yield server, notes
     _teardown_manager(proc)
+
+
+def _view_icons(b, row):
+    """[label, count] for a row's view icons; count is None where the icon has none."""
+    return b.eval(f"""[...document.querySelector({json.dumps(row)}).querySelectorAll('.view-icons .vi:not(.vi-manage)')].map(x =>
+        [x.getAttribute('aria-label').replace(/^\\d+ /, ''), x.dataset.count ?? null])""")
+
+
+def _view_hrefs(b, row):
+    return b.eval(f"[...document.querySelector({json.dumps(row)}).querySelectorAll('.view-icons a')].map(a => a.getAttribute('href'))")
 
 
 def _menu_items(b):
@@ -185,50 +298,54 @@ def test_menus_and_citation_counts(notes_mgr):
         assert zero == ["SPAN", "0", True], zero
         headers = b.eval("[...document.querySelectorAll('#exp-table th')].map(th => th.textContent)")
         assert "Refs" in headers and "Notes" not in headers and "Traces" not in headers, headers
-        b.eval(f"document.querySelector('#exp-row-{eid} .btn-menu').click()")
-        b.wait_for("!!document.querySelector('.row-menu')")
-        assert _menu_items(b) == [["Results", "2"], ["Logs", "2"], ["Artifacts", "0"],
-                                  ["Code", None], ["Notes", "1"], ["Traces", "1"], ["Export", "2"]]
-        hrefs = b.eval("[...document.querySelectorAll('.row-menu a')].map(a => a.getAttribute('href'))")
+        # Each page is an icon button on the row, less Notes and Traces, which the
+        # Refs badges link to already.  Hovering one shows its count and name.
+        assert _view_icons(b, f"#exp-row-{eid}") == [["Results", "2"], ["Logs", "2"], ["Artifacts", "0"],
+                                                      ["Code", None], ["Export", "2"]]
+        b.eval(f"""document.querySelector('#exp-row-{eid} .vi[data-page=results]')
+            .dispatchEvent(new PointerEvent('pointerover', {{ bubbles: true }}))""")
+        tip = b.eval("(() => { const t = document.querySelector('.ml-hover-tip:not([hidden])'); return t && t.textContent; })()")
+        assert tip == "2 Results", tip
+        # The Refs badges say the same of theirs.
+        b.eval(f"""document.querySelector('#exp-row-{eid} .refs-cell .trace-ref')
+            .dispatchEvent(new PointerEvent('pointerover', {{ bubbles: true }}))""")
+        tip = b.eval("(() => { const t = document.querySelector('.ml-hover-tip:not([hidden])'); return t && t.textContent; })()")
+        assert tip == "1 Traces", tip
+        hrefs = _view_hrefs(b, f"#exp-row-{eid}")
         assert any("results.html?experiment=" + eid in h for h in hrefs), hrefs
         assert any("logs.html?experiment=" + eid in h for h in hrefs), hrefs
         assert any("files.html?experiment=" + eid in h for h in hrefs), hrefs
-        assert any("notes.html?mentions=" + eid in h for h in hrefs), hrefs
         assert any("export.html?experiment=" + eid in h for h in hrefs), hrefs
 
-        # Manage holds the verbs, Delete behind a divider.
+        # Manage is the last icon (⋯); it holds the verbs, Delete behind a divider.
+        assert b.eval(f"document.querySelector('#exp-row-{eid} .view-icons').lastElementChild.classList.contains('vi-manage')")
         b.eval(f"document.querySelector('#exp-row-{eid} .btn-manage').click()")
         b.wait_for("!!document.querySelector('.row-menu')")
         assert _menu_items(b) == [["Rename\u2026", None], ["Edit description\u2026", None],
                                   ["Move to campaign\u2026", None], ["Delete\u2026", None]]
         assert b.eval("document.querySelectorAll('.row-menu hr').length") == 1
 
-        # An experiment nothing cites still offers Notes (0): visible, inert.
-        b.eval(f"document.querySelector('#exp-row-{other} .btn-menu').click()")
-        b.wait_for("!!document.querySelector('.row-menu')")
-        assert _menu_items(b) == [["Results", "1"], ["Logs", "1"], ["Artifacts", "0"],
-                                  ["Code", None], ["Notes", "0"], ["Traces", "0"], ["Export", "1"]]
-        assert b.eval("""(() => { const it = [...document.querySelectorAll('.row-menu-item')]
-            .find(x => x.querySelector('.mi-label').textContent === 'Notes');
-            return it.tagName === 'SPAN' && it.classList.contains('disabled')
-                && it.title.includes('No note mentions'); })()""")
+        assert _view_icons(b, f"#exp-row-{other}") == [["Results", "1"], ["Logs", "1"], ["Artifacts", "0"],
+                                                        ["Code", None], ["Export", "1"]]
 
-        # Runs get the same two menus, and a count for their own citations.
+        # Runs get the same icons, less Export, and their own Manage menu.
         b.eval(f"toggleExpand({json.dumps(eid)})")
         b.wait_for(f"(jobsCache[{json.dumps(eid)}] || []).length === 2")
         b.wait_for(f"runRowsOf({json.dumps(eid)}).some(r => r.classList.contains('run-row'))")
-        b.eval(f"document.querySelector('#exp-tbody tr[data-runs-of={eid}] .btn-menu').click()")
-        b.wait_for("!!document.querySelector('.row-menu')")
-        assert _menu_items(b) == [["Results", None], ["Artifacts", None], ["Logs", None],
-                                  ["Code", None], ["Notes", "1"], ["Traces", None]]
-        run_hrefs = b.eval("[...document.querySelectorAll('.row-menu a')].map(a => a.getAttribute('href'))")
+        run_row = f"#exp-tbody tr.run-row[data-runs-of={eid}]"
+        # In the experiment's order, so each icon sits under its experiment's.
+        assert _view_icons(b, run_row) == [["Results", None], ["Logs", None], ["Artifacts", None], ["Code", None]]
+        run_hrefs = _view_hrefs(b, run_row)
         # Results goes to the run's experiment; the other pages carry the run.
         results_hrefs = [h for h in run_hrefs if h.startswith("results.html")]
         assert len(results_hrefs) == 1 and "run=" not in results_hrefs[0], run_hrefs
         assert f"experiment={eid}" in results_hrefs[0], run_hrefs
         assert all("run=" in h for h in run_hrefs
                    if not h.startswith(("results.html", "notes.html", "traces.html"))), run_hrefs
-        assert any("notes.html?mentions=run_a" in h for h in run_hrefs), run_hrefs
+        # The run's Refs badge counts and links its own citations.
+        run_note = b.eval(f"""(() => {{ const a = document.querySelector('{run_row} .refs-cell a.note-ref');
+            return a && [a.textContent, a.getAttribute('href')]; }})()""")
+        assert run_note and run_note[0] == "1" and "notes.html?mentions=run_a" in run_note[1], run_note
         b.eval(f"document.querySelector('#exp-tbody tr[data-runs-of={eid}] .btn-manage').click()")
         b.wait_for("!!document.querySelector('.row-menu')")
         assert _menu_items(b) == [["Rename\u2026", None], ["Move to experiment\u2026", None],

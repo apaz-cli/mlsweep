@@ -9,8 +9,7 @@ let _initDone = false;
 
 
 
-MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
+MLChrome.sidebar(document.getElementById("sidebar"));
 MLChrome.resizable(document.getElementById("file-tree"), { name: "artifacts_tree_width", min: 140, max: 520 });
 
 // ── State ──────────────────────────────────────────────────────────────────────
@@ -470,9 +469,7 @@ async function loadExperiment(eid) {
   document.getElementById("preview-pane").innerHTML = `<div class="placeholder">Click a run in the sidebar, then select a file.</div>`;
   document.getElementById("run-list").innerHTML = `<div style="color:var(--text-muted);font-size:12px;padding:4px">Loading…</div>`;
 
-  // Keep Results nav link in sync
-  document.getElementById("nav-results").href = pageHref("results.html", { experiment: eid });
-  MLCampaign.linkNav();
+  MLCampaign.setExperiment(eid);
 
   const expDl = document.getElementById("exp-dl-all");
   expDl.href = expZipURL(eid);
@@ -532,6 +529,7 @@ let allExps = [];      // every experiment, for the campaign list
 function clearExperiment() {
   loadGen++; browseSeq++; compareSeq++;
   loadedExp = null;
+  MLCampaign.setExperiment(null);
   jobs = []; fileCache = {}; checkedRuns.clear();
   browseRun = null; browseFile = null; compareFile = null;
   document.getElementById("exp-dl-all").style.visibility = "hidden";
@@ -555,14 +553,24 @@ function showCampaign() {
 }
 
 let expsSeq = 0;
+// On the first load, the list the last page fetched fills the sidebar now.
+let firstFetch = true;
 async function fetchExperiments() {
   const seq = ++expsSeq;
+  const cached = firstFetch && MLCampaign.cachedExperiments(INIT_EXP);
+  firstFetch = false;
+  if (cached) {
+    allExps = cached;
+    MLCampaign.follow(allExps, INIT_EXP);
+    showCampaign();
+  }
   try {
     const r = await apiFetch("/api/experiments");
     if (!r.ok) { if (seq === expsSeq) setConnStatus("disconnected"); return; }
     const exps = await r.json();
     if (seq !== expsSeq) return;
     allExps = exps;
+    MLCampaign.storeExperiments(exps);
     setConnStatus("connected");
     MLCampaign.follow(allExps, INIT_EXP);
     showCampaign();

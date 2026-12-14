@@ -20,9 +20,8 @@ h2 { font-size: 14px; font-weight: 700; color: var(--text-strong); }
 #exp-search { height: 24px; font-size: 12px; padding: 0 8px; flex: 0 1 220px; min-width: 140px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--text); }
 #exp-search:focus { outline: none; border-color: var(--accent); }
 #exp-filters { display: flex; gap: 4px; }
-.filter-chip { height: 24px; white-space: nowrap; font-size: 11px; padding: 0 9px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; font-family: inherit; }
-.filter-chip:hover { background: var(--btn-hover); }
-.filter-chip.active { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color); text-shadow: .35px 0 0 currentColor, -.35px 0 0 currentColor; }
+/* The common .chip, sized to the header's search box. */
+.filter-chip { height: 24px; font-size: 11px; padding: 0 9px; }
 .filter-chip .n { color: var(--text-muted); font-variant-numeric: tabular-nums; margin-left: 2px; }
 .filter-chip.active .n { color: inherit; }
 #exp-shown { font-size: 11px; color: var(--text-muted); }
@@ -51,6 +50,16 @@ a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--acce
 .exp-row.expanded td { background: var(--btn-hover); }
 .exp-toggle { cursor: pointer; font-size: 11px; color: var(--text-dim); user-select: none; margin-right: 6px; }
 .exp-name-cell { display: flex; align-items: center; }
+/* Selected experiments (Ctrl/Cmd-click, Shift-click for a range): each row a
+   rounded, tinted pill.  The pill is a layer behind the cells, inset from the
+   row's top and bottom, so selecting a row never changes its height.  Their ⋯
+   and right-click menus act on them all. */
+.exp-row.selected td, .exp-row.selected:hover td { position: relative; z-index: 0; background: none; }
+.exp-row.selected td::before { content: ""; position: absolute; inset: 3px 0; z-index: -1; background: color-mix(in srgb, var(--accent) 16%, transparent); }
+.exp-row.selected:hover td::before { background: color-mix(in srgb, var(--accent) 22%, transparent); }
+.exp-row.selected td:first-child::before { border-radius: 8px 0 0 8px; }
+.exp-row.selected td:last-child::before { border-radius: 0 8px 8px 0; }
+#exp-selected { font-size: 11px; font-weight: 600; color: var(--accent-text); font-variant-numeric: tabular-nums; }
 .exp-name { font-weight: 600; color: var(--text-strong); }
 /* The description on hover: a fixed panel, large enough to read, that never
    widens a row or gets clipped by the table's scroll box. */
@@ -108,6 +117,7 @@ a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--acce
 <script src="dialog.js"></script>
 <script src="viewmenu.js"></script>
 <script src="campaign.js"></script>
+<script src="actions.js"></script>
 </head>
 <body>
 <nav data-page="experiments"></nav>
@@ -118,12 +128,13 @@ a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--acce
     <label id="campaign-bar">Campaign <select id="campaign-select"></select></label>
     <input id="exp-search" type="search" placeholder="Search experiments…" autocomplete="off" spellcheck="false" title="Match words in the name, ID or note">
     <div id="exp-filters">
-      <button class="filter-chip active" data-filter="all" title="Show every experiment">All <span class="n"></span></button>
-      <button class="filter-chip" data-filter="running" title="Show only experiments still running, waiting to start or paused">Running <span class="n"></span></button>
-      <button class="filter-chip" data-filter="completed" title="Show only experiments that finished with no failed runs">Completed <span class="n"></span></button>
-      <button class="filter-chip" data-filter="failed" title="Show only experiments that were aborted or have failed runs">Failed <span class="n"></span></button>
+      <button class="chip filter-chip active" data-filter="all" title="Show every experiment">All <span class="n"></span></button>
+      <button class="chip filter-chip" data-filter="running" title="Show only experiments still running, waiting to start or paused">Running <span class="n"></span></button>
+      <button class="chip filter-chip" data-filter="completed" title="Show only experiments that finished with no failed runs">Completed <span class="n"></span></button>
+      <button class="chip filter-chip" data-filter="failed" title="Show only experiments that were aborted or have failed runs">Failed <span class="n"></span></button>
     </div>
     <span id="exp-shown"></span>
+    <span id="exp-selected"></span>
   </div>
   <div id="error-msg" style="display:none"></div>
   <div id="empty-msg" style="display:none"></div>
@@ -140,7 +151,7 @@ a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--acce
         <th style="width:6%;text-align:right">Finished</th>
         <th style="width:11%">Submitted</th>
         <th style="width:5%" title="Notes that mention it, and the agent traces that submitted it">Refs</th>
-        <th style="width:11%">Actions</th>
+        <th style="width:1%">Actions</th>
       </tr>
     </thead>
     <tbody id="exp-tbody"></tbody>

@@ -17,8 +17,7 @@ const INIT_VIEW = {
 };
 let _viewFromUrl = false;  // set while INIT_EXP's first load applies INIT_VIEW
 
-MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
+MLChrome.sidebar(document.getElementById("sidebar"));
 
 // ── Constants & state (from visualize.py verbatim) ────────────────────────────
 
@@ -279,21 +278,19 @@ function buildCurvesChart() {
     runs = runs.filter(r => colorBy in r.combo);
 
   const isMetricColor = colorBy.startsWith("_m:");
-  let getColor, getGroup, showLegendFor, legendGroupTitle;
+  let getColor, getGroup, showLegendFor;
 
   if (isMetricColor) {
     const colorMap_ = metricColorsForRuns(DATA.runs, colorBy.slice(3));
     getColor        = r     => colorMap_.get(r.hash) || "#888";
     getGroup        = r     => r.hash;
     showLegendFor   = ()    => false;
-    legendGroupTitle = ()   => undefined;
   } else {
     const cmap      = colorMap(DATA.dims[colorBy] || []);
     const firstSeen = new Set();
     getColor  = r => cmap[r.combo[colorBy]] || "#888";
     getGroup  = r => String(r.combo[colorBy]);
     showLegendFor   = group => { const f = !firstSeen.has(group); if (f) firstSeen.add(group); return f; };
-    legendGroupTitle = (group, isFirst) => isFirst ? { text: colorBy, font: { size: 11 } } : undefined;
   }
 
   const plotBg   = cssVar("--plot-bg");
@@ -301,10 +298,16 @@ function buildCurvesChart() {
   const plotText = cssVar("--plot-text");
 
   const mcache = METRIC_CACHE[metric] || {};
+  // The legend has entries of its own (after the run traces), so dimming the
+  // runs around a highlighted one never greys out the legend.
+  const legendTraces = [];
   const lineTraces = runs.map(r => {
     const color   = getColor(r);
     const group   = getGroup(r);
-    const isFirst = showLegendFor(group);
+    if (showLegendFor(group)) {
+      legendTraces.push({ x: [null], y: [null], mode: "lines", line: { color, width: 2 },
+                          name: group, legendgroup: group, showlegend: true, hoverinfo: "skip" });
+    }
     const mdata   = mcache[r.hash] || {};
     return {
       x: mdata.steps  || [],
@@ -313,8 +316,7 @@ function buildCurvesChart() {
       line: { color, width: 1.5 },
       name: group,
       legendgroup: group,
-      legendgrouptitle: legendGroupTitle(group, isFirst),
-      showlegend: isFirst,
+      showlegend: false,
       hovertemplate: `<b>${escHtml(r.name)}</b><br>` + hoverText(r.combo) + "<br><b>step</b>: %{x}<br><b>" + metric + "</b>: %{y:.4f}<extra></extra>",
       customdata: [comboLabel(r.combo, colorBy)],
     };
@@ -339,14 +341,18 @@ function buildCurvesChart() {
     };
   });
 
-  const traces = [...lineTraces, ...dotTraces];
+  const traces = [...lineTraces, ...dotTraces, ...legendTraces];
+  _chartRunColors = runs.map(getColor);
+  _chartRunGroups = isMetricColor ? [] : runs.map(getGroup);
+  if (selectedGroup !== null && !_chartRunGroups.includes(selectedGroup)) selectedGroup = null;
 
   Plotly.react("chart-curves", traces, {
     margin: { t: 20, r: 20, b: 50, l: 60 },
     xaxis: { title: "step", gridcolor: plotGrid, color: plotText, ...integerTicks(lineTraces.flatMap(t => t.x.length ? [t.x[0], t.x[t.x.length - 1]] : [])) },
     yaxis: { title: metric, gridcolor: plotGrid, color: plotText, autorange: true },
     paper_bgcolor: plotBg, plot_bgcolor: plotBg,
-    legend: { groupclick: "toggleitem", font: { size: 11, color: plotText } },
+    legend: { groupclick: "toggleitem", itemdoubleclick: false, font: { size: 11, color: plotText },
+              title: isMetricColor ? undefined : { text: colorBy, font: { size: 11, color: plotText } } },
     hovermode: "closest",
   }, { responsive: true, scrollZoom: true, displaylogo: false });
 
@@ -355,6 +361,8 @@ function buildCurvesChart() {
   runs.forEach((r, i) => { _traceIndexMap[r.hash] = i; });
   _chartRunHashes = runs.map(r => r.hash);
   if (selectedRun && !_chartRunHashes.includes(selectedRun)) selectedRun = null;
+  hoveredCurve = null;
+  document.getElementById("chart-curves")._mlStyleKey = null;   // react drew the traces afresh
   bindCurveEvents();
   applyRunSelection();
 
@@ -370,11 +378,19 @@ function buildCurvesChart() {
     }
     LAST_EMA_S[metric][r.hash] = s;
   }
+}
 
-  const liveCount = runs.filter(r => LIVE_RUNS.has(r.hash)).length;
+// How many runs the chart draws, out of the experiment's; with a legend value
+// picked, how many of those it picks out.
+function renderCurvesStatus() {
+  if (activeTab !== "curves" || !DATA) return;
+  const shown = _chartRunHashes.length;
+  const live = _chartRunHashes.filter(h => LIVE_RUNS.has(h)).length;
+  const count = selectedGroup !== null
+    ? `${_chartRunGroups.filter(g => g === selectedGroup).length} / ${shown} runs highlighted`
+    : `${shown} / ${DATA.runs.length} runs visible`;
   document.getElementById("status").innerHTML =
-    `${runs.length} / ${DATA.runs.length} runs visible` +
-    (liveCount ? `  •  ${liveCount} live` : "") + hiddenNote();
+    count + (live ? `  •  ${live} live` : "") + hiddenNote();
 }
 
 // ── Highlight and click-to-filter (curves tab) ───────────────────────────────
@@ -389,19 +405,127 @@ function setSelectedRun(hash) {
   applyRunSelection();
 }
 
-function applyRunSelection() {
+let _chartRunColors = [];   // each run trace's color, in _chartRunHashes order
+let _chartRunGroups = [];   // each run's color-by value, in the same order (none when coloring by a metric)
+let selectedGroup = null;   // a legend value whose runs are picked out, or null
+let hoveredCurve = null;    // the run under the pointer on the curves chart
+
+// "#rrggbb", "#rgb" or "rgb(r,g,b)" with alpha *a*.  The runs dim through
+// their colors rather than trace opacity: Chrome draws a faint band across the
+// plot where many semi-transparent trace groups overlap.
+function withAlpha(color, a) {
+  if (a >= 1) return color;
+  let m = /^#([0-9a-f]{3})$/i.exec(color);
+  if (m) color = "#" + [...m[1]].map(c => c + c).join("");
+  m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(color);
+  if (m) return `rgba(${parseInt(m[1], 16)},${parseInt(m[2], 16)},${parseInt(m[3], 16)},${a})`;
+  m = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i.exec(color);
+  return m ? `rgba(${m[1]},${m[2]},${m[3]},${a})` : color;
+}
+
+// The highlighted run stands out; the run under the pointer thickens, so it
+// is clear which one a click picks.
+// A picked legend value keeps its runs bright and dims the rest the same way.
+function curveStyle(hash, i) {
+  const sel = hash === selectedRun, hov = hash === hoveredCurve;
+  if (selectedRun) return { alpha: sel ? 1 : hov ? 0.65 : 0.12, width: sel ? 2.6 : hov ? 2.2 : 1.5 };
+  if (selectedGroup !== null) {
+    const inGroup = _chartRunGroups[i] === selectedGroup;
+    return { alpha: inGroup || hov ? 1 : 0.12, width: hov ? 2.6 : inGroup ? 2 : 1.5 };
+  }
+  if (hoveredCurve) return { alpha: hov ? 1 : 0.45, width: hov ? 2.6 : 1.5 };
+  return { alpha: 1, width: 1.5 };
+}
+
+// Click a legend entry to pick out its runs, again (or Esc) to stop.  The
+// filters stay as they are: the legend only highlights.
+function setSelectedGroup(val) {
+  selectedGroup = val;
+  if (val !== null && selectedRun && _chartRunGroups[_chartRunHashes.indexOf(selectedRun)] !== val) selectedRun = null;
+  syncUrl();
+  applyRunSelection();
+}
+
+// A copy of the highlighted run's line as the last trace, so it is drawn over
+// the others.  (Plotly's zorder would do it, but it stops hover working.)
+// The copy ignores the pointer, which reaches the run's own trace below.
+const OVERLAY = "selected-overlay";
+function syncSelectedOverlay() {
+  const gd = document.getElementById("chart-curves");
+  if (!gd.data) return;
+  const at = gd.data.findIndex(t => t.meta === OVERLAY);
+  const i = selectedRun ? _chartRunHashes.indexOf(selectedRun) : -1;
+  if (i < 0 || !gd.data[i]) {
+    if (at >= 0) Plotly.deleteTraces(gd, at);
+    return;
+  }
+  const color = _chartRunColors[i] || "#888";
+  if (at >= 0) {
+    Plotly.restyle(gd, { x: [gd.data[i].x], y: [gd.data[i].y], "line.color": color }, [at]);
+  } else {
+    Plotly.addTraces(gd, { x: gd.data[i].x, y: gd.data[i].y, mode: "lines", line: { color, width: 2.6 },
+                           hoverinfo: "skip", showlegend: false, meta: OVERLAY });
+  }
+}
+
+function applyCurveStyles() {
   const n = _chartRunHashes.length;
   const gd = document.getElementById("chart-curves");
-  if (n && gd.data && gd.data.length === 2 * n) {
-    const on = i => !selectedRun || _chartRunHashes[i] === selectedRun;
-    const idx = [...Array(2 * n).keys()];
-    Plotly.restyle(gd, {
-      opacity: idx.map(i => on(i % n) ? 1 : 0.12),
-      "line.width": idx.map(i => selectedRun && on(i % n) ? 2.6 : 1.5),
-    }, idx);
-  }
-  renderRunBar();
+  if (!n || !gd.data || gd.data.length < 2 * n) return;
+  const st = _chartRunHashes.map(curveStyle);
+  const colors = st.map((x, i) => withAlpha(_chartRunColors[i] || "#888", x.alpha));
+  const widths = st.map(x => x.width);
+  // One pass over the lines and their end dots, and none when nothing changed.
+  const key = colors.join() + "|" + widths.join();
+  if (gd._mlStyleKey === key) return;
+  gd._mlStyleKey = key;
+  Plotly.restyle(gd, { "line.color": [...colors, ...colors], "line.width": [...widths, ...widths],
+                       "marker.color": [...colors, ...colors] }, [...Array(2 * n).keys()]);
 }
+
+function applyRunSelection() {
+  applyCurveStyles();
+  syncSelectedOverlay();
+  renderRunBar();
+  renderCurvesStatus();
+}
+
+// ↑/↓ (or k/j) step the highlight through the runs on the chart, best final
+// value first (lowest unless the Optimization tab says to maximize).
+function finalValue(hash) {
+  const vals = ((METRIC_CACHE[metric] || {})[hash] || {}).values || [];
+  for (let i = vals.length - 1; i >= 0; i--) if (vals[i] !== null && isFinite(vals[i])) return vals[i];
+  return null;
+}
+
+// Within the picked legend value, if there is one.
+function rankedRuns() {
+  const finals = new Map(_chartRunHashes.map(h => [h, finalValue(h)]));
+  const pool = selectedGroup === null ? _chartRunHashes
+    : _chartRunHashes.filter((h, i) => _chartRunGroups[i] === selectedGroup);
+  return [...pool].sort((a, b) => {
+    const x = finals.get(a), y = finals.get(b);
+    if (x === null || y === null) return (x === null) - (y === null);
+    return optMinimize ? x - y : y - x;
+  });
+}
+
+function stepSelectedRun(delta) {
+  const order = rankedRuns();
+  if (!order.length) return;
+  const at = order.indexOf(selectedRun);
+  const next = at < 0 ? (delta > 0 ? 0 : order.length - 1) : Math.max(0, Math.min(order.length - 1, at + delta));
+  setSelectedRun(order[next]);
+}
+
+document.addEventListener("keydown", e => {
+  if (activeTab !== "curves" || e.ctrlKey || e.metaKey || e.altKey || e.defaultPrevented) return;
+  if (e.target.closest?.("input, textarea, select, [contenteditable]") || document.querySelector(".ml-dialog-backdrop, .ml-ctx")) return;
+  const delta = { ArrowDown: 1, j: 1, ArrowUp: -1, k: -1 }[e.key];
+  if (!delta) return;
+  e.preventDefault();
+  stepSelectedRun(delta);
+});
 
 function bindCurveEvents() {
   const gd = document.getElementById("chart-curves");
@@ -415,15 +539,27 @@ function bindCurveEvents() {
     const hash = _chartRunHashes[pt.curveNumber % _chartRunHashes.length];
     setSelectedRun(hash === selectedRun ? null : hash);
   });
-  // Right-click a curve: the run under the pointer, as plotly last hovered it.
-  let hoveredRun = null;
+  // The run under the pointer: thickened while there, and what a right-click names.
   gd.on("plotly_hover", e => {
     const pt = e.points && e.points[0];
-    hoveredRun = pt && _chartRunHashes.length ? _chartRunHashes[pt.curveNumber % _chartRunHashes.length] : null;
+    const n = _chartRunHashes.length;
+    const hash = pt && n && pt.curveNumber < 2 * n ? _chartRunHashes[pt.curveNumber % n] : null;
+    clearTimeout(unhoverTimer);
+    if (hash !== hoveredCurve) { hoveredCurve = hash; applyCurveStyles(); }
   });
-  gd.on("plotly_unhover", () => { hoveredRun = null; });
+  // Moving along a curve unhovers and hovers again; wait a moment so that is
+  // not a redraw each way.
+  let unhoverTimer = null;
+  gd.on("plotly_unhover", () => {
+    clearTimeout(unhoverTimer);
+    unhoverTimer = setTimeout(() => {
+      if (hoveredCurve === null) return;
+      hoveredCurve = null;
+      applyCurveStyles();
+    }, 80);
+  });
   gd.addEventListener("contextmenu", e => {
-    const r = hoveredRun && DATA && DATA.runs.find(x => x.hash === hoveredRun);
+    const r = hoveredCurve && DATA && DATA.runs.find(x => x.hash === hoveredCurve);
     if (!r) return;
     const items = mlEntityMenuItems(DATA.experiment, r.hash, { title: r.name, skip: "results", codeFiles: JOBS.get(r.hash)?.code_files });
     items.splice(1, 0,
@@ -435,23 +571,18 @@ function bindCurveEvents() {
   });
   // A click that hit no curve (and was not the end of a zoom drag) clears.
   gd.addEventListener("mousedown", e => { downAt = [e.clientX, e.clientY]; });
+  // Only a click in the plot area itself (not the legend or the toolbar).
   gd.addEventListener("click", e => {
     const moved = downAt && Math.hypot(e.clientX - downAt[0], e.clientY - downAt[1]) > 4;
-    if (moved || e.target.closest(".modebar, .legend")) return;
-    setTimeout(() => { if (Date.now() - lastCurveClick > 300 && selectedRun) setSelectedRun(null); }, 0);
+    if (moved || !e.target.closest?.(".nsewdrag")) return;
+    setTimeout(() => { if (Date.now() - lastCurveClick > 300) clearHighlight(); }, 0);
   });
+  // The layout turns off the legend's double-click, so Plotly reports each
+  // click at once instead of waiting to see whether a second follows.
   gd.on("plotly_legendclick", e => {
     const val = e.data[e.curveNumber]?.legendgroup;
     if (val === undefined || colorBy.startsWith("_m:")) return false;
-    const set = filters[colorBy];
-    if (set.has(val)) set.delete(val); else set.add(val);
-    filtersChanged();
-    return false;
-  });
-  gd.on("plotly_legenddoubleclick", e => {
-    const val = e.data[e.curveNumber]?.legendgroup;
-    if (val === undefined || colorBy.startsWith("_m:")) return false;
-    showOnly(colorBy, val);
+    setSelectedGroup(val === selectedGroup ? null : val);
     return false;
   });
 }
@@ -480,80 +611,192 @@ function showHiddenRuns() {
   buildActiveChart();
 }
 
+// The bar reads as a path: the experiment, then the legend value picked out,
+// then the highlighted run, each step with its × to drop it.  The buttons on
+// the right are for the last step.
 function renderRunBar() {
   const r = selectedRun && activeTab === "curves" && DATA ? DATA.runs.find(x => x.hash === selectedRun) : null;
-  document.getElementById("exp-bar").hidden = !!r;
-  document.getElementById("run-bar-main").hidden = !r;
-  if (r) renderRunSummary(r); else renderExpSummary();
+  renderExpSummary(!!r);
+  renderCrumbs(r);
+  if (r) renderRunLinks(r);
   MLStepTimer.tick();
 }
 
-// The bar's page buttons: the same entries, order and counts as the View menu.
-function viewButtons(items) {
-  return items.filter(it => it && it.label).map(it => {
-    const count = it.count != null ? `<span class="rb-c">${escHtml(it.count)}</span>` : "";
-    const title = it.title ? ` title="${escHtml(it.title)}"` : "";
-    return it.href && !it.disabled
-      ? `<a class="btn-link" href="${escHtml(MLCampaign.href(it.href))}"${title}>${escHtml(it.label)}${count}</a>`
-      : `<span class="btn-link disabled"${title}>${escHtml(it.label)}${count}</span>`;
-  }).join("");
+function renderCrumbs(r) {
+  const el = document.getElementById("crumbs");
+  const sep = `<span class="crumb-sep">›</span>`;
+  let html = "";
+  if (selectedGroup !== null && activeTab === "curves") {
+    const n = _chartRunGroups.filter(g => g === selectedGroup).length;
+    const label = `<span class="rb-k">${escHtml(colorBy)} =</span> ${escHtml(selectedGroup)} · ${n} run${n === 1 ? "" : "s"}`;
+    html += sep + `<span class="crumb crumb-group">`
+      + (r ? `<button class="crumb-label" title="Back to these runs" ${act("setSelectedRun", null)}>${label}</button>`
+           : `<span class="crumb-label">${label}</span>`)
+      + `<button class="crumb-x" title="Stop picking out these runs" aria-label="Stop picking out these runs" ${act("setSelectedGroup", null)}>×</button></span>`;
+  }
+  if (r) {
+    const color = _chartRunColors[_chartRunHashes.indexOf(r.hash)] || "#888";
+    const job = JOBS.get(r.hash);
+    const settings = orderedComboEntries(r.combo, null).map(([k, v]) => `${k}=${v}`).join("  ");
+    const tip = [r.name !== r.hash ? r.hash : "", settings].filter(Boolean).join("\n");
+    html += sep + `<span class="crumb crumb-run">`
+      + `<span class="color-swatch" style="background:${escHtml(color)}"></span>`
+      + `<span class="rb-name" title="${escHtml(tip)}" ${mlEntityAttrs(DATA.experiment, r.hash, { title: r.name, skip: "results", codeFiles: job?.code_files })}>${escHtml(r.name)}</span>`
+      + (job ? `<span class="rb-status"${job.reason ? ` title="${escHtml(job.reason)}"` : ""}>${badge(job.status)}</span>` : "")
+      + rankHtml(r.hash)
+      + `<button class="crumb-x" title="Clear the highlight (Esc)" aria-label="Clear the highlight" ${act("setSelectedRun", null)}>×</button></span>`;
+  }
+  el.innerHTML = html;
+  // The steps give the counts, so the bar's status line steps aside for them.
+  document.getElementById("exp-bar").classList.toggle("picking", !!html);
 }
 
-function renderRunSummary(r) {
-  const color = document.getElementById("chart-curves").data?.[_chartRunHashes.indexOf(r.hash)]?.line?.color || "#888";
+// ── The bar's buttons ─────────────────────────────────────────────────────────
+// The pages an experiment or run leads to as icon buttons, as on the
+// Experiments page, then downloads, and the ⋯ menu of what can be changed.
+const BAR_ICONS = {
+  download: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="3" rx="0.8"/><path d="M2.5 5.5v8h11v-8"/><path d="M8 7.5v4m-1.8-1.8L8 11.5l1.8-1.8"/></svg>',
+  hide: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/><path d="M2.5 13.5l11-11"/></svg>',
+  clear: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="M4 4l8 8M12 4l-8 8"/></svg>',
+};
+const SEP = '<span class="vi-sep"></span>';
+
+
+function toggleExpDownloads() {
+  const e = MLActions.expUrl(LOADED_EXP);
+  toggleMenu(this, `dl:${LOADED_EXP}`, [
+    { label: "Metrics (zip)", href: authURL(`${e}/metrics.zip`) },
+    { label: "Logs (zip)", href: authURL(`${e}/logs.zip`) },
+    { label: "Artifacts (zip)", href: authURL(`${e}/artifacts.zip`) },
+    { label: "Everything (zip)", href: authURL(`${e}/download`), divider: true },
+  ]);
+}
+
+function toggleRunDownloads(runId) {
+  const j = `${MLActions.expUrl(LOADED_EXP)}/jobs/${encodeURIComponent(runId)}`;
+  toggleMenu(this, `dl:${LOADED_EXP}/${runId}`, [
+    { label: "Training log", href: authURL(`${j}/logs`) },
+    { label: "Artifacts (zip)", href: authURL(`${j}/artifacts.zip`) },
+  ]);
+}
+
+function toggleExpManage() {
+  const exp = ALL_EXPS.find(e => e.experiment_id === LOADED_EXP) || {};
+  const st = exp.status;
+  const items = [
+    { label: "Rename…", act: act("barRenameExperiment") },
+    { label: "Edit description…", act: act("editDescription") },
+    { label: "Copy experiment ID", act: act("copyText", LOADED_EXP, "Copied the experiment ID") },
+  ];
+  const verbs = [];
+  if (st === "running") verbs.push({ label: "Pause", act: act("barSetStatus", "paused") });
+  if (st === "paused") verbs.push({ label: "Unpause", act: act("barSetStatus", "running") });
+  if (st === "running" || st === "paused") verbs.push({ label: "Stop…", act: act("barSetStatus", "aborted"), danger: true });
+  if (verbs.length) items.push({ ...verbs[0], divider: true }, ...verbs.slice(1));
+  items.push({ label: "Move to campaign…", act: act("barMoveExperiment"), divider: true });
+  items.push({ label: "Delete…", act: act("barDeleteExperiment"), danger: true });
+  toggleMenu(this, `manage:${LOADED_EXP}`, items);
+}
+
+function toggleRunManage(runId) {
+  const j = JOBS.get(runId) || {};
+  const items = [
+    { label: "Rename…", act: act("barRenameRun", runId) },
+    { label: "Copy run ID", act: act("copyText", runId, "Copied the run ID") },
+  ];
+  const verbs = [];
+  if (MLActions.RUN.active.includes(j.status)) verbs.push({ label: "Cancel", act: act("barRunAction", runId, "cancel"), danger: true });
+  if (MLActions.RUN.unsuccessful.includes(j.status)) verbs.push({ label: "Retry", act: act("barRunAction", runId, "retry") });
+  if (verbs.length) items.push({ ...verbs[0], divider: true }, ...verbs.slice(1));
+  if (MLActions.RUN.finished.includes(j.status)) {
+    items.push({ label: "Move to experiment…", act: act("barMoveRun", runId), divider: true });
+    items.push({ label: "Delete…", act: act("barPurgeRun", runId), danger: true });
+  }
+  toggleMenu(this, `manage:${LOADED_EXP}/${runId}`, items);
+}
+
+async function barRenameExperiment() {
+  const exp = ALL_EXPS.find(e => e.experiment_id === LOADED_EXP);
+  if (!exp) return;
+  const name = await MLActions.renameExperiment(exp);
+  if (name === null) return;
+  exp.name = name;
+  await refreshExperiments();
+  document.getElementById("exp-name").textContent = name;
+}
+
+async function barSetStatus(status) {
+  const exp = ALL_EXPS.find(e => e.experiment_id === LOADED_EXP);
+  if (!await MLActions.setStatus(LOADED_EXP, status)) return;
+  if (exp) exp.status = status;
+  renderRunBar();
+  refreshExperiments();
+}
+
+async function barMoveExperiment() {
+  const exp = ALL_EXPS.find(e => e.experiment_id === LOADED_EXP);
+  if (!exp) return;
+  const target = await MLActions.moveToCampaign(exp, ALL_EXPS);
+  if (!target) return;
+  // Follow it, so it stays on screen in its new campaign.
+  exp.campaign = target;
+  if (MLCampaign.get() !== MLCampaign.ALL) MLCampaign.set(target);
+  await refreshExperiments();
+}
+
+async function barDeleteExperiment() {
+  if (await MLActions.deleteExperiment(LOADED_EXP)) await refreshExperiments();
+}
+
+async function barRenameRun(runId) {
+  const j = JOBS.get(runId);
+  const label = await mlRenameRun(LOADED_EXP, runId, j?.label);
+  if (label !== undefined && j) j.label = label;   // the legend follows over the experiment's stream
+}
+
+async function barRunAction(runId, action) {
+  if (await postRunAction(LOADED_EXP, runId, action)) _scheduleJobRefresh(LOADED_EXP);
+}
+
+async function barMoveRun(runId) {
+  if (await MLActions.moveRun(LOADED_EXP, runId, ALL_EXPS)) await loadExperiment(LOADED_EXP);
+}
+
+async function barPurgeRun(runId) {
+  if (await MLActions.purgeRun(LOADED_EXP, runId)) await loadExperiment(LOADED_EXP);
+}
+
+// Where the highlighted run places by final value, and the keys that move on.
+function rankHtml(hash) {
+  const order = rankedRuns(), at = order.indexOf(hash);
+  if (at < 0 || order.length < 2) return "";
+  const tip = `By final ${metric}, ${optMinimize ? "lowest" : "highest"} first. ↑/↓ or k/j for the next.`;
+  return `<span class="rb-rank" title="${escHtml(tip)}">${ordinal(at + 1)} of ${order.length}</span>`;
+}
+
+function ordinal(n) {
+  const s = ["th", "st", "nd", "rd"], v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+}
+
+function renderRunLinks(r) {
   const job = JOBS.get(r.hash);
-  const pills = orderedComboEntries(r.combo, null).map(([k, v]) =>
-    `<button class="rb-pill" title="Show only runs with ${escHtml(k)}=${escHtml(v)} (again to show all)" ${act("showOnly", k, v)}>`
-    + `<span class="rb-k">${escHtml(k)}</span>=${escHtml(v)}</button>`).join("");
-  document.getElementById("run-bar-main").innerHTML =
-    `<span class="color-swatch" style="background:${escHtml(color)}"></span>`
-    + `<span class="rb-name" title="${escHtml(r.hash)}" ${mlEntityAttrs(DATA.experiment, r.hash, { title: r.name, skip: "results", codeFiles: job?.code_files })}>${escHtml(r.name)}</span>`
-    + (job ? `<span class="rb-status"${job.reason ? ` title="${escHtml(job.reason)}"` : ""}>${badge(job.status)}</span>` : "")
-    + `<span class="rb-pills">${pills}</span>`;
-  fitPills();
   document.getElementById("run-bar-links").innerHTML =
-    viewButtons(MLViews.runItems(DATA.experiment, r.hash, { skip: "results", codeFiles: job?.code_files }))
-    + `<button class="btn-link" title="Hide this run from the charts" ${act("hideRun", r.hash)}>Hide</button>`
-    + `<button class="btn-link" title="Clear the highlight (Esc)" ${act("setSelectedRun", null)}>✕</button>`;
+    viewIconsHtml(MLViews.runItems(DATA.experiment, r.hash, { codeFiles: job?.code_files }), {
+      skip: ["results"], inline: true, whose: "this run", manage: act("toggleRunManage", r.hash),
+      extra: SEP + iconButtonHtml(BAR_ICONS.download, "Download this run's log or files", `aria-haspopup="true" ${act("toggleRunDownloads", r.hash)}`, { cls: "btn-menu" })
+        + iconButtonHtml(BAR_ICONS.hide, "Hide this run", act("hideRun", r.hash)),
+    });
 }
 
-// The bar has one line, so settings that do not fit fold into a "+N" pill
-// whose menu filters the same way the pills do.
-function fitPills() {
-  const box = document.querySelector("#run-bar-main:not([hidden]) .rb-pills");
-  if (!box) return;
-  box.querySelector(".rb-more")?.remove();
-  const pills = [...box.querySelectorAll(".rb-pill")];
-  pills.forEach(p => { p.hidden = false; });
-  if (box.scrollWidth <= box.clientWidth) return;
-  const more = document.createElement("button");
-  more.className = "rb-pill rb-more";
-  more.dataset.act = "morePills";
-  box.append(more);
-  let n = 0;
-  do {
-    pills[pills.length - 1 - n].hidden = true;
-    n++;
-    more.textContent = `+${n}`;
-  } while (n < pills.length && box.scrollWidth > box.clientWidth);
-  more.title = pills.filter(p => p.hidden).map(p => p.textContent).join("\n");
-}
-
-function morePills() {
-  const items = [...this.parentNode.querySelectorAll(".rb-pill[hidden]")].map(p => {
-    const [k, v] = JSON.parse(p.dataset.args);
-    return { label: `${k}=${v}`, title: p.title, run: () => showOnly(k, v) };
-  });
-  const r = this.getBoundingClientRect();
-  mlMenuAt(r.left, r.bottom + 2, items);
-}
-window.addEventListener("resize", fitPills);
 
 // No run highlighted: the experiment's status and run counts by status (the
 // name and the chart's status line are fixed elements beside them), and its
 // other pages.
 const COUNT_ORDER = ["running", "dispatched", "pending", "done", "failed", "xfailed", "cancelled", "pruned"];
-function renderExpSummary() {
+// The experiment's status, then its runs by status unless a run is
+// highlighted (which needs the room), and its buttons when they are the bar's.
+function renderExpSummary(compact) {
   const countsEl = document.getElementById("exp-bar-counts");
   const links = document.getElementById("run-bar-links");
   const expId = LOADED_EXP;
@@ -562,14 +805,18 @@ function renderExpSummary() {
     return;
   }
   const exp = ALL_EXPS.find(e => e.experiment_id === expId);
+  // With a run highlighted the run's own status is the one that matters.
+  if (compact) { countsEl.innerHTML = ""; return; }
   const counts = {};
   for (const j of JOBS.values()) counts[j.status] = (counts[j.status] || 0) + 1;
   const statuses = Object.keys(counts).sort((a, b) =>
     (COUNT_ORDER.indexOf(a) + 1 || 99) - (COUNT_ORDER.indexOf(b) + 1 || 99));
-  countsEl.innerHTML = (exp?.status ? badge(exp.status) : "")
-    + statuses.map(st => badge(st, `${counts[st]} ${st}`)).join("");
-  links.innerHTML = viewButtons(MLViews.expItems(expId, { skip: "results" }))
-    + `<a class="btn-link" href="${escHtml(authURL(`/api/experiments/${encodeURIComponent(expId)}/metrics.zip`))}" title="Download all of this experiment's metrics as a zip">Metrics ↓</a>`;
+  countsEl.innerHTML = (exp?.status ? badge(exp.status) : "") + statuses.map(st => badge(st, `${counts[st]} ${st}`)).join("");
+  const whose = exp?.name || expId;
+  links.innerHTML = viewIconsHtml(MLViews.expItems(expId), {
+    skip: ["results"], inline: true, whose, manage: act("toggleExpManage"),
+    extra: SEP + iconButtonHtml(BAR_ICONS.download, `Download ${whose}'s metrics, logs or files`, `aria-haspopup="true" ${act("toggleExpDownloads")}`, { cls: "btn-menu" }),
+  });
 }
 MLViews.onChange(renderRunBar);
 
@@ -579,8 +826,14 @@ function hiddenNote() {
     : "";
 }
 
+// The highlighted run goes first, then the picked legend value.
+function clearHighlight() {
+  if (selectedRun) setSelectedRun(null);
+  else if (selectedGroup !== null) setSelectedGroup(null);
+}
+
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && selectedRun && !e.target.closest("input, textarea, select")) setSelectedRun(null);
+  if (e.key === "Escape" && !e.target.closest("input, textarea, select")) clearHighlight();
 });
 
 // ── Tab: Sensitivity (from visualize.py verbatim) ────────────────────────────
@@ -1075,6 +1328,7 @@ function clearExperiment() {
   _loadSeq++;  // a load still in flight is for the experiment just cleared
   _flushGen++;
   LOADED_EXP = null;
+  MLCampaign.setExperiment(null);
   if (_wsReconnTimer) { clearTimeout(_wsReconnTimer); _wsReconnTimer = null; }
   if (_ws) { _ws.onclose = null; _ws.close(); _ws = null; }
   clearTimeout(_jobRefreshTimer);
@@ -1083,7 +1337,7 @@ function clearExperiment() {
   purgeCharts();
   document.getElementById("main").classList.remove("no-metrics");
   ["metric-sel", "color-by", "filters"].forEach(id => { document.getElementById(id).innerHTML = ""; });
-  JOBS = new Map(); selectedRun = null;
+  JOBS = new Map(); selectedRun = null; selectedGroup = null;
   renderRunBar();
   syncUrl();
   const el = document.getElementById("exp-name");
@@ -1246,11 +1500,9 @@ function _flushPendingMetrics(gen = _flushGen) {
     if (lineIdxs.length) {
       Plotly.extendTraces("chart-curves", { x: lineXs, y: lineYs }, lineIdxs);
       Plotly.restyle("chart-curves",      { x: dotXs,  y: dotYs  }, dotIdxs);
+      if (selectedRun && lineIdxs.includes(_traceIndexMap[selectedRun])) syncSelectedOverlay();
     }
-    const vis = Object.keys(_traceIndexMap).length;
-    document.getElementById("status").innerHTML =
-      `${vis} / ${DATA.runs.length} runs visible` +
-      (LIVE_RUNS.size ? `  •  ${LIVE_RUNS.size} live` : "") + hiddenNote();
+    renderCurvesStatus();
   } else {
     buildActiveChart();
   }
@@ -1473,9 +1725,7 @@ async function _loadMetrics(expId, jobs, seq = _loadSeq) {
 async function loadExperiment(expId) {
   const seq = ++_loadSeq;
   LOADED_EXP = expId;
-  // Keep Artifacts nav link in sync with the viewed experiment
-  document.getElementById("nav-files").href = pageHref("files.html", { experiment: expId });
-  MLCampaign.linkNav();
+  MLCampaign.setExperiment(expId);
 
   expNameEl.classList.add("loading");
   expNameEl.textContent = "Fetching data…";
@@ -1488,6 +1738,7 @@ async function loadExperiment(expId) {
   // The ?run= highlight applies to the experiment named in the address only.
   _viewFromUrl = expId === INIT_EXP && !loadExperiment._done;
   selectedRun = _viewFromUrl ? (INIT_RUN || null) : null;
+  selectedGroup = null;
   loadExperiment._done = true;
   syncUrl();
   hiddenRuns = new Set(); JOBS = new Map(); MLStepTimer.clear();
@@ -1571,6 +1822,7 @@ async function refreshExperiments() {
     const r = await apiFetch("/api/experiments");
     const experiments = await r.json();
     if (seq !== _expListSeq) return;
+    MLCampaign.storeExperiments(experiments);
     _updateExperimentList(experiments);
     showSelected();
   } catch (err) {
@@ -1579,7 +1831,12 @@ async function refreshExperiments() {
   }
 }
 
-bindActions({ showOnly, hideRun, setSelectedRun, showHiddenRuns, morePills });
+bindActions({
+  showOnly, hideRun, setSelectedRun, setSelectedGroup, showHiddenRuns, editDescription, copyText,
+  toggleExpDownloads, toggleRunDownloads, toggleExpManage, toggleRunManage,
+  barRenameExperiment, barSetStatus, barMoveExperiment, barDeleteExperiment,
+  barRenameRun, barRunAction, barMoveRun, barPurgeRun,
+});
 
 // The step timer in the highlight bar shows while the highlighted run is running.
 MLStepTimer.mount(document.getElementById("run-bar-timer"), () =>
@@ -1587,37 +1844,44 @@ MLStepTimer.mount(document.getElementById("run-bar-timer"), () =>
 
 // ── Bootstrap (replaces the bottom fetch block from visualize.py) ─────────────
 
+function bootWith(experiments) {
+  MLCampaign.follow(experiments, INIT_EXP);
+  _updateExperimentList(experiments, INIT_EXP);
+
+  const sel = document.getElementById("experiment-sel");
+  sel.onchange = () => loadExperiment(sel.value);
+  document.getElementById("refresh-experiments").onclick = refreshExperiments;
+  MLCampaign.bind(document.getElementById("campaign-sel"), () => {
+    _updateExperimentList(ALL_EXPS);
+    showSelected();
+  });
+
+  if (sel.value) return loadExperiment(sel.value);
+  else {
+    const el = document.getElementById("exp-name");
+    el.classList.remove("loading");
+    el.textContent = experiments.length ? "No experiments in this campaign" : "No experiments";
+  }
+}
+
+// The list the last page fetched loads the experiment the URL names at once,
+// and the page's own list replaces it as it arrives.
+const _cachedExps = MLCampaign.cachedExperiments(INIT_EXP);
 const _bootSeq = ++_expListSeq;
-apiFetch("/api/experiments")
-  .then(r => r.json())
-  .then(experiments => {
-    if (_bootSeq !== _expListSeq) return;
-    MLCampaign.follow(experiments, INIT_EXP);
-    _updateExperimentList(experiments, INIT_EXP);
-
-    const sel = document.getElementById("experiment-sel");
-    sel.onchange = () => loadExperiment(sel.value);
-    document.getElementById("refresh-experiments").onclick = refreshExperiments;
-    MLCampaign.bind(document.getElementById("campaign-sel"), () => {
-      _updateExperimentList(ALL_EXPS);
-      showSelected();
-    });
-
-    if (sel.value) return loadExperiment(sel.value);
-    else {
-      const el = document.getElementById("exp-name");
-      el.classList.remove("loading");
-      el.textContent = experiments.length ? "No experiments in this campaign" : "No experiments";
-    }
-  })
+(_cachedExps
+  ? Promise.resolve().then(() => { const p = bootWith(_cachedExps); refreshExperiments(); return p; })
+  : apiFetch("/api/experiments")
+    .then(r => r.json())
+    .then(experiments => {
+      if (_bootSeq !== _expListSeq) return;
+      MLCampaign.storeExperiments(experiments);
+      return bootWith(experiments);
+    }))
   .catch(err => {
-    if (_bootSeq !== _expListSeq) return;
+    if (!_cachedExps && _bootSeq !== _expListSeq) return;
     const el = document.getElementById("exp-name");
     el.classList.remove("loading");
     el.textContent = "Error";
     document.getElementById("status").textContent = "Error fetching experiments: " + err;
     setConnStatus("disconnected");
-  })
-  // The sidebar's controls are built from the experiment's data; show the page
-  // once they are, rather than letting them push each other down as they fill.
-  .finally(() => MLChrome.ready());
+  });

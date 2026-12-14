@@ -140,14 +140,11 @@ def test_code_entry_counts_the_snapshot_files(mgr, page, tmp_path):
 
     page.goto(static_url(mgr, "experiments.html", campaign="*"))
     page.wait_for(f"!!document.getElementById('exp-row-{eid}')")
-    page.eval(f"document.querySelector('#exp-row-{eid} .btn-menu').click()")
-    assert code_count() == "3"
-    _escape(page)
+    # The row's Code icon carries the count; a right-click lists the same.
+    page.wait_for(f"document.querySelector('#exp-row-{eid} .vi[data-page=code]')?.dataset.count === '3'")
     page.eval(f"toggleExpand({json.dumps(eid)})")
     page.wait_for(f"!!document.querySelector('.run-row[data-exp-id=\"{eid}\"][data-run-id=\"run2\"]')")
-    page.eval(f"document.querySelector('.run-row[data-exp-id=\"{eid}\"][data-run-id=\"run2\"] .btn-menu').click()")
-    assert code_count() == "2"
-    _escape(page)
+    assert page.eval(f"document.querySelector('.run-row[data-exp-id=\"{eid}\"][data-run-id=\"run2\"] .vi[data-page=code]').dataset.count") == "2"
     _right_click(page, f'.run-row[data-exp-id="{eid}"][data-run-id="run3"] .combo-cell')
     assert code_count() == "3"
 
@@ -419,3 +416,33 @@ def test_run_and_experiment_references(mgr, page):
     page.eval("mlCloseContextMenu()")
     assert _right_click(page, "#tagged-in-row")
     assert "Copy trace id" in _ctx_menu(page)
+
+
+def test_code_download_button_never_pops_in(mgr, page, tmp_path):
+    """The Code page's zip button shows from the first frame when there is code, and
+    links to nothing until the code loads; with no code it hides."""
+    eid = uid("zip")
+    (tmp_path / "train.py").write_text("print(1)\n")
+    sid = upload_snapshot(mgr.url, TOKEN, scan_tree(tmp_path))[0]
+    status, _ = call(mgr, "POST", f"/api/experiments/{eid}/jobs/bulk", {
+        "campaign": "test", "code": {"snapshot": sid},
+        "jobs": [{"run_id": "r", "command": ["true"], "artifact_id": sid}]})
+    assert status == 201
+    page.call("Page.enable")
+    page.call("Page.addScriptToEvaluateOnNewDocument", source="""window.zipStates = [];
+      const rec = () => {
+        const z = document.getElementById('zip-link');
+        if (z) { const v = getComputedStyle(z).visibility; if (zipStates[zipStates.length - 1] !== v) zipStates.push(v); }
+        requestAnimationFrame(rec);
+      };
+      requestAnimationFrame(rec);""")
+    page.goto(static_url(mgr, "code.html", experiment=eid))
+    page.wait_for("document.getElementById('zip-link').getAttribute('href').includes('archive.zip')")
+    assert page.eval("zipStates") == ["visible"]
+
+    bare = uid("zip_none")
+    ok(mgr, "POST", "/api/experiments", {"campaign": "test", "experiment_id": bare, "name": bare})
+    ok(mgr, "POST", "/api/jobs", {"experiment_id": bare, "run_id": "r", "command": ["true"]})
+    page.goto(static_url(mgr, "code.html", experiment=bare))
+    page.wait_for("getComputedStyle(document.getElementById('zip-link')).visibility === 'hidden'")
+    assert page.eval("document.getElementById('zip-link').getAttribute('href')") == "#"

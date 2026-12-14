@@ -18,6 +18,71 @@ function rowMenuItem(it) {
   return `<button class="${cls}"${title} ${it.act}>${body}</button>`;
 }
 
+// The View items as separate icon buttons, one per page, for a row with room
+// for them.  Hovering one names it, with its count ("2 Results").  An
+// entry with nowhere to go yet stays in its slot, dimmed, and every row puts the
+// pages in one order, so a run's icons sit under its experiment's.
+// skip: pages to leave out (ones the row already links to some other way).
+// manage: the data-act attributes of the row's Manage menu, which becomes a ⋯
+// button in the last slot.
+const VIEW_ICON_ORDER = ["results", "logs", "files", "code", "notes", "traces", "export"];
+// A plain icon button among view icons: *attrs* is its data-act.
+function iconButtonHtml(svg, tip, attrs, { cls = "" } = {}) {
+  const t = escHtml(tip);
+  return `<button type="button" class="vi ${cls}" ${attrs} data-tip="${t}" aria-label="${t}">${svg}</button>`;
+}
+
+const MORE_ICON = '<svg viewBox="0 0 16 16" fill="currentColor"><circle cx="3.5" cy="8" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="12.5" cy="8" r="1.3"/></svg>';
+// inline: one row, for a bar, rather than the table's stack.  extra: more
+// buttons (iconButtonHtml) after the pages and before ⋯.  whose: added to each
+// page's hover text ("4 Logs for this run") where the bar could mean either.
+function viewIconsHtml(items, { skip = [], manage = "", inline = false, extra = "", whose = "" } = {}) {
+  const slot = it => (VIEW_ICON_ORDER.indexOf(it.page) + 1) || 99;
+  return `<span class="view-icons${inline ? " inline" : ""}">${items.filter(it => it && it.icon && !skip.includes(it.page))
+    .sort((a, b) => slot(a) - slot(b)).map(it => {
+    const tip = escHtml((it.count != null ? `${it.count} ${it.label}` : it.label) + (whose ? ` for ${whose}` : ""));
+    const attrs = `data-page="${escHtml(it.page)}"${it.count != null ? ` data-count="${escHtml(it.count)}"` : ""}`
+      + ` data-tip="${tip}" aria-label="${tip}"`;
+    const icon = VIEW_ICONS[it.icon] || "";
+    return it.href && !it.disabled
+      ? `<a class="vi" href="${escHtml(it.href)}" ${attrs}>${icon}</a>`
+      : `<span class="vi disabled" role="link" aria-disabled="true" ${attrs}>${icon}</span>`;
+  }).join("")}${extra}${manage ? iconButtonHtml(MORE_ICON, whose ? `Manage ${whose}` : "Manage",
+    `aria-haspopup="true" ${manage}`, { cls: "vi-manage btn-manage" }) : ""}</span>`;
+}
+
+// One hover tip for every view icon and Refs badge on the page (its data-tip),
+// shown at once on hover or keyboard focus.  Rows re-render on every poll, so
+// it listens on the document.
+let viewIconTip = null, viewIconTipFor = null;
+function showViewIconTip(icon) {
+  if (icon === viewIconTipFor) return;
+  if (!viewIconTip) {
+    viewIconTip = document.createElement("div");
+    viewIconTip.className = "ml-hover-tip";
+    viewIconTip.setAttribute("role", "tooltip");
+    document.body.appendChild(viewIconTip);
+  }
+  viewIconTipFor = icon;
+  viewIconTip.textContent = icon.dataset.tip;
+  viewIconTip.hidden = false;
+  mlPlaceTip(viewIconTip, icon);
+}
+function hideViewIconTip() {
+  viewIconTipFor = null;
+  if (viewIconTip) viewIconTip.hidden = true;
+}
+const viewIconOf = t => t?.closest?.(".view-icons [data-tip], .refs [data-tip]") || null;
+document.addEventListener("pointerover", e => {
+  const icon = viewIconOf(e.target);
+  if (icon) showViewIconTip(icon);
+  else if (viewIconTipFor) hideViewIconTip();
+});
+document.addEventListener("focusin", e => { const icon = viewIconOf(e.target); if (icon) showViewIconTip(icon); });
+document.addEventListener("focusout", e => { if (viewIconOf(e.target)) hideViewIconTip(); });
+document.addEventListener("pointerdown", hideViewIconTip, true);
+window.addEventListener("scroll", hideViewIconTip, true);
+
 // anchor is the button the menu drops from, or a {x, y} point (a right-click).
 function openRowMenu(anchor, key, items) {
   closeRowMenu();

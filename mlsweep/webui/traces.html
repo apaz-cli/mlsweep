@@ -13,24 +13,18 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 #layout { flex: 1; display: flex; min-height: 0; }
 
 /* Sidebar */
-#sidebar { flex: 0 0 clamp(240px, 26vw, 320px); min-width: 0; background: var(--surface); border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; }
-#sidebar-top { padding: 10px 12px; border-bottom: 1px solid var(--border); flex-shrink: 0; display: flex; flex-direction: column; gap: 10px; }
-.sb-title { font-size: 10px; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: .06em; }
-.list-info { font-size: 10px; color: var(--text-muted); margin-top: 6px; }
+/* The sidebar's look (sections, chips) is in common.css, shared with Logs and Artifacts. */
+.list-info { font-size: 10px; color: var(--text-muted); }
 .list-info:empty::before { content: "\00a0"; }   /* hold its line before the count arrives */
 .list-info button { border: 0; background: none; color: var(--accent-text); cursor: pointer; padding: 0 2px; font-size: 10px; }
 .list-info button:hover { text-decoration: underline; }
 .list-more { margin: 8px 12px; padding: 5px 8px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--btn-text); font-size: 11px; cursor: pointer; }
 .list-more:hover { background: var(--btn-hover); }
-#search { width: 100%; padding: 5px 8px; border: 1px solid var(--border-input); border-radius: 4px; font-size: 12px; background: var(--btn-bg); color: var(--text); }
+#search { width: 100%; box-sizing: border-box; height: 28px; padding: 0 7px; border: 1px solid var(--border-input); border-radius: 4px; font-size: 12px; background: var(--btn-bg); color: var(--text); }
 #search:focus { outline: none; border-color: var(--accent); }
-.agent-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.chip { font-size: 10px; padding: 2px 8px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; }
-.chip:hover { background: var(--btn-hover); }
-.chip.active { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color); }
 .chip .state-dot { display: inline-block; vertical-align: 1px; margin-right: 4px; }
 #session-list { flex: 1; overflow-y: auto; }
-.session-item { padding: 7px 12px; cursor: pointer; border-bottom: 1px solid var(--border); border-left: 2px solid transparent; }
+.session-item { padding: 8px 12px; cursor: pointer; border-bottom: 1px solid var(--border); border-left: 2px solid transparent; }
 .session-item:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .session-item:hover { background: var(--btn-hover); }
 .session-item.selected { background: var(--radio-checked-bg); border-left-color: var(--radio-checked-border); }
@@ -206,21 +200,21 @@ tr.ev-tool td { padding-top: 4px; padding-bottom: 4px; }
 <div id="layout">
   <div id="sidebar">
     <div id="sidebar-top">
-      <div>
+      <div class="sb-section">
         <span class="sb-title">Search</span>
         <input id="search" type="search" placeholder="Search traces…" autocomplete="off">
       </div>
-      <div>
+      <div class="sb-section">
         <span class="sb-title">Agent</span>
-        <div class="agent-chips" id="agent-chips">
+        <div class="chips" id="agent-chips">
           <button class="chip active" data-agent="" aria-pressed="true" title="Traces from every agent">all</button>
           <button class="chip" data-agent="pi" aria-pressed="false" title="Only pi traces">pi</button>
           <button class="chip" data-agent="claude_code" aria-pressed="false" title="Only Claude Code traces">claude</button>
         </div>
       </div>
-      <div>
+      <div class="sb-section">
         <span class="sb-title">State</span>
-        <div class="agent-chips" id="state-chips">
+        <div class="chips" id="state-chips">
           <button class="chip active" data-state="all" aria-pressed="true" title="Traces in any state">all</button>
           <button class="chip" data-state="active" aria-pressed="false" title="Only sessions still being captured"><span class="state-dot"></span>live</button>
           <button class="chip" data-state="closed" aria-pressed="false" title="Only sessions that have ended"><span class="state-dot closed"></span>closed</button>

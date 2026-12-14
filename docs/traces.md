@@ -94,35 +94,9 @@ command or button that links a trace to an experiment by hand.
 
 ## Reading traces
 
-The Traces tab lists the sessions every linked machine uploaded, newest
-activity first. The sidebar filters by agent and by state (live, closed,
-imported), and its search box searches every trace's text, title and working
-directory; a second box filters the open trace's events. A trace too far down
-the list is reached with "Show more traces". The Ctrl+K search palette finds traces
-too, by the same text; `trace:WORDS` searches only traces.
-
-A trace page is a ledger: a time column, the event tag, then the content —
-your prompts, the agent's replies, its thinking collapsed and dimmed, tool
-calls one line each with their result's status and duration. Clicking an event
-opens the inspector with the full text and its metadata (model, tokens), and a
-copy button. The bar above the ledger shows one kind of event at a time
-(user, assistant, thinking, tools, or mlsweep, each with its count). The
-mlsweep kind is the tool calls that run the mlsweep CLI, shown as just those
-invocations. Its steppers move between prompts (`[` and `]`) and between
-mlsweep commands (`m` and `M`). `j`/`k` or the arrow keys move through events,
-`Enter` opens one, `Esc` closes the inspector, and `/` jumps to the search box.
-The page's URL names the open trace, the selected event and the kind shown, so a
-copied link comes back to them.
-
-A trace records the experiments it submitted, and each chip links to one.
-Past three, the rest fold behind `+N more`. A chip's `×` removes a link that
-is wrong. The `⋮` menu copies the trace id or its
-`mlsweep:trace/<id>` reference for a note, downloads the transcript, or deletes
-the trace. When notes are served, the header also says how many notes cite the
-trace.
-
-An experiment page links to the traces that submitted it, the other way
-around too (its Traces entry filters this list to that experiment).
+The Traces tab lists the sessions every linked machine uploaded. In the Ctrl+K search
+palette, `trace:WORDS` searches only traces. A trace page's URL names the open trace, the
+selected event and the kind of event shown.
 
 ## Reading traces from the terminal
 
@@ -144,7 +118,8 @@ time, tag and text, the way the ledger lists them. A tool call's line ends with
 its result (`✓ 1.5 s` or `✗`), and an mlsweep command shows only its mlsweep
 part. Output stops at about 2000 tokens. Change that with `--budget TOKENS`, and
 the last line gives the command for the next page (`--from N`). `--kind` takes
-the same kinds as the bar above the ledger. `--event N`, or `#EN` on the
+user, assistant, thinking, tools or mlsweep (the tool calls that run the mlsweep
+CLI). `--event N`, or `#EN` on the
 reference, prints one event in full with its metadata and its reference.
 
 `search` matches every word, or a `"quoted phrase"`, against each event's
@@ -157,8 +132,7 @@ read. Prompts become user steps, and each response of the agent becomes an
 agent step with its thinking, reply, tool calls and their results. Since
 capture keeps no tool output, a result holds only its status and duration.
 Each step lists the event numbers it came from. `--format jsonl` gives the
-events as they were uploaded, like the Traces tab's Download transcript. The
-`⋮` menu and a right-click on a trace also offer Download as ATIF.
+events as they were uploaded.
 
 Every command takes `--json` for the data instead of the text.
 
@@ -182,9 +156,7 @@ Every [mlsweep command it ran](mlsweep:trace/9f6c0e22?kind=mlsweep).
 ```
 
 `#E412` is event 412, and the trace opens there with the inspector showing it.
-`?kind=` takes user, assistant, thinking, tools or mlsweep. The inspector's
-**Copy note link** button gives a link to the selected event, and the `⋮`
-menu's reference keeps the kind the ledger is showing.
+`?kind=` takes user, assistant, thinking, tools or mlsweep.
 
 To show the events themselves, a `mlsweep-trace` block draws one event or a range in
 the note, live from the manager:
@@ -195,9 +167,6 @@ trace: 9f6c0e22
 events: E410-E415
 ```
 ````
-
-The inspector's Copy as embed button writes it for the selected event. Shift+click a
-second row first to copy the range between them. `mlsweep docs notes` has the keys.
 
 `mlsweep notes lint` checks that the trace exists on the manager, like every
 other `mlsweep:` link, and that the event a link names is in it. (Yes, a trace shows the very session writing the link

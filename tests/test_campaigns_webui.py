@@ -184,11 +184,10 @@ def test_links_carry_the_campaign(page, seeded):
         assert "campaign=alpha" in hrefs[nav], hrefs
     _choose(page, "campaign-select", "beta")
     page.wait_for("document.getElementById('nav-logs').getAttribute('href').includes('campaign=beta')")
-    # Row links live in the View menu, are built at render time, and are
+    # Row links are the rows' view icons, built at render time, and are
     # rewritten when clicked.
-    page.eval("document.querySelector('.exp-row .btn-menu').click()")
-    page.wait_for("!!document.querySelector('.row-menu a')")
-    href = page.eval("""(() => { const a = document.querySelector('.row-menu a');
+    page.wait_for("!!document.querySelector('.exp-row .view-icons a')")
+    href = page.eval("""(() => { const a = document.querySelector('.exp-row .view-icons a');
         a.addEventListener('click', e => e.preventDefault(), { once: true });
         a.click(); return a.getAttribute('href'); })()""")
     assert "campaign=beta" in href and "experiment=" in href

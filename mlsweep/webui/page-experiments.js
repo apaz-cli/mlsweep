@@ -8,6 +8,8 @@ let expSearch = "";       // words to match in name, ID and note
 let expFilter = "all";    // all | running | completed | failed
 let experimentsSeq = 0;   // guards the periodic / visibility refreshes from landing out of order
 const jobLoadSeq = new Map();  // experiment id -> newest run-list request for it
+const selectedExps = new Set();   // experiment ids Ctrl/Cmd-clicked, all of them shown
+let lastSelected = null;          // the last one clicked, where a Shift-click range starts
 
 // ── Experiment descriptions ─────────────────────────────────────────────────
 // A note is the experiment's description. It used to sit beside the name,
@@ -54,13 +56,12 @@ window.addEventListener("scroll", hideExpNoteTip, true);
 window.addEventListener("resize", hideExpNoteTip);
 
 
-// What the View menu lists comes from viewmenu.js, shared with every page.
-function toggleExpView(expId) {
-  toggleMenu(this, `view:${expId}`, MLViews.expItems(expId));
-}
-
+// The icon buttons on each row list what viewmenu.js lists, shared with every
+// page, less Notes and Traces: the Refs badges beside them link there already.
+const REFS_PAGES = ["notes", "traces"];
 
 function toggleExpMenu(expId) {
+  if (actsOnSelection(expId)) return toggleMenu(this, "selection", selectionItems());
   toggleMenu(this, `exp:${expId}`, expManageItems(expId));
 }
 
@@ -87,7 +88,7 @@ function runManageItems(expId, runId) {
   if (UNSUCCESSFUL_RUN.includes(j.status)) {
     items.push({ label: "Retry", act: act("runAction", expId, runId, "retry") });
   }
-  if (FINISHED_RUN.has(j.status)) {
+  if (FINISHED_RUN.includes(j.status)) {
     items.push({ label: "Move to experiment…", act: act("moveRun", expId, runId), divider: true });
     items.push({ label: "Delete…", act: act("purgeRun", expId, runId), danger: true });
   }
@@ -99,6 +100,7 @@ function runManageItems(expId, runId) {
 bindRowContextMenu(document.getElementById("exp-tbody"), ".exp-row, .run-row, .job-detail-row", row => {
   if (row.classList.contains("exp-row")) {
     const expId = row.dataset.expId;
+    if (actsOnSelection(expId)) return ["selection", selectionItems()];
     return [`ctx:${expId}`, joinMenus(MLViews.expItems(expId),
       [{ label: "Copy experiment ID", act: act("copyText", expId, "Copied the experiment ID") }, ...expManageItems(expId)])];
   }
@@ -110,35 +112,18 @@ bindRowContextMenu(document.getElementById("exp-tbody"), ".exp-row, .run-row, .j
 });
 
 async function deleteExperiment(expId) {
-  if (!await mlConfirm(`Delete experiment "${expId}" and all its jobs?`, { confirmLabel: "Delete" })) return;
-  const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}`, { method: "DELETE" });
-  if (r.ok) {
-    // A list request started before the delete may still answer with the row.
-    experimentsSeq += 1;
-    document.getElementById(`exp-row-${expId}`)?.remove();
-    runRowsOf(expId).forEach(r => r.remove());
-    experiments = experiments.filter(e => e.experiment_id !== expId);
-    allExperiments = allExperiments.filter(e => e.experiment_id !== expId);
-  } else {
-    await mlAlert(`Delete failed: ${r.status}`);
-  }
+  if (!await MLActions.deleteExperiment(expId)) return;
+  // A list request started before the delete may still answer with the row.
+  experimentsSeq += 1;
+  document.getElementById(`exp-row-${expId}`)?.remove();
+  runRowsOf(expId).forEach(r => r.remove());
+  experiments = experiments.filter(e => e.experiment_id !== expId);
+  allExperiments = allExperiments.filter(e => e.experiment_id !== expId);
 }
 
-const FINISHED_RUN = new Set(["done", "pruned", "failed", "xfailed", "cancelled"]);
-const ACTIVE_RUN = ["pending", "dispatched", "running"];
-const RETRYABLE_RUN = ["failed", "cancelled"];        // what "Retry failed" re-queues
-const UNSUCCESSFUL_RUN = ["failed", "cancelled", "xfailed"];
+const { active: ACTIVE_RUN, retryable: RETRYABLE_RUN, unsuccessful: UNSUCCESSFUL_RUN, finished: FINISHED_RUN } = MLActions.RUN;
 
-// POST to /api/experiments/{id}/jobs/{op}; reports a failure and returns false.
-async function postRuns(expId, op, body, label) {
-  const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}/jobs/${op}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  });
-  if (r.ok) return true;
-  const err = await r.json().catch(() => ({}));
-  await mlAlert(`${label} failed: ${err.error || r.status}`);
-  return false;
-}
+const postRuns = MLActions.postRuns;
 
 async function refreshRuns(expId) {
   delete jobsCache[expId];
@@ -147,11 +132,7 @@ async function refreshRuns(expId) {
 }
 
 async function setExpStatus(expId, status) {
-  if (status === "aborted" && !(await mlConfirm(`Stop ${expId}?\n\nAll unfinished runs are cancelled.`, { confirmLabel: "Stop" }))) return;
-  const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}/status`, {
-    method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ status }),
-  });
-  if (!r.ok) { const body = await r.json().catch(() => ({})); await mlAlert(`Failed: ${body.error || r.status}`); }
+  await MLActions.setStatus(expId, status);
   await refreshRuns(expId);
 }
 
@@ -181,44 +162,19 @@ async function bulkRuns(expId, action) {
 }
 
 async function moveRun(expId, runId) {
-  const here = MLCampaign.campaignOf(allExperiments.find(e => e.experiment_id === expId));
-  const target = await mlPick(`Move run ${runId}, with its metrics, logs and files, to:`,
-    mlExperimentItems(allExperiments, { exclude: [expId], campaign: here }), { placeholder: "Search experiments" });
+  const target = await MLActions.moveRun(expId, runId, allExperiments);
   if (!target) return;
-  if (!(await postRuns(expId, "move", { run_ids: [runId], to: target }, "Move"))) return;
   delete jobsCache[target];
   await refreshRuns(expId);
 }
 
 async function purgeRun(expId, runId) {
-  if (!(await mlConfirm(`Delete run ${runId}?\n\nIts record, metrics, logs and files are removed for good.`, { confirmLabel: "Delete" }))) return;
-  if (!(await postRuns(expId, "purge", { run_ids: [runId] }, "Delete"))) return;
-  await refreshRuns(expId);
+  if (await MLActions.purgeRun(expId, runId)) await refreshRuns(expId);
 }
 
 async function moveExperiment(expId) {
   const exp = allExperiments.find(e => e.experiment_id === expId);
-  const current = MLCampaign.campaignOf(exp);
-  const counts = new Map();
-  for (const e of allExperiments) counts.set(MLCampaign.campaignOf(e), (counts.get(MLCampaign.campaignOf(e)) || 0) + 1);
-  const items = MLCampaign.names(allExperiments).map(c => ({
-    value: c, label: c, sub: `${counts.get(c) || 0} experiment${counts.get(c) === 1 ? "" : "s"}` + (c === current ? " · here now" : ""),
-    disabled: c === current,
-  }));
-  const target = await mlPick(`Move "${exp?.name || expId}" to campaign:`, items,
-                              { placeholder: "Search campaigns", create: { label: "New campaign…", prompt: "Name of the new campaign:" } });
-  if (!target || target.trim() === current) return;
-  const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}/campaign`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ campaign: target.trim() }),
-  });
-  if (r.ok) {
-    await fetchExperiments();
-  } else {
-    const body = await r.json().catch(() => ({}));
-    await mlAlert(`Move failed: ${body.error || r.status}`);
-  }
+  if (exp && await MLActions.moveToCampaign(exp, allExperiments)) await fetchExperiments();
 }
 
 async function editExpDescription(expId) {
@@ -232,21 +188,11 @@ async function editExpDescription(expId) {
 
 async function renameExperiment(expId) {
   const exp = experiments.find(e => e.experiment_id === expId);
-  const current = exp?.name || expId;
-  const newName = await mlPrompt("Rename experiment:", current, { okLabel: "Rename" });
-  if (newName === null || newName === current) return;
-  if (!newName) { await mlAlert("Name cannot be empty."); return; }
-  const r = await apiFetch(`/api/experiments/${encodeURIComponent(expId)}/name`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name: newName }),
-  });
-  if (r.ok) {
-    if (exp) exp.name = newName;
-    renderCurrent();
-  } else {
-    await mlAlert(`Rename failed: ${r.status}`);
-  }
+  if (!exp) return;
+  const name = await MLActions.renameExperiment(exp);
+  if (name === null) return;
+  exp.name = name;
+  renderCurrent();
 }
 
 async function renameJob(expId, runId) {
@@ -317,13 +263,13 @@ function toggleJobDetail(expId, runId) {
 
 // The notes badge: a pencil and how many notes mention it, linking to them.
 // It shows once the mentions are loaded; zero is red, with nowhere to go.
+// Hovering it says "<count> Notes", like the row's icon buttons.
 function noteRefHtml(expId, runId) {
   if (!MLViews.state.notesEnabled) return "";
   const n = MLViews.noteCount(expId, runId);
-  const what = runId ? "run" : "experiment or its runs";
-  if (!n) return `<span class="note-ref zero" title="No note mentions this ${what}">${VIEW_ICONS.notes}0</span>`;
-  const title = `${n} note${n === 1 ? "" : "s"} mention this ${what}`;
-  return `<a class="note-ref" href="${escHtml(pageHref("notes.html", { mentions: runId || expId }))}" title="${title}" data-act="">`
+  const tip = `data-tip="${n} Notes" aria-label="${n} Notes"`;
+  if (!n) return `<span class="note-ref zero" ${tip}>${VIEW_ICONS.notes}0</span>`;
+  return `<a class="note-ref" href="${escHtml(pageHref("notes.html", { mentions: runId || expId }))}" ${tip} data-act="">`
     + `${VIEW_ICONS.notes}${n}</a>`;
 }
 
@@ -333,9 +279,9 @@ function traceRefHtml(expId) {
   const { captureEnabled, traceCounts } = MLViews.state;
   if (!captureEnabled || !traceCounts) return "";
   const n = traceCounts[expId] || 0;
-  if (!n) return `<span class="note-ref trace-ref zero" title="No agent trace submitted this experiment">${VIEW_ICONS.traces}0</span>`;
-  const title = `${n} trace${n === 1 ? "" : "s"} submitted this experiment`;
-  return `<a class="note-ref trace-ref" href="${escHtml(pageHref("traces.html", { experiment: expId }))}" title="${title}" data-act="">`
+  const tip = `data-tip="${n} Traces" aria-label="${n} Traces"`;
+  if (!n) return `<span class="note-ref trace-ref zero" ${tip}>${VIEW_ICONS.traces}0</span>`;
+  return `<a class="note-ref trace-ref" href="${escHtml(pageHref("traces.html", { experiment: expId }))}" ${tip} data-act="">`
     + `${VIEW_ICONS.traces}${n}</a>`;
 }
 
@@ -373,8 +319,8 @@ function runsHtml(expId) {
       <td colspan="3" class="combo-cell mono" title="${comboStr}"><div class="combo-clip">${comboStr}</div></td>
       <td class="refs-cell" data-act="">${refsHtml(expId, j.run_id)}</td>
       <td class="actions-cell" data-act=""><div class="actions">
-        <button class="btn-link btn-menu" aria-haspopup="true" title="Results, Artifacts, Logs, Code, Notes, Traces" ${act("toggleRunView", expId, j.run_id, j.code_files ?? null)}>View ▾</button>
-        <button class="btn-link btn-manage" aria-haspopup="true" title="Rename, cancel, move or delete" ${act("toggleRunMenu", expId, j.run_id)}>Manage</button>
+        ${viewIconsHtml(MLViews.runItems(expId, j.run_id, { codeFiles: j.code_files ?? null }), { skip: REFS_PAGES,
+          manage: act("toggleRunMenu", expId, j.run_id) })}
       </div></td>
     </tr>
     <tr id="${escHtml(`job-detail-${expId}-${j.run_id}`)}" class="job-detail-row" data-exp-id="${escHtml(expId)}" data-run-id="${escHtml(j.run_id)}" style="display:${isOpen ? "" : "none"}">
@@ -545,7 +491,147 @@ function renderCurrent() {
   const shown = experiments.filter(expMatches);
   document.getElementById("exp-shown").textContent =
     filtering() && experiments.length ? `${shown.length} of ${experiments.length} shown` : "";
+  // Only what is shown stays selected, so a bulk Delete never reaches a row
+  // that a search or the campaign hid.
+  const shownIds = new Set(shown.map(e => e.experiment_id));
+  for (const id of selectedExps) if (!shownIds.has(id)) selectedExps.delete(id);
+  shownExpIds = shown.map(e => e.experiment_id);
   renderExperiments(shown);
+  renderSelectionNote();
+}
+
+// ── Selecting several experiments ────────────────────────────────────────────
+// Ctrl/Cmd-click a row to add or drop it, Shift-click for the range from the
+// last one; Esc clears.  A selected row's ⋯ and right-click menus then act on
+// the whole selection.
+let shownExpIds = [];   // the shown experiments, in table order
+
+function selectedList() {
+  return experiments.filter(e => selectedExps.has(e.experiment_id));
+}
+
+function renderSelectionNote() {
+  const n = selectedExps.size;
+  const note = document.getElementById("exp-selected");
+  note.textContent = n ? `${n} selected` : "";
+  note.title = n ? "A selected row's ⋯ or right-click acts on them all. Ctrl-click to add or drop one, Esc to clear." : "";
+}
+
+function setSelected(ids, on) {
+  for (const id of ids) {
+    if (on) selectedExps.add(id); else selectedExps.delete(id);
+    document.getElementById(`exp-row-${id}`)?.classList.toggle("selected", on);
+  }
+  renderSelectionNote();
+}
+
+function clearSelection() {
+  setSelected([...selectedExps], false);
+  lastSelected = null;
+}
+
+// Links keep their own Ctrl-click (a new tab), and buttons their own clicks.
+const selectClickTarget = e =>
+  (e.ctrlKey || e.metaKey || e.shiftKey) && !e.altKey
+  && !e.target.closest("a[href], button, input, .view-icons, .refs")
+  && e.target.closest("#exp-tbody .exp-row");
+
+// Without this a Shift-click selects the text between the two clicks, and a
+// Ctrl-click selects the table cell (Firefox outlines it in blue).
+document.getElementById("exp-tbody").addEventListener("mousedown", e => {
+  if (selectClickTarget(e)) e.preventDefault();
+});
+// Capture, so the row's own click (expanding it) does not also happen.
+document.getElementById("exp-tbody").addEventListener("click", e => {
+  const row = selectClickTarget(e);
+  if (!row) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const id = row.dataset.expId;
+  if (e.shiftKey && lastSelected && lastSelected !== id && shownExpIds.includes(lastSelected)) {
+    const a = shownExpIds.indexOf(lastSelected), b = shownExpIds.indexOf(id);
+    setSelected(shownExpIds.slice(Math.min(a, b), Math.max(a, b) + 1), true);
+  } else {
+    setSelected([id], !selectedExps.has(id));
+  }
+  lastSelected = id;
+}, true);
+
+document.addEventListener("keydown", e => {
+  if (e.key !== "Escape" || !selectedExps.size || e.defaultPrevented) return;
+  if (document.querySelector(".row-menu, .ml-dialog-backdrop")) return;
+  if (e.target.closest?.("input, textarea, select")) return;
+  clearSelection();
+}, true);  // before a dialog or menu's own Esc closes it, so that Esc stays theirs
+
+// The menu for the whole selection, from a selected row's ⋯ or right-click.
+function selectionItems() {
+  const sel = selectedList();
+  const count = st => sel.filter(e => st.includes(e.status)).length;
+  const running = count(["running"]), paused = count(["paused"]), live = running + paused;
+  const n = `${sel.length} experiment${sel.length === 1 ? "" : "s"}`;
+  const items = [{ label: `${n} selected`, disabled: true }];
+  if (running) items.push({ label: `Pause ${running}`, act: act("bulkSetStatus", "paused", ["running"], "Pause") });
+  if (paused) items.push({ label: `Unpause ${paused}`, act: act("bulkSetStatus", "running", ["paused"], "Unpause") });
+  if (live) items.push({ label: `Stop ${live}…`, act: act("bulkSetStatus", "aborted", ["running", "paused"], "Stop"), danger: true });
+  items.push({ label: "Move to campaign…", act: act("bulkMove"), divider: true });
+  items.push({ label: `Delete ${n}…`, act: act("bulkDelete"), danger: true });
+  items.push({ label: "Clear selection", act: act("clearSelection"), divider: true });
+  return items;
+}
+const actsOnSelection = expId => selectedExps.has(expId) && selectedExps.size > 1;
+
+// Run *one* for each selected experiment in turn, then say which failed, all
+// in one message.  one returns an error string, or nothing when it worked.
+async function forEachSelected(sel, label, one) {
+  const failed = [];
+  for (const exp of sel) {
+    const err = await one(exp).catch(e => String(e));
+    if (err) failed.push(`${exp.name || exp.experiment_id}: ${err}`);
+  }
+  await fetchExperiments();
+  for (const exp of sel) if (expandedExps.has(exp.experiment_id)) await refreshRuns(exp.experiment_id);
+  if (failed.length) await mlAlert(`${label} failed for ${failed.length} of ${sel.length}:\n\n${failed.join("\n")}`);
+}
+
+function namesOf(sel) {
+  const names = sel.slice(0, 8).map(e => `  ${e.name || e.experiment_id}`);
+  if (sel.length > 8) names.push(`  and ${sel.length - 8} more`);
+  return names.join("\n");
+}
+
+async function bulkSetStatus(status, from, verb) {
+  const sel = selectedList().filter(e => from.includes(e.status));
+  if (!sel.length) return;
+  if (status === "aborted" && !await mlConfirm(
+    `Stop ${sel.length} experiment${sel.length === 1 ? "" : "s"}?\n\n${namesOf(sel)}\n\nAll their unfinished runs are cancelled.`,
+    { confirmLabel: "Stop" })) return;
+  await forEachSelected(sel, verb, exp => MLActions.request.setStatus(exp.experiment_id, status));
+}
+
+async function bulkMove() {
+  const sel = selectedList();
+  if (!sel.length) return;
+  const target = await MLActions.pickCampaign(`Move ${sel.length} experiment${sel.length === 1 ? "" : "s"} to campaign:`,
+    allExperiments, new Set(sel.map(e => MLCampaign.campaignOf(e))));
+  if (!target) return;
+  await forEachSelected(sel.filter(e => MLCampaign.campaignOf(e) !== target), "Move",
+    exp => MLActions.request.setCampaign(exp.experiment_id, target));
+}
+
+async function bulkDelete() {
+  const sel = selectedList();
+  if (!sel.length) return;
+  if (!await mlConfirm(`Delete ${sel.length} experiment${sel.length === 1 ? "" : "s"} and all their runs?\n\n${namesOf(sel)}`,
+                       { confirmLabel: "Delete" })) return;
+  // A list request started before the deletes may still answer with the rows.
+  experimentsSeq += 1;
+  await forEachSelected(sel, "Delete", async exp => {
+    const err = await MLActions.request.remove(exp.experiment_id);
+    if (!err) selectedExps.delete(exp.experiment_id);
+    return err;
+  });
+  renderSelectionNote();
 }
 
 document.getElementById("exp-search").addEventListener("input", e => {
@@ -619,19 +705,21 @@ function renderExperiments(exps) {
       <td>${relTime(exp.submit_time)}</td>
       <td class="refs-cell">${refsHtml(expId)}</td>
       <td class="actions-cell"><div class="actions">
-        <button class="btn-link btn-menu" aria-haspopup="true" title="Results, Logs, Artifacts, Code, Notes, Traces, Export" ${act("toggleExpView", expId)}>View ▾</button>
-        <button class="btn-link btn-manage" aria-haspopup="true" title="Rename, move or delete" ${act("toggleExpMenu", expId)}>Manage</button>
+        ${viewIconsHtml(MLViews.expItems(expId), { skip: REFS_PAGES,
+          manage: act("toggleExpMenu", expId) })}
       </div></td>`;
 
     if (existingRow) {
       existingRow.innerHTML = html;
       existingRow.classList.toggle("expanded", isExpanded);
+      existingRow.classList.toggle("selected", selectedExps.has(expId));
     } else {
       // Insert new row at correct position.
       const tr = document.createElement("tr");
       tr.className = "exp-row";
       tr.id = `exp-row-${expId}`;
       tr.dataset.expId = expId;
+      tr.classList.toggle("selected", selectedExps.has(expId));
       tr.innerHTML = html;
 
       // Before the idx-th experiment row; the previous experiment's runs stay above it.
@@ -665,6 +753,7 @@ async function fetchExperiments() {
     }
     const loaded = await r.json();
     if (seq !== experimentsSeq) return;
+    MLCampaign.storeExperiments(loaded);
     allExperiments = loaded;
     MLViews.setExperiments(loaded);
     showCampaign();
@@ -708,5 +797,6 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) refr
 bindActions({
   toggleJobDetail, renameJob, runAction, moveRun, purgeRun, setExpStatus, bulkRuns,
   toggleExpand, renameExperiment, editExpDescription, moveExperiment, deleteExperiment,
-  toggleExpView, toggleExpMenu, toggleRunView, toggleRunMenu, clearExpFilters, copyText,
+  toggleExpMenu, toggleRunMenu, clearExpFilters, copyText,
+  bulkSetStatus, bulkMove, bulkDelete, clearSelection,
 });

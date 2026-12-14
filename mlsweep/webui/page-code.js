@@ -37,8 +37,7 @@ let navSeq = 0;
 const openDirs = new Set();
 const TREE_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });   // as the notes tree sorts
 
-MLChrome.collapsibleSidebar(document.getElementById("sidebar"));
-MLChrome.resizable(document.getElementById("sidebar"), { name: "sidebar_width", min: 180, max: 520 });
+MLChrome.sidebar(document.getElementById("sidebar"));
 
 // ── the URL ──────────────────────────────────────────────────────────────────
 
@@ -839,9 +838,15 @@ async function openPath(path, { keepLines = false, push = false, token = null } 
 
 // ── showing some code ────────────────────────────────────────────────────────
 
+// The download button shows from the start, as there is nearly always code to
+// download, and hides only when there is none, so it never pops in as the code
+// loads.  Until the code's link is set, a click on it does nothing.
+$("zip-link").addEventListener("click", e => { if ($("zip-link").getAttribute("href") === "#") e.preventDefault(); });
+
 function showMessage(text, err) {
   $("code-header").style.display = "none";
   $("zip-link").style.visibility = "hidden";   // hidden, not removed, so the select keeps its width
+  $("zip-link").setAttribute("href", "#");
   $("code-inner").style.display = "none";
   $("tree-pane").style.display = "none";
   const box = $("no-sel");
@@ -915,6 +920,9 @@ async function selectExperiment(expId, want = {}) {
   const token = ++navSeq;
   S.snapOnly = false; S.usage = null;
   S.expId = expId;
+  MLCampaign.setExperiment(expId);
+  $("zip-link").style.visibility = "";
+  $("zip-link").setAttribute("href", "#");   // not the last experiment's code while this one loads
   S.jobs = []; S.info = null; S.runId = null;
   try { if (!await loadExperimentData(expId, token)) return; }
   catch (e) {
@@ -941,6 +949,7 @@ async function showSnapshotOnly(target, want = {}) {
   if (!res.ok) { showMessage(res.error || "not found", true); return; }
   S.snapOnly = true;
   S.expId = null; S.jobs = []; S.info = null;
+  MLCampaign.setExperiment(null);
   try { S.usage = await api(`/api/snapshots/${encodeURIComponent(res.snapshot)}/usage`); } catch { S.usage = null; }
   if (token !== navSeq) return;
   expSelect.value = "";
@@ -955,7 +964,7 @@ const expSelect = $("exp-select");
 async function showCampaign(want) {
   MLCampaign.fill(campaignSelect, S.exps);
   const chosen = MLCampaign.fillExperiments(expSelect, MLCampaign.filter(S.exps), want && want.exp, S.expId);
-  if (!chosen) { S.expId = null; showMessage("No experiments in this campaign."); return; }
+  if (!chosen) { S.expId = null; MLCampaign.setExperiment(null); showMessage("No experiments in this campaign."); return; }
   if (chosen !== S.expId || S.snapOnly || want) await selectExperiment(chosen, want || {});
 }
 
@@ -966,6 +975,7 @@ async function loadExperiments() {
     const exps = await api("/api/experiments");
     if (seq !== expsSeq) return false;
     S.exps = exps;
+    MLCampaign.storeExperiments(exps);
     setConnStatus("connected");
     return true;
   } catch {
@@ -1057,6 +1067,14 @@ function copyRef(kind, path, withLines) {
 
 window.addEventListener("popstate", () => applyUrl());
 
+// The list the last page fetched shows the experiment the URL names at once;
+// the page's own list then replaces it, keeping that experiment if listed.
 (async () => {
-  if (await loadExperiments()) await applyUrl();
+  const want = urlState();
+  const cached = want.exp && !want.snap && MLCampaign.cachedExperiments(want.exp);
+  if (cached) {
+    S.exps = cached;
+    applyUrl();
+    if (await loadExperiments()) await showCampaign(null);
+  } else if (await loadExperiments()) await applyUrl();
 })();

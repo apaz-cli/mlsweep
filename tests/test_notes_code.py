@@ -421,8 +421,7 @@ def test_results_run_bar_links_to_code(page, mgr, exps) -> None:  # type: ignore
     page.wait_for(f"typeof LOADED_EXP !== 'undefined' && LOADED_EXP === {json.dumps(exps['a'])}")
     page.eval("setSelectedRun('r1')")
     page.wait_for("!!document.querySelector('#run-bar-links a')")
-    href = page.eval("[...document.querySelectorAll('#run-bar-links a')]"
-                     ".find(a => a.textContent.startsWith('Code'))?.getAttribute('href') ?? null")
+    href = page.eval("document.querySelector('#run-bar-links a.vi[data-page=code]')?.getAttribute('href') ?? null")
     assert href is not None and href.startswith("code.html?"), href
     q = dict(urllib.parse.parse_qsl(href.split("?", 1)[1]))
     assert (q["experiment"], q["run"]) == (exps["a"], "r1")

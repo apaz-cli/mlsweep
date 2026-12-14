@@ -55,14 +55,12 @@ A sweep file is ordinary Python, so it can import what your project uses. It loa
 ### `DESCRIPTION`
 
 A string saying what the experiment is for. It is stored on the experiment and
-shown in the dashboard (on hover over the experiment's name, on the Experiments
-and Results pages) and in `mlsweep status`. `mlsweep run --description TEXT`
+shown in the dashboard and in `mlsweep status`. `mlsweep run --description TEXT`
 overrides it. An experiment submitted with neither gets a warning, and so does a
 sweep file without one in `mlsweep lint`.
 
 Change or remove it later with `mlsweep rename EXP --description TEXT` (or
-`--clear-description`), the "Edit description…" item in an experiment's menu on
-the Experiments page, or a click on the experiment's name on Results. `--append` keeps
+`--clear-description`), or from the dashboard. `--append` keeps
 the description the experiment already has. Over HTTP it is
 `PUT /api/experiments/EXP/description` with `{"description": TEXT}`, where null
 or `""` clears it. Experiment JSON calls the field `note`.
@@ -512,7 +510,7 @@ Three settings make the manager act on runs while a sweep runs. They are stored
 on the experiment, so they keep working after `mlsweep run` exits or the manager
 restarts, and they apply to grid and Bayesian sweeps alike. Each run the manager
 stops or flags gets a `reason`, which `mlsweep ls EXP` prints under the run and
-the dashboard shows when you hover over its status.
+the dashboard shows too.
 
 To stop a run, the worker sends it SIGTERM, and SIGKILL 30 seconds later if it is
 still going. A script that saves a checkpoint on SIGTERM keeps it: the run's
@@ -601,7 +599,7 @@ a sweep on the GPUs you may use on a shared cluster, or to time runs on hardware
 nobody else is using. Like the run controls, they are stored on the experiment,
 apply to grid and Bayesian sweeps, and survive a manager restart. They narrow
 each worker's pool, so a drained or unhealthy GPU stays out of use. A run pinned
-by hand (`mlsweep reschedule --to`, or a drag on the System page) goes where it
+by hand (`mlsweep reschedule --to`) goes where it
 was put regardless.
 
 ```python
@@ -615,8 +613,7 @@ EXCLUSIVE = True                              # no other run on a run's GPUs
 A worker name matches a worker's id (`localhost:ephemeral:0`), its host
 (`aaron@95.133.252.99`) or the host without the user (`95.133.252.99`), and may
 use `*` and `?` globs. `mlsweep workers` lists the ids. `GPU_TYPE` is matched
-against the name `nvidia-smi` (or `rocm-smi`) reports, which the System page shows
-on each GPU. A GPU whose stats have not arrived yet does not match. With both settings, a
+against the name `nvidia-smi` (or `rocm-smi`) reports. A GPU whose stats have not arrived yet does not match. With both settings, a
 run needs a GPU that passes both. A multi-node run applies them on every node.
 If no connected worker has such a GPU, `mlsweep run` warns, and the runs wait
 until one does.
@@ -852,7 +849,7 @@ mlsweep_run sweeps/bayes_sweep.py
 ```
 
 Workers own the GPUs that jobs run on. Set each machine's GPUs with `devices`
-and per-GPU packing with `jobs` in `workers.toml`, or live from the System page.
+and per-GPU packing with `jobs` in `workers.toml`, or live with `mlsweep workers set`.
 See [Remote Execution](#remote-execution).
 
 ## Run Naming
@@ -1110,14 +1107,9 @@ queue and the same GPUs, and results stay under
 
 ### Campaigns in the dashboard
 
-The Experiments page has a campaign selector at the top. The Results, Logs and
-Artifacts pages have one in the sidebar, above the experiment selector. Each
-page lists only the selected campaign's experiments, or every experiment under
-"All campaigns". The choice is kept in the page URL (`?campaign=NAME`), carried
-by the navigation links, and remembered by the browser. A first visit shows
-`default`. A link to one experiment (`?experiment=ID`) switches to that
-experiment's campaign. Each row on the Experiments page moves with `Manage` → Move to
-campaign.
+Dashboard pages that list experiments show one campaign at a time, kept in the URL as
+`?campaign=NAME`. A first visit shows `default`, and a link to one experiment
+(`?experiment=ID`) switches to that experiment's campaign.
 
 ### Campaigns in the HTTP API
 
@@ -1342,7 +1334,7 @@ venv = "/home/user/myproject/.venv"
 | `port` | int | TCP port the worker listens on (default: 7890; `0` = ephemeral). |
 | `scratch_dir` | string | Where the worker keeps each run's working files while it runs (default: the manager's `--scratch-dir`, `/tmp/mlsweep`). A second worker given a directory that a live worker already uses takes a `.worker-<port>` subdirectory of it. |
 
-The manager places jobs in one of two ways, chosen with the Placement toggle on the web UI's System page (or `PATCH /api/scheduler` with `{"placement": "spread"}`) and saved across manager restarts. Pack is the default. It puts each job on an idle GPU of the busiest worker, so one machine fills up before the next is used, which keeps whole machines free for multi-GPU and multi-node jobs. A GPU gets a second job (with `jobs = 2` or more) only once no worker has an idle GPU left.
+The manager places jobs in one of two ways, chosen with `mlsweep scheduler --placement` (or `PATCH /api/scheduler` with `{"placement": "spread"}`) and saved across manager restarts. Pack is the default. It puts each job on an idle GPU of the busiest worker, so one machine fills up before the next is used, which keeps whole machines free for multi-GPU and multi-node jobs. A GPU gets a second job (with `jobs = 2` or more) only once no worker has an idle GPU left.
 
 Spread puts each job on the least busy GPU, so every GPU gets one job before any gets a second, and work is shared evenly across workers. The cost is that a later job needing a whole machine may have to wait for one to drain.
 
