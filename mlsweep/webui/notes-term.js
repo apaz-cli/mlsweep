@@ -21,11 +21,21 @@ function loadXterm() {
   return nbLoadScript("vendor-xterm.js", "the terminal library", "vendor-xterm.css");
 }
 
+// The 16 ANSI colors programs print in: the theme's palette, shared with the
+// Logs page (common.css), named the way xterm names them.
+const ANSI_NAMES = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+
 function termTheme() {
+  const ansi = {};
+  for (const n of ANSI_NAMES) {
+    ansi[n] = nbCssVar(`--ansi-${n}`);
+    ansi["bright" + n[0].toUpperCase() + n.slice(1)] = nbCssVar(`--ansi-bright-${n}`);
+  }
   return {
     background: nbCssVar("--doc-bg") || "#1f1f1f", foreground: nbCssVar("--text") || "#ddd",
     cursor: nbCssVar("--text-strong") || "#fff", cursorAccent: nbCssVar("--doc-bg") || "#1f1f1f",
     selectionBackground: (nbCssVar("--radio-checked-border") || "#4c9be8") + "55",
+    ...ansi,
   };
 }
 document.addEventListener("mlthemechange", () => {

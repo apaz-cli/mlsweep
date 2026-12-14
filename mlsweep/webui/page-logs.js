@@ -45,7 +45,9 @@ let jobsData      = [];
 let jobFilter     = "all";
 let currentExpId  = null;
 let currentRunId  = null;
-let ansiUp        = new AnsiUp();
+// The 16 basic colors come out as classes, so the theme picks them (common.css).
+function newAnsiUp() { const a = new AnsiUp(); a.use_classes = true; return a; }
+let ansiUp        = newAnsiUp();
 let ws            = null;
 let wsExpId       = null;
 let wsReconnTimer = null;
@@ -135,7 +137,7 @@ function appendLog(text) {
 
 function resetLog() {
   logOutput.innerHTML = "";
-  ansiUp  = new AnsiUp();
+  ansiUp  = newAnsiUp();
   logRaw  = "";
   pending = "";
   tailEl  = null;

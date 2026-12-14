@@ -69,7 +69,17 @@ _SYMLINKS_FOLLOWED = 1000       # per tools directory
 _BASHRC = """\
 # Written once by mlsweep for the sandbox's shell. Edit it freely.
 PS1='\\[\\e[2m\\]sandbox\\[\\e[0m\\]:\\w\\$ '
+# Color, as a distribution's default ~/.bashrc has it.
+if command -v dircolors >/dev/null; then eval "$(dircolors -b)"; fi
+alias ls='ls --color=auto'
+alias grep='grep --color=auto'
 """
+# Earlier versions of _BASHRC.  A workspace whose .bashrc is still one of them,
+# unedited, gets the current one; an edited one is left alone.
+_OLD_BASHRCS = ("""\
+# Written once by mlsweep for the sandbox's shell. Edit it freely.
+PS1='\\[\\e[2m\\]sandbox\\[\\e[0m\\]:\\w\\$ '
+""",)
 _BANNER = ("\x1b[2mmlsweep sandbox on the manager: CPU only, no GPUs. "
            "~ is the workspace and persists; ~/notes is a clone of the notes.\x1b[0m\r\n")
 
@@ -428,7 +438,7 @@ class SessionService:
         """
         self.home.mkdir(parents=True, exist_ok=True)
         rc = self.home / ".bashrc"
-        if not rc.exists():
+        if not rc.exists() or rc.read_text(errors="replace") in _OLD_BASHRCS:
             rc.write_text(_BASHRC)
         self._probed = asyncio.create_task(self._check())
 

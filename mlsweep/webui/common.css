@@ -12,7 +12,13 @@
   --btn-bg: #ffffff; --btn-hover: #f2f4f7; --btn-text: #4b5563;
   --radio-bg: #f9fafb; --radio-checked-bg: var(--accent-soft); --radio-checked-border: var(--accent-border); --radio-checked-color: var(--accent-text);
   --plot-bg: #ffffff; --plot-grid: #eceff3; --plot-text: #4b5563; --swatch-border: rgba(0,0,0,0.14);
-  --log-bg: #0e1218; --log-text: #cbd5e1;
+  --log-bg: var(--surface); --log-text: var(--text);
+  /* The 16 ANSI colors of logs and terminals: GitHub's light terminal colors,
+     made for a white background. */
+  --ansi-black: #24292f; --ansi-red: #cf222e; --ansi-green: #116329; --ansi-yellow: #4d2d00;
+  --ansi-blue: #0969da; --ansi-magenta: #8250df; --ansi-cyan: #1b7c83; --ansi-white: #6e7781;
+  --ansi-bright-black: #57606a; --ansi-bright-red: #a40e26; --ansi-bright-green: #1a7f37; --ansi-bright-yellow: #633c01;
+  --ansi-bright-blue: #218bff; --ansi-bright-magenta: #a475f9; --ansi-bright-cyan: #3192aa; --ansi-bright-white: #8c959f;
   --shadow-md: 0 8px 24px rgba(16, 24, 40, .12);
 }
 
@@ -27,6 +33,11 @@
   --radio-bg: #24272c; --radio-checked-bg: var(--accent-soft); --radio-checked-border: var(--accent-border); --radio-checked-color: var(--accent-text);
   --plot-bg: #131416; --plot-grid: #262a30; --plot-text: #9aa3ae; --swatch-border: rgba(255,255,255,0.16);
   --log-bg: #0e1218; --log-text: #cbd5e1;
+  /* xterm's own colors, made for a dark background. */
+  --ansi-black: #2e3436; --ansi-red: #cc0000; --ansi-green: #4e9a06; --ansi-yellow: #c4a000;
+  --ansi-blue: #3465a4; --ansi-magenta: #75507b; --ansi-cyan: #06989a; --ansi-white: #d3d7cf;
+  --ansi-bright-black: #555753; --ansi-bright-red: #ef2929; --ansi-bright-green: #8ae234; --ansi-bright-yellow: #fce94f;
+  --ansi-bright-blue: #729fcf; --ansi-bright-magenta: #ad7fa8; --ansi-bright-cyan: #34e2e2; --ansi-bright-white: #eeeeec;
   --shadow-md: 0 12px 30px rgba(0,0,0,.45);
 }
 
@@ -268,3 +279,21 @@ html.booting .boot-hide { visibility: hidden; }
 /* Room for the scrollbar from the start, so content that grows tall enough to
    scroll does not narrow the page and move everything aligned right. */
 #content { scrollbar-gutter: stable; }
+
+/* ANSI colors in rendered output (ansi_up with use_classes), from the theme's palette. */
+.ansi-black-fg { color: var(--ansi-black); } .ansi-black-bg { background: var(--ansi-black); }
+.ansi-red-fg { color: var(--ansi-red); } .ansi-red-bg { background: var(--ansi-red); }
+.ansi-green-fg { color: var(--ansi-green); } .ansi-green-bg { background: var(--ansi-green); }
+.ansi-yellow-fg { color: var(--ansi-yellow); } .ansi-yellow-bg { background: var(--ansi-yellow); }
+.ansi-blue-fg { color: var(--ansi-blue); } .ansi-blue-bg { background: var(--ansi-blue); }
+.ansi-magenta-fg { color: var(--ansi-magenta); } .ansi-magenta-bg { background: var(--ansi-magenta); }
+.ansi-cyan-fg { color: var(--ansi-cyan); } .ansi-cyan-bg { background: var(--ansi-cyan); }
+.ansi-white-fg { color: var(--ansi-white); } .ansi-white-bg { background: var(--ansi-white); }
+.ansi-bright-black-fg { color: var(--ansi-bright-black); } .ansi-bright-black-bg { background: var(--ansi-bright-black); }
+.ansi-bright-red-fg { color: var(--ansi-bright-red); } .ansi-bright-red-bg { background: var(--ansi-bright-red); }
+.ansi-bright-green-fg { color: var(--ansi-bright-green); } .ansi-bright-green-bg { background: var(--ansi-bright-green); }
+.ansi-bright-yellow-fg { color: var(--ansi-bright-yellow); } .ansi-bright-yellow-bg { background: var(--ansi-bright-yellow); }
+.ansi-bright-blue-fg { color: var(--ansi-bright-blue); } .ansi-bright-blue-bg { background: var(--ansi-bright-blue); }
+.ansi-bright-magenta-fg { color: var(--ansi-bright-magenta); } .ansi-bright-magenta-bg { background: var(--ansi-bright-magenta); }
+.ansi-bright-cyan-fg { color: var(--ansi-bright-cyan); } .ansi-bright-cyan-bg { background: var(--ansi-bright-cyan); }
+.ansi-bright-white-fg { color: var(--ansi-bright-white); } .ansi-bright-white-bg { background: var(--ansi-bright-white); }

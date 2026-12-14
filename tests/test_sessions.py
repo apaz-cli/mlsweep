@@ -530,3 +530,28 @@ def test_open_terminal_here_from_the_file_tree(mgr, page) -> None:
     type_line(page, "pwd")
     page.wait_for(f"{SCREEN}.includes({json.dumps(os.path.expanduser('~/notes/sources'))})")
     page.eval("closeTab(activeTab().id)")
+
+
+def test_the_starter_bashrc_turns_on_color_and_upgrades_only_if_unedited(tmp_path):
+    """ls and grep color their output; an unedited older .bashrc gets that too, an edited one is left alone."""
+    from mlsweep._sessions import _BASHRC, _OLD_BASHRCS, SessionService
+
+    async def start(mdir):
+        svc = SessionService(mdir, 0, TOKEN, notes=False)
+        svc.start()
+        await svc.ready()
+        return (mdir / "workspace" / ".bashrc").read_text()
+
+    assert "alias ls='ls --color=auto'" in _BASHRC
+    fresh = tmp_path / "fresh"
+    assert asyncio.run(start(fresh)) == _BASHRC
+
+    old = tmp_path / "old"
+    (old / "workspace").mkdir(parents=True)
+    (old / "workspace" / ".bashrc").write_text(_OLD_BASHRCS[0])
+    assert asyncio.run(start(old)) == _BASHRC
+
+    edited = tmp_path / "edited"
+    (edited / "workspace").mkdir(parents=True)
+    (edited / "workspace" / ".bashrc").write_text(_OLD_BASHRCS[0] + "export EDITOR=vim\n")
+    assert asyncio.run(start(edited)).endswith("export EDITOR=vim\n")
