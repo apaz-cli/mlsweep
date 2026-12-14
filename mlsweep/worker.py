@@ -30,8 +30,10 @@ Startup behaviour:
 """
 
 import argparse
+import base64
 import dataclasses
 import fcntl
+import functools
 import importlib.metadata
 import json
 import os
@@ -47,11 +49,12 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlsplit
-from urllib.request import urlopen
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 
 from mlsweep._shared import (
     DEFAULT_SCRATCH_DIR,
@@ -63,6 +66,7 @@ from mlsweep._shared import (
     MsgHello,
     MsgLog,
     MsgMetric,
+    MsgMetrics,
     MsgPing,
     MsgPong,
     MsgReplay,
@@ -70,10 +74,14 @@ from mlsweep._shared import (
     MsgRun,
     MsgShutdown,
     MsgStarted,
+    MsgSwitchAck,
     MsgHeartbeat,
-    MsgSyncReq,
+    MsgUpgrade,
+    MsgUpgradeStatus,
+    MsgOutputs,
     MsgWorkerHello,
     LOG_CHUNK_BYTES,
+    atomic_write,
     code_fingerprint,
     PROTOCOL_VERSION,
     _resolve_safe_subpath,
@@ -83,17 +91,27 @@ from mlsweep._shared import (
     decode,
     dist_master_port,
     encode,
+    from_obj,
     line_chunks,
+    opt_float,
+    opt_int,
     read_msg,
     same_attempt,
     set_color,
 )
-from mlsweep._snapshot import ObjectStore, fetch_object, is_snapshot_id, materialize, parse_manifest
-from mlsweep._topology import _gpu_topology, probe_devices, visible_devices
-from mlsweep import _env, _scratch
+from mlsweep._snapshot import (
+    FrameReader, ObjectStore, batches, fetch_object, frame_blocks, is_snapshot_id, materialize,
+    parse_manifest, raw_frames,
+)
+from mlsweep._topology import _gpu_topology, probe_devices, run_tool, visible_devices
+import mlsweep
+from mlsweep import _env, _outputs, _scratch, _worker_bundle
 
 # Taken at import, so a worker reports the code it runs, not what is on disk later.
 CODE_FINGERPRINT = code_fingerprint()
+# The bundle directory this worker runs from, if a manager shipped it (see _worker_bundle).
+_BUNDLE_DIR = _worker_bundle.running_bundle_dir(mlsweep.__file__)
+BUNDLE_ID = os.path.basename(_BUNDLE_DIR) if _BUNDLE_DIR else ""
 
 # ── Run state ──────────────────────────────────────────────────────────────────
 
@@ -119,11 +137,20 @@ class RunState:
     sent_seq: int = 0
     pending_log: list[bytes] = dataclasses.field(default_factory=list)
     log_fh: Any = None
+    metrics_fh: Any = None  # metrics.jsonl, kept open: opening it for each line was the bottleneck
+    ended: bool = False     # its result is out; a late metric is dropped (under log_lock)
     log_lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
     # Open logger (IPC) connections of this run; its result waits for them to drain.
     ipc_conns: int = 0
+    # Metric messages (lines of metrics.jsonl) so far: each MsgMetric carries its number.
+    metric_seq: int = 0
     # The cached env the run uses, kept from being pruned while it runs.
     env_dir: str | None = None
+    started_at: float = 0.0  # time.time() when its processes were spawned
+    # The bundle its mlsweep comes from (see _env.make_shim), kept while it runs.
+    code_dir: str | None = None
+    kill_at: float = 0.0     # time.time() a cancelled run gets SIGKILL (0 = not scheduled)
+    monitored: bool = False  # its processes run and its monitor thread watches them
 
 
 # ── Connection state ────────────────────────────────────────────────────────────
@@ -203,6 +230,143 @@ _HELLO_TIMEOUT_SECS = 30.0
 _device_override: list[int] | None = None  # None = use all visible
 _max_jobs_per_gpu: int = 1  # per-GPU packing cap reported to the manager (0 = unlimited)
 _ipc_sock_path: str = ""  # set to the port-specific path at startup
+_port: int = 0
+_server_sock: socket.socket | None = None
+_port_lock: Any = None  # the open lock file of a fixed port, held for the worker's lifetime
+
+
+# ── Stopping threads for a switch ─────────────────────────────────────────────
+#
+# A switch (see _switch_thread) replaces this process's code with exec, which
+# keeps the pid, so the training processes stay its children, and keeps the
+# file descriptors it marks inheritable.  Before the exec every thread that
+# reads from one of those descriptors stops at a point where nothing is half
+# read, and leaves a record of where it was.  The new code carries on from
+# the records.
+
+
+class _Freezer:
+    """Brings the worker's threads to a stop for a switch.
+
+    While ``holding``, runs that arrive are kept in ``held`` for the new code
+    instead of being started.  ``busy`` counts runs setting up or finishing,
+    work that cannot be carried across; a switch waits until there is none.
+    ``members`` are the threads that stop (park) at their next safe point
+    while ``frozen``: run monitors, logger connections and the two accept
+    loops.  Each parks with a record of its state, and resumes if the switch
+    is called off.
+    """
+
+    def __init__(self) -> None:
+        self.cond = threading.Condition()
+        self.holding = False
+        self.frozen = False
+        self.busy = 0
+        self.members: set[str] = set()
+        self.parked: dict[str, dict[str, Any]] = {}
+        self.held: list[MsgRun] = []
+
+    def join(self, name: str) -> None:
+        with self.cond:
+            self.members.add(name)
+
+    def leave(self, name: str) -> None:
+        with self.cond:
+            self.members.discard(name)
+            self.parked.pop(name, None)
+            self.cond.notify_all()
+
+    def _park_locked(self, name: str, record: Callable[[], dict[str, Any]]) -> None:
+        self.parked[name] = record()
+        self.cond.notify_all()
+        self.cond.wait_for(lambda: not self.frozen)
+        self.parked.pop(name, None)
+
+    def checkpoint(self, name: str, record: Callable[[], dict[str, Any]]) -> None:
+        """Park here while a freeze is on.  Called by a member at a safe point."""
+        if not self.frozen:  # read without the lock: the next checkpoint catches a freeze just begun
+            return
+        with self.cond:
+            if self.frozen and name in self.members:
+                self._park_locked(name, record)
+
+    def start_or_hold(self, msg: MsgRun) -> bool:
+        """Count a run that starts setting up, or hold it for the new code (False)."""
+        with self.cond:
+            if self.holding:
+                self.held.append(msg)
+                return False
+            self.busy += 1
+            return True
+
+    def drop_held(self, covers: Callable[[MsgRun], bool]) -> None:
+        with self.cond:
+            self.held = [m for m in self.held if not covers(m)]
+
+    def setup_done(self, name: str) -> None:
+        """A run's processes are spawned: it leaves the busy ones, and its monitor joins the members."""
+        with self.cond:
+            self.busy -= 1
+            self.members.add(name)
+            self.cond.notify_all()
+
+    def to_finishing(self, name: str, record: Callable[[], dict[str, Any]]) -> bool:
+        """A monitored run's processes have ended: it leaves the members to finish.
+
+        False if a freeze parked it instead; the monitor then looks again.
+        """
+        with self.cond:
+            if self.frozen and name in self.members:
+                self._park_locked(name, record)
+                return False
+            self.members.discard(name)
+            self.busy += 1
+            return True
+
+    def abandon(self, name: str) -> None:
+        """A monitor that can no longer park (it failed): count its run as finishing."""
+        with self.cond:
+            if name in self.members:
+                self.members.discard(name)
+                self.busy += 1
+                self.cond.notify_all()
+
+    def done(self) -> None:
+        """A run that was setting up or finishing is through with it."""
+        with self.cond:
+            self.busy -= 1
+            self.cond.notify_all()
+
+    def freeze(self, busy_timeout: float, park_timeout: float) -> tuple[dict[str, dict[str, Any]] | None, str]:
+        """Wait for no busy runs, then stop every member.  ``(records, "")``, or ``(None, why)``."""
+        with self.cond:
+            if not self.cond.wait_for(lambda: self.busy == 0, timeout=busy_timeout):
+                return None, f"runs were still setting up after {busy_timeout:g}s"
+            self.frozen = True
+            self.cond.notify_all()
+            if not self.cond.wait_for(lambda: self.busy == 0 and self.members <= self.parked.keys(),
+                                      timeout=park_timeout):
+                stuck = sorted(self.members - self.parked.keys())
+                self.frozen = False
+                self.cond.notify_all()
+                return None, f"threads did not stop within {park_timeout:g}s: {', '.join(stuck)}"
+            return dict(self.parked), ""
+
+    def thaw(self) -> list[MsgRun]:
+        """Call the switch off: members resume, and the held runs are returned to be started."""
+        with self.cond:
+            self.frozen = False
+            self.holding = False
+            held, self.held = self.held, []
+            self.cond.notify_all()
+            return held
+
+
+_freezer = _Freezer()
+
+
+def _run_member(experiment: str, run_id: str) -> str:
+    return f"run:{experiment}/{run_id}"
 
 
 # ── Artifact download serialisation ──────────────────────────────────────────
@@ -232,8 +396,6 @@ def _artifact_lock_done(artifact_id: str) -> None:
 
 
 # ── Wire I/O helpers ───────────────────────────────────────────────────────────
-
-
 
 
 # ── Sending run traffic ───────────────────────────────────────────────────────
@@ -392,6 +554,7 @@ def _read_thread(conn: ConnState) -> None:
     if _token and not hmac.compare_digest(str(msg.token).encode(), _token.encode()):
         _refuse_connection(conn, "its token does not match this worker's --token")
         return
+    _set_manager_link(msg)
     try:
         conn.sock.settimeout(None)
     except OSError:
@@ -441,6 +604,8 @@ def _read_thread(conn: ConnState) -> None:
             pending_gpus=pending,
             protocol=PROTOCOL_VERSION,
             code=CODE_FINGERPRINT,
+            can_switch=True,
+            bundle=BUNDLE_ID,
         )
         with _lock:
             conn.send_queue.put(encode(hello_resp))
@@ -479,6 +644,8 @@ def _exit_if_orphaned(*, keep_results: bool = True) -> None:
     restarted manager would count those runs as lost and run them again.
     """
     global _orphaned_at
+    if _freezer.holding:
+        return  # switching: the connection closes on purpose, and the new code takes over
     with _lock:
         if _in_flight or any(not c.ending and not c.closed for c in _connections):
             return
@@ -529,10 +696,19 @@ def _handle_msg(msg: Any, conn: ConnState) -> None:
     elif isinstance(msg, MsgPing):
         if not conn.closed:
             conn.send_queue.put(encode(MsgPong()))
+    elif isinstance(msg, MsgUpgrade):
+        _handle_upgrade(msg)
+    elif isinstance(msg, MsgSwitchAck):
+        _switch_ack.set()
 
 
 def _start_run(msg: MsgRun) -> None:
-    """Register *msg*'s run as in flight and set it up on its own thread."""
+    """Register *msg*'s run as in flight and set it up on its own thread.
+
+    During a switch the run is held instead, and the new code starts it.
+    """
+    if not _freezer.start_or_hold(msg):
+        return
     key = (msg.experiment, msg.run_id)
     with _lock:
         _unacked_results.pop(key, None)  # the manager has moved on to this attempt
@@ -542,6 +718,7 @@ def _start_run(msg: MsgRun) -> None:
             gpu_ids=list(msg.gpu_ids),
             experiment=msg.experiment,
             attempt=msg.attempt,
+            code_dir=_code_dir,
         )
     t = threading.Thread(
         target=_handle_run, args=(msg, rs),
@@ -552,18 +729,32 @@ def _start_run(msg: MsgRun) -> None:
 
 
 def _end_run(rs: RunState, result: MsgResult) -> None:
-    """Move a run from in flight to unacknowledged and send its result, then start
-    the newer attempt that was waiting for it, if any.
+    """Move a run from in flight to unacknowledged and send its result, then push
+    its outputs and start the newer attempt that was waiting for it, if any.
 
     The move is one step, so a hello snapshot taken at any moment reports the
-    run as either resuming or completed.
+    run as either resuming or completed.  The result says how much the run
+    logged, so the manager can tell it has all of it.
     """
     key = (rs.experiment, rs.run_id)
+    _close_log(rs)
+    with rs.log_lock:
+        result.log_seq, result.metric_seq = rs.log_seq, rs.metric_seq
+        rs.ended = True
+        if rs.metrics_fh is not None:
+            try:
+                rs.metrics_fh.close()
+            except OSError:
+                pass
+            rs.metrics_fh = None
     with _lock:
         _in_flight.pop(key, None)
         _unacked_results[key] = result
         waiting = _deferred.pop(key, None)
     _send_run_msg(encode(result))
+    # Before a waiting attempt starts: it reuses the scratch dir, and the push
+    # gives up on an attempt that is no longer the latest.
+    _request_push(rs.experiment, rs.run_id, rs.attempt, final=True)
     if waiting is not None:
         _start_run(waiting)
     else:
@@ -611,20 +802,120 @@ def _snapshot_urls(manifest_url: str) -> tuple[str, str]:
     return f"{parts.scheme}://{parts.netloc}", parts.query
 
 
+# How long a run waits for a manager it cannot reach.  A remote worker reaches
+# the manager through an SSH tunnel, which takes a few seconds to come up after
+# the worker does, and longer when it is restarted.
+_MANAGER_WAIT = _env_seconds("MLSWEEP_MANAGER_WAIT", 120.0)
+
+
+def _when_reachable(rs: RunState, base: str, fn: Callable[[], Any], wait: float | None = None) -> Any:
+    """``fn()``, retried while the manager at *base* cannot be connected to, for up to *wait* seconds.
+
+    Only failures to reach it are retried, not answers it gives (HTTP errors).
+    """
+    deadline = time.monotonic() + (_MANAGER_WAIT if wait is None else wait)
+    delay, told = 0.25, False
+    while True:
+        try:
+            return fn()
+        except HTTPError:
+            raise
+        except (URLError, ConnectionError) as exc:
+            why = exc.reason if isinstance(exc, URLError) else exc
+            if not isinstance(why, OSError) or time.monotonic() >= deadline:
+                raise RuntimeError(f"could not reach the manager at {base}: {why}") from None
+            if not told:
+                _append_log(rs, f"[mlsweep] waiting for the manager at {base} ({why})\n".encode())
+                told = True
+        _check_cancelled(rs)
+        time.sleep(delay)
+        delay = min(delay * 2, 5.0)
+
+
+# Objects travel many to a request (see mlsweep._snapshot.object_frames), in
+# batches of about this size, this many batches at a time.
+_BATCH_BYTES = 32 << 20
+_BATCH_OBJECTS = 2000
+_BATCH_PARALLEL = 4
+
+
+def _fetch_objects(rs: RunState, base: str, query: str, cache: ObjectStore, sizes: dict[str, int],
+                   batched: bool | None = None) -> None:
+    """Put the objects of *sizes* into *cache*, many to a request.
+
+    Only from a manager whose hello offers ``object_batches`` (*batched*, by
+    default the current manager's): from an older one nothing is fetched here,
+    and ``materialize`` fetches each object on its own.
+    """
+    if not (_object_batches if batched is None else batched):
+        return
+    url = f"{base}/api/objects/fetch" + (f"?{query}" if query else "")
+
+    def fetch(batch: list[str]) -> None:
+        _check_cancelled(rs)
+
+        def go() -> None:
+            req = Request(url, data=json.dumps({"hashes": batch}).encode(), method="POST",
+                          headers={"Content-Type": "application/json"})
+            reader = FrameReader(cache)
+            try:
+                with urlopen(req, timeout=300) as resp:
+                    while piece := resp.read(1 << 20):
+                        reader.feed(piece)
+                reader.close()
+            finally:
+                reader.abort()
+
+        _when_reachable(rs, base, go)
+
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(_BATCH_PARALLEL) as pool:
+        list(pool.map(fetch, batches(sizes, _BATCH_BYTES, _BATCH_OBJECTS)))
+
+
+# Manifests of recent snapshots.  A snapshot's id is the hash of its manifest,
+# so a cached one is always right, and a run starting saves a round trip.
+_manifests: dict[str, Any] = {}
+_manifests_lock = threading.Lock()  # runs of different snapshots set up at once
+_MANIFESTS_KEPT = 32
+
+
 def _materialize_snapshot(msg: MsgRun, rs: RunState, workspace: str) -> None:
-    """Write the run's code snapshot into *workspace*, fetching only missing objects."""
+    """Write the run's code snapshot into *workspace*, fetching only missing objects.
+
+    Runs of one snapshot starting together fetch its objects once: the fetch
+    holds the snapshot's lock.  Copying the files into each run's workspace
+    does not, so the runs on a worker set up side by side.
+    """
     base, query = _snapshot_urls(msg.artifact_url)
-    with urlopen(msg.artifact_url, timeout=120) as resp:
-        manifest = parse_manifest(json.loads(resp.read())["manifest"])
+
+    def read_manifest() -> Any:
+        with urlopen(msg.artifact_url, timeout=120) as resp:
+            return parse_manifest(json.loads(resp.read())["manifest"])
+
     cache = _object_cache()
-    missing = {f.hash: f.size for f in manifest.files if not cache.has(f.hash)}
-    if missing:
-        _append_log(rs, f"[mlsweep] fetching {len(missing)} of {len(manifest.hashes())} code objects "
-                        f"({sum(missing.values()) / 1e6:.1f} MB); the rest are cached on this worker\n".encode())
+    try:
+        with _artifact_lock_for(msg.artifact_id):
+            with _manifests_lock:
+                manifest = _manifests.get(msg.artifact_id)
+            if manifest is None:
+                manifest = _when_reachable(rs, base, read_manifest)
+                with _manifests_lock:
+                    while len(_manifests) >= _MANIFESTS_KEPT:
+                        _manifests.pop(next(iter(_manifests)), None)
+                    _manifests[msg.artifact_id] = manifest
+            missing = {f.hash: f.size for f in manifest.files if not cache.has(f.hash)}
+            if missing:
+                _append_log(rs, f"[mlsweep] fetching {len(missing)} of {len(manifest.hashes())} code objects "
+                                f"({sum(missing.values()) / 1e6:.1f} MB); the rest are cached on this worker\n".encode())
+                _fetch_objects(rs, base, query, cache, missing)
+    finally:
+        _artifact_lock_done(msg.artifact_id)
 
     def fetch(h: str) -> None:
         _check_cancelled(rs)
-        fetch_object(cache, f"{base}/api/objects/{h}" + (f"?{query}" if query else ""), h)
+        _when_reachable(rs, base, lambda: fetch_object(
+            cache, f"{base}/api/objects/{h}" + (f"?{query}" if query else ""), h))
 
     materialize(manifest, workspace, cache, fetch=fetch)
     total = sum(f.size for f in manifest.files)
@@ -640,17 +931,262 @@ def _materialize_snapshot(msg: MsgRun, rs: RunState, workspace: str) -> None:
             print(f"[worker] object cache trim failed: {exc}", file=sys.stderr, flush=True)
 
 
+# ── Pushing run outputs ───────────────────────────────────────────────────────
+#
+# A run's outputs (training.log, metrics.jsonl, artifacts/) go to the manager
+# over HTTP, content-addressed (see mlsweep._outputs): on logger.sync() while it
+# runs, and once more when it ends.  A few threads push (_PUSH_THREADS), each a
+# run at a time, so a worker never floods the manager, and no run is pushed by
+# two at once; requests for a run already queued merge.  A
+# final push that fails is retried with backoff and, if it never succeeds,
+# reported (MsgOutputs) and the scratch kept for the sweep TTL.  The scratch of
+# an attempt goes once the manager has acknowledged its result and its final
+# push is committed.
+
+
+@dataclasses.dataclass
+class _ManagerLink:
+    base: str              # e.g. "http://localhost:7891"
+    token: str
+    worker_id: str
+    max_file_bytes: int
+
+
+_link: _ManagerLink | None = None
+_push_cond = threading.Condition(_lock)
+# (experiment, run_id) -> (attempt, final, due at time.monotonic(), failures so far)
+_push_queue: dict[RunKey, tuple[int, bool, float, int]] = {}
+_push_caches: dict[RunKey, _outputs.HashCache] = {}
+_pushed_final: set[tuple[str, str, int]] = set()  # attempts whose final push is committed
+_push_current: dict[RunKey, tuple[int, bool, int]] = {}  # the push under way: queued again by a switch
+_acked: set[tuple[str, str, int]] = set()         # attempts whose result the manager recorded
+_PUSH_RETRY_DELAYS = (5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 600.0, 900.0, 900.0)
+_PUSH_PARALLEL = 4
+# Runs pushed at once.  Each push is a few requests, and over a slow link their
+# round trips, not the bytes, bound how fast short runs' outputs arrive.
+_PUSH_THREADS = 4
+_PUSH_TIMEOUT = 300
+
+
+class _Gone(Exception):
+    """The manager no longer wants this attempt's outputs."""
+
+
+# What the manager connected last takes (see its hello): MsgMetrics, and objects
+# many to a request (/api/objects/fetch and /api/objects/upload).
+_metric_batches = False
+_object_batches = False
+
+
+def _set_manager_link(msg: MsgHello) -> None:
+    global _link, _metric_batches, _object_batches
+    _metric_batches = bool(msg.metric_batches)
+    _object_batches = bool(msg.object_batches)
+    base = (msg.http_base or "").rstrip("/")
+    if not base:
+        return
+    with _lock:
+        _link = _ManagerLink(base=base, token=str(msg.token), worker_id=msg.worker_id,
+                             max_file_bytes=max(0, int(msg.push_max_file_bytes or 0)))
+        _push_cond.notify_all()
+
+
+def _request_push(experiment: str, run_id: str, attempt: int, *, final: bool) -> None:
+    key = (experiment, run_id)
+    with _lock:
+        queued = _push_queue.get(key)
+        if queued is not None and queued[0] == attempt:
+            final = final or queued[1]
+            failures = queued[3]
+        else:
+            failures = 0
+        _push_queue[key] = (attempt, final, time.monotonic(), failures)
+        _push_cond.notify_all()
+
+
+def _forget_push_locked(key: RunKey) -> None:
+    _push_queue.pop(key, None)
+    _push_caches.pop(key, None)
+
+
+def _discard_if_done_locked(experiment: str, run_id: str, attempt: int) -> str | None:
+    """Move the attempt's scratch to the trash if its result is recorded and its outputs
+    pushed, and no newer attempt uses the dir.  Returns where it went."""
+    key = (experiment, run_id)
+    ident = (experiment, run_id, attempt)
+    if ident not in _acked or ident not in _pushed_final:
+        return None
+    _acked.discard(ident)
+    _pushed_final.discard(ident)
+    current = _in_flight.get(key)
+    unacked = _unacked_results.get(key)
+    if (current is not None and current.attempt != attempt) or (unacked is not None and unacked.attempt != attempt):
+        return None
+    _forget_push_locked(key)
+    return _discard_run_dir_locked(experiment, run_id)
+
+
+def _http(link: _ManagerLink, method: str, path: str, body: "bytes | Iterable[bytes] | None" = None,
+          content_type: str = "application/json") -> dict[str, Any]:
+    req = Request(link.base + path, data=body, method=method, headers={
+        "Authorization": f"Bearer {link.token}", "Content-Type": content_type,
+        "X-Mlsweep-Client": "worker"})
+    try:
+        with urlopen(req, timeout=_PUSH_TIMEOUT) as resp:
+            raw = resp.read()
+    except HTTPError as exc:
+        raw = exc.read()
+        try:
+            doc = json.loads(raw)
+        except (ValueError, TypeError):
+            doc = {}
+        if exc.code == 410:
+            raise _Gone(doc.get("error") or "the manager no longer wants these outputs") from None
+        if exc.code == 409 and isinstance(doc.get("missing"), list):
+            return {"missing": doc["missing"], "conflict": True}
+        raise OSError(f"{method} {path}: HTTP {exc.code} {doc.get('error') or raw[:200]!r}") from None
+    return json.loads(raw) if raw else {}
+
+
+def _push_once(experiment: str, run_id: str, attempt: int, final: bool, link: _ManagerLink, *,
+               run_dir: str | None = None, chunk_bytes: int = _outputs.CHUNK_BYTES) -> None:
+    """Scan the run's outputs (in its scratch dir, unless *run_dir* is given), upload
+    the chunks the manager lacks, commit the manifest."""
+    key = (experiment, run_id)
+    if run_dir is None:
+        paths = _run_dir_paths(experiment, run_id)
+        run_dir = paths[1] if paths is not None else ""
+    if not run_dir or not os.path.isdir(run_dir):
+        raise _Gone("its scratch dir is gone")
+    with _lock:
+        cache = _push_caches.setdefault(key, {})
+
+    def note(text: str) -> None:
+        print(f"[worker] {experiment}/{run_id}: {text.strip()}", file=sys.stderr, flush=True)
+
+    files = _outputs.scan(run_dir, cache, max_file_bytes=link.max_file_bytes, chunk_bytes=chunk_bytes, note=note)
+    where = {h: (f, i) for f in files for i, h in enumerate(f.chunks)}
+    hashes = sorted(where)
+    for _ in range(3):  # a 409 at commit (the manager lost a chunk meanwhile) uploads again
+        missing: list[str] = []
+        for i in range(0, len(hashes), 10000):
+            batch = hashes[i:i + 10000]
+            missing += _http(link, "POST", "/api/objects/missing",
+                             json.dumps({"hashes": batch}).encode())["missing"]
+
+        def put(h: str) -> None:
+            f, idx = where[h]
+            _http(link, "PUT", f"/api/objects/{h}", _outputs.read_chunk(run_dir, f, idx, chunk_bytes),
+                  "application/octet-stream")
+
+        def upload(batch: list[str]) -> None:
+            """Send *batch* in one request (to a manager whose hello offers ``object_batches``)."""
+            def frames() -> Iterator[bytes | memoryview]:
+                for h in batch:
+                    f, idx = where[h]
+                    yield from raw_frames(h, [_outputs.read_chunk(run_dir, f, idx, chunk_bytes)])
+            _http(link, "POST", "/api/objects/upload", frame_blocks(frames()), "application/octet-stream")
+
+        if missing:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(_PUSH_PARALLEL) as pool:
+                if _object_batches:
+                    sizes = {h: min(chunk_bytes, where[h][0].size - where[h][1] * chunk_bytes) for h in missing}
+                    list(pool.map(upload, batches(sizes, chunk_bytes, _BATCH_OBJECTS)))
+                else:
+                    list(pool.map(put, missing))
+        reply = _http(link, "POST", "/api/runs/outputs", json.dumps({
+            "experiment": experiment, "run_id": run_id, "attempt": attempt, "final": final,
+            "worker_id": link.worker_id, "manifest": _outputs.manifest_obj(files, chunk_bytes),
+        }).encode())
+        if not reply.get("conflict"):
+            return
+        hashes = sorted(set(reply["missing"]) & set(where))
+    raise OSError("the manager kept reporting chunks missing")
+
+
+def _push_thread() -> None:
+    while not _shutdown_event.is_set():
+        with _lock:
+            now = time.monotonic()
+            # A run being pushed by another thread waits for that push to end.
+            ready = [(due, k) for k, (_, _, due, _) in _push_queue.items()
+                     if due <= now and k not in _push_current]
+            if not ready or _link is None:
+                wait = min((due for k, (_, _, due, _) in _push_queue.items() if k not in _push_current),
+                           default=now + 60) - now
+                _push_cond.wait(timeout=max(0.05, min(wait, 60.0)))
+                continue
+            key = min(ready)[1]
+            attempt, final, _, failures = _push_queue.pop(key)
+            current = _in_flight.get(key)
+            if current is not None and current.attempt != attempt:
+                continue  # superseded by a newer attempt
+            _push_current[key] = (attempt, final, failures)
+            link = _link
+        experiment, run_id = key
+        try:
+            try:
+                _push_once(experiment, run_id, attempt, final, link)
+            finally:
+                with _lock:
+                    _push_current.pop(key, None)
+                    _push_cond.notify_all()  # a request for this run may be waiting
+        except _Gone as exc:
+            print(f"[worker] not pushing {experiment}/{run_id}: {exc}", file=sys.stderr, flush=True)
+            continue
+        except Exception as exc:  # network, manager down, file changed under us
+            if not final:
+                continue  # a later sync, or the final push, covers it
+            if failures < len(_PUSH_RETRY_DELAYS):
+                delay = _PUSH_RETRY_DELAYS[failures]
+                print(f"[worker] pushing {experiment}/{run_id} failed ({exc}); retrying in {delay:g}s",
+                      file=sys.stderr, flush=True)
+                with _lock:
+                    if key not in _push_queue:
+                        _push_queue[key] = (attempt, True, time.monotonic() + delay, failures + 1)
+                continue
+            _send_run_msg(encode(MsgOutputs(
+                run_id=run_id, experiment=experiment, attempt=attempt,
+                reason=f"its outputs could not be pushed from this worker ({exc}); they stay in its "
+                       f"scratch dir {_scratch_dir} until the scratch sweep")))
+            continue
+        if final:
+            with _lock:
+                _pushed_final.add((experiment, run_id, attempt))
+                trashed = _discard_if_done_locked(experiment, run_id, attempt)
+            if trashed is not None:
+                _scratch.remove_tree(trashed)
+                _remove_empty_parents(experiment, run_id)
+
 
 def _handle_run(msg: MsgRun, rs: RunState) -> None:
-    """Set up the run, then spawn one training subprocess per GPU in its group."""
+    """Set up the run, then spawn one training subprocess per GPU in its group.
+
+    Whatever happens, a run that did not start ends with a result.  One that
+    stayed in flight with no thread working on it would hold its GPUs, and its
+    job would stay dispatched, until the worker restarted.
+    """
     try:
-        _setup_and_spawn(msg, rs)
-    except _Cancelled:
-        _finish_unstarted(msg, rs, exit_code=-int(signal.SIGTERM))
-    except Exception as exc:
-        print(f"[worker] ERROR in run {msg.run_id}: {exc}", file=sys.stderr, flush=True)
-        _append_log(rs, f"[mlsweep] run setup failed: {exc}\n".encode())
-        _finish_unstarted(msg, rs, exit_code=-1)
+        try:
+            _setup_and_spawn(msg, rs)
+        except _Cancelled:
+            _finish_unstarted(msg, rs, exit_code=-int(signal.SIGTERM))
+        except BaseException as exc:
+            print(f"[worker] ERROR in run {msg.run_id}: {exc!r}", file=sys.stderr, flush=True)
+            _append_log(rs, f"[mlsweep] run setup failed: {exc!r}\n".encode())
+            _finish_unstarted(msg, rs, exit_code=-1)
+    except BaseException as exc:  # ending it failed: drop it and report it failed
+        print(f"[worker] ERROR ending run {msg.run_id}: {exc!r}", file=sys.stderr, flush=True)
+        if not rs.monitored:
+            with _lock:
+                if _in_flight.get((rs.experiment, rs.run_id)) is rs:
+                    del _in_flight[(rs.experiment, rs.run_id)]
+            _send_run_msg(encode(MsgResult(run_id=msg.run_id, experiment=msg.experiment, attempt=rs.attempt,
+                                           success=False, elapsed=0.0, exit_code=-1)))
+    finally:
+        if not rs.monitored:
+            _freezer.done()
 
 
 class _Cancelled(Exception):
@@ -708,6 +1244,34 @@ def _add_mlsweep_shim(env: dict[str, str], venv_dir: str, scratch_dir: str) -> N
     env["PYTHONPATH"] = (existing + os.pathsep if existing else "") + shim
 
 
+def _run_python(command: list[str], env: Mapping[str, str]) -> str | None:
+    """The python a run's *command* starts: its program if that is a python, else python3 on its PATH."""
+    prog = command[0] if command else ""
+    if os.path.basename(prog).startswith("python"):
+        return shutil.which(prog, path=env.get("PATH")) or prog
+    return shutil.which("python3", path=env.get("PATH"))
+
+
+_has_mlsweep: dict[str, bool] = {}
+
+
+def _python_has_mlsweep(python: str | None) -> bool:
+    """Whether *python* imports mlsweep by itself (asked once per python).  An unknown
+    or failing python counts as no, so its runs get the worker's."""
+    if not python:
+        return False
+    if python not in _has_mlsweep:
+        try:
+            r = subprocess.run([python, "-c", "import importlib.util as u, sys; "
+                                "sys.exit(u.find_spec('mlsweep') is None)"],
+                               capture_output=True, timeout=30, cwd="/",  # not a dir holding mlsweep
+                               env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"})
+            _has_mlsweep[python] = r.returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            _has_mlsweep[python] = False
+    return _has_mlsweep[python]
+
+
 def _auto_env_enabled() -> bool:
     """Whether the worker should build a default env.
 
@@ -719,6 +1283,49 @@ def _auto_env_enabled() -> bool:
         prefix and os.path.realpath(prefix) != os.path.realpath(sys.prefix)
         for prefix in (os.environ.get("VIRTUAL_ENV"), os.environ.get("CONDA_PREFIX"))
     )
+
+
+def _pip_wheel(rs: RunState) -> str:
+    """A pip wheel for a venv made without pip (this Python has no ensurepip; see
+    ``mlsweep._env``): one fetched before, else the manager's."""
+    cache = os.path.join(_env.cache_root(), ".pip")  # prune skips dot names
+    try:
+        have = sorted(n for n in os.listdir(cache) if n.startswith("pip-") and n.endswith(".whl"))
+    except OSError:
+        have = []
+    if have:
+        path = os.path.join(cache, have[-1])
+    else:
+        with _lock:
+            link = _link
+        if link is None:
+            raise RuntimeError(f"{sys.executable} has no ensurepip (python3-venv), and the manager "
+                               "has not said where to fetch pip from")
+        req = Request(link.base + "/api/worker/pip.whl", headers={
+            "Authorization": f"Bearer {link.token}", "X-Mlsweep-Client": "worker"})
+
+        def fetch() -> tuple[str, bytes]:
+            with urlopen(req, timeout=300) as resp:
+                return str(resp.headers.get("X-Wheel-Name") or ""), resp.read()
+
+        try:
+            name, data = _when_reachable(rs, link.base, fetch)
+        except HTTPError as exc:
+            if exc.code not in (404, 405):
+                raise
+            raise RuntimeError(f"{sys.executable} has no ensurepip (python3-venv), and the manager "
+                               "has no pip to give it (or is older than this worker)") from None
+        if not (name.startswith("pip-") and name.endswith(".whl") and os.path.basename(name) == name):
+            raise RuntimeError(f"the manager sent pip under an odd name: {name!r}")
+        os.makedirs(cache, exist_ok=True)
+        path = os.path.join(cache, name)
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    _append_log(rs, f"[mlsweep] {sys.executable} has no ensurepip; the env gets pip from "
+                    f"{os.path.basename(path)}\n".encode())
+    return path
 
 
 def _default_env(rs: RunState, project_dir: str) -> str | None:
@@ -734,6 +1341,7 @@ def _default_env(rs: RunState, project_dir: str) -> str | None:
         spec, project_dir, rs.scratch_path,
         run=lambda cmd, cwd: _run_setup_proc(rs, cmd, cwd),
         log=lambda text: _append_log(rs, text.encode()),
+        get_pip=lambda: _pip_wheel(rs),
     )
     if spec.cache_key is not None:
         rs.env_dir = venv_dir
@@ -791,12 +1399,7 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
         if workspace is None:
             workspace = os.path.join(scratch_path, "workspace")
             os.makedirs(workspace, exist_ok=True)
-        # Runs of one snapshot starting together fetch its objects once.
-        try:
-            with _artifact_lock_for(msg.artifact_id):
-                _materialize_snapshot(msg, rs, workspace)
-        finally:
-            _artifact_lock_done(msg.artifact_id)
+        _materialize_snapshot(msg, rs, workspace)
         cwd = workspace
     elif msg.artifact_id and msg.artifact_url:
         try:
@@ -806,7 +1409,8 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
                     os.makedirs(workspace, exist_ok=True)
                 tarball_url = msg.artifact_url
                 tarball_path = os.path.join(scratch_path, "artifact.tar.gz")
-                _download_file(tarball_url, tarball_path)
+                _when_reachable(rs, _snapshot_urls(tarball_url)[0],
+                                lambda: _download_file(tarball_url, tarball_path))
                 try:
                     with tarfile.open(tarball_path, "r:gz") as tar:
                         safe_extract_tar(tar, workspace)
@@ -864,6 +1468,12 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
         base_env.pop("PYTHONHOME", None)
     if project_venv is not None:
         _add_mlsweep_shim(base_env, project_venv, _scratch_dir)
+    elif venv_dir is None and not _python_has_mlsweep(_run_python(msg.command, base_env)):
+        # No env at all: the run uses the python on PATH, which on a host the
+        # manager set up has no mlsweep (for MLSweepLogger).  Lend it the worker's.
+        shim = _env.make_shim(os.path.join(_scratch_dir, ".mlsweep-shim"))
+        existing = base_env.get("PYTHONPATH", "")
+        base_env["PYTHONPATH"] = (existing + os.pathsep if existing else "") + shim
 
     # Pre-compute dist env values if SET_DIST_ENV is requested
     _dist_base: dict[str, str] = {}
@@ -891,6 +1501,7 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
     n_ranks = max(1, len(msg.gpu_ids))
     procs: list[subprocess.Popen[bytes]] = []
     pids: list[int] = []
+    rs.started_at = time.time()
     try:
         for rank in range(n_ranks):
             rank_env = {**base_env, "MLSWEEP_GPU_RANK": str(rank)}
@@ -924,9 +1535,13 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
     _send_run_msg(encode(MsgStarted(run_id=msg.run_id, experiment=msg.experiment,
                                     attempt=rs.attempt, pid=pids[0])))
 
+    assert procs[0].stdout is not None
+    rs.monitored = True
+    _freezer.setup_done(_run_member(rs.experiment, rs.run_id))
     t = threading.Thread(
         target=_run_thread,
         args=(procs, rs, artifacts_path, workspace or cwd, msg.return_files),
+        kwargs={"fd": procs[0].stdout.fileno()},
         daemon=True,
         name=f"run-{msg.run_id}",
     )
@@ -938,25 +1553,65 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
 _OUTPUT_GRACE_SECONDS = 5.0
 
 
+class _AdoptedProc:
+    """A rank spawned by this process before a switch.  Its Popen object is gone
+    with the old code, but it is still this process's child, so it is waited
+    for in the same way."""
+
+    def __init__(self, pid: int, returncode: int | None = None) -> None:
+        self.pid = pid
+        self.returncode = returncode
+
+    def _reap(self, flags: int) -> int | None:
+        if self.returncode is None:
+            try:
+                pid, status = os.waitpid(self.pid, flags)
+            except ChildProcessError:
+                self.returncode = -1  # reaped by someone else; its status is lost
+            else:
+                if pid:
+                    self.returncode = os.waitstatus_to_exitcode(status)
+        return self.returncode
+
+    def poll(self) -> int | None:
+        return self._reap(os.WNOHANG)
+
+    def wait(self) -> int:
+        while self._reap(0) is None:
+            pass
+        assert self.returncode is not None
+        return self.returncode
+
+
 def _wait_for_ranks(
-    procs: "list[subprocess.Popen[bytes]]", state: RunState, grace: float = _OUTPUT_GRACE_SECONDS,
+    procs: "list[Any]", state: RunState, grace: float = _OUTPUT_GRACE_SECONDS, *,
+    fd: int, partial: bytes = b"", exited: bool = False, record: "Callable[..., dict[str, Any]] | None" = None,
 ) -> int:
-    """Stream rank-0 stdout to the log until every rank exits; return the run's exit code.
+    """Stream rank-0 output (read from *fd*) to the log until every rank exits; return the run's exit code.
 
     The run ends when its ranks do, not when the pipe closes: output is read
     for *grace* seconds more, then the pipe is left to whoever still holds it.
+
+    During a switch it parks at the top of its loop, with nothing half read
+    but *partial* (output after the last whole line).  *record(partial,
+    exited)* describes it for the new code, which carries on from there.
     """
-    out = procs[0].stdout
-    assert out is not None
-    fd = out.fileno()
-    partial = b""
-    exited_at: float | None = None
+    name = _run_member(state.experiment, state.run_id)
+
+    def describe() -> dict[str, Any]:
+        out = {"fd": fd, "partial": base64.b64encode(partial).decode(), "exited": exited_at is not None,
+               "rcs": [p.returncode for p in procs]}
+        return {**out, **(record() if record is not None else {})}
+
+    exited_at: float | None = time.monotonic() if exited else None
     while True:
+        _freezer.checkpoint(name, describe)
+        done = False
         ready, _, _ = select.select([fd], [], [], 0.2)
         if ready:
             chunk = os.read(fd, 65536)
             if not chunk:
-                break  # EOF: nothing holds the pipe any more
+                done = True  # EOF: nothing holds the pipe any more
             partial += chunk
             cut = partial.rfind(b"\n") + 1
             if cut or len(partial) >= LOG_CHUNK_BYTES:  # whole lines, or a very long one
@@ -967,21 +1622,31 @@ def _wait_for_ranks(
             if all(p.poll() is not None for p in procs):
                 exited_at = time.monotonic()
         elif time.monotonic() - exited_at > grace:
+            done = True
+        if done and _freezer.to_finishing(name, describe):
             break
     if partial:
         _append_log(state, partial)
     _close_log(state)
-    out.close()
+    out = getattr(procs[0], "stdout", None)
+    if out is not None and not out.closed and out.fileno() == fd:
+        out.close()  # a Popen's own file object, which would otherwise close the fd again later
+    else:
+        os.close(fd)
     rcs = [p.wait() for p in procs]
     return next((rc for rc in rcs if rc != 0), 0)
 
 
 def _run_thread(
-    procs: "list[subprocess.Popen[bytes]]",
+    procs: "list[Any]",
     state: RunState,
     artifacts_path: str,
     run_dir: str,
     return_files: list[str],
+    *,
+    fd: int,
+    partial: bytes = b"",
+    exited: bool = False,
 ) -> None:
     """Monitor all per-GPU subprocesses: stream rank-0 logs, send MsgResult when all exit.
 
@@ -989,52 +1654,63 @@ def _run_thread(
     are killed and the run is reported failed.  A thread that died here would
     leave the job running on the manager forever.
     """
-    t0 = time.time()
+    finishing = False
     try:
-        exit_code = _wait_for_ranks(procs, state)
-    except Exception as exc:
-        print(f"[worker] ERROR in run {state.run_id}: {exc}", file=sys.stderr, flush=True)
-        _append_log(state, f"[mlsweep] lost track of the run: {exc}\n".encode())
-        _close_log(state)
-        _signal_ranks([p.pid for p in procs], signal.SIGKILL)
-        for p in procs:
-            try:
-                p.wait()
-            except OSError:
-                pass
-        exit_code = -1
-    elapsed = time.time() - t0
+        def record() -> dict[str, Any]:
+            return {"key": [state.experiment, state.run_id], "artifacts_path": artifacts_path,
+                    "run_dir": run_dir, "return_files": list(return_files)}
 
-    # Copy return_files into artifacts/ before rsync.
-    # run_dir is the workspace (when files={...}) or the cwd (when files={}).
-    for rel_path in return_files:
         try:
-            src = _resolve_safe_subpath(run_dir, rel_path)
-            if os.path.isfile(src):
-                dst = _resolve_safe_subpath(artifacts_path, rel_path)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
-        except (OSError, ValueError, TypeError) as exc:
-            _append_log(state, f"[mlsweep] could not return {rel_path!r}: {exc}\n".encode())
+            exit_code = _wait_for_ranks(procs, state, fd=fd, partial=partial, exited=exited, record=record)
+            finishing = True
+        except Exception as exc:
+            _freezer.abandon(_run_member(state.experiment, state.run_id))
+            finishing = True
+            print(f"[worker] ERROR in run {state.run_id}: {exc}", file=sys.stderr, flush=True)
+            _append_log(state, f"[mlsweep] lost track of the run: {exc}\n".encode())
             _close_log(state)
+            _signal_ranks([p.pid for p in procs], signal.SIGKILL)
+            for p in procs:
+                try:
+                    p.wait()
+                except OSError:
+                    pass
+            exit_code = -1
+        elapsed = time.time() - (state.started_at or time.time())
 
-    result = MsgResult(
-        run_id=state.run_id,
-        experiment=state.experiment,
-        attempt=state.attempt,
-        success=(exit_code == 0),
-        elapsed=elapsed,
-        exit_code=exit_code,
-    )
-    # The processes are gone, but their loggers' last metrics may still be unread
-    # in the IPC sockets.  Record them before the result, which ends the run.
-    try:
-        _drain_ipc(state)
-    except Exception as exc:  # the result must still be sent
-        print(f"[worker] ERROR draining metrics of {state.run_id}: {exc!r}", file=sys.stderr, flush=True)
+        # Copy return_files into artifacts/ before the final push.
+        # run_dir is the workspace (when files={...}) or the cwd (when files={}).
+        for rel_path in return_files:
+            try:
+                src = _resolve_safe_subpath(run_dir, rel_path)
+                if os.path.isfile(src):
+                    dst = _resolve_safe_subpath(artifacts_path, rel_path)
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copy2(src, dst)
+            except (OSError, ValueError, TypeError) as exc:
+                _append_log(state, f"[mlsweep] could not return {rel_path!r}: {exc}\n".encode())
+                _close_log(state)
 
-    _remove_workspace(state.scratch_path)
-    _end_run(state, result)
+        result = MsgResult(
+            run_id=state.run_id,
+            experiment=state.experiment,
+            attempt=state.attempt,
+            success=(exit_code == 0),
+            elapsed=elapsed,
+            exit_code=exit_code,
+        )
+        # The processes are gone, but their loggers' last metrics may still be unread
+        # in the IPC sockets.  Record them before the result, which ends the run.
+        try:
+            _drain_ipc(state)
+        except Exception as exc:  # the result must still be sent
+            print(f"[worker] ERROR draining metrics of {state.run_id}: {exc!r}", file=sys.stderr, flush=True)
+
+        _remove_workspace(state.scratch_path)
+        _end_run(state, result)
+    finally:
+        if finishing:
+            _freezer.done()
 
 
 def _remove_workspace(scratch_path: str) -> None:
@@ -1053,12 +1729,11 @@ def _remove_workspace(scratch_path: str) -> None:
 def _handle_cleanup(msg: MsgCleanup, conn: ConnState) -> None:
     """Handle a cleanup request.
 
-    The controller sends ``final=True`` once it has rsynced the run's
-    artifacts, logs, and metrics into the persistent output directory, or once
-    it has given the run up (cancelled, requeued, deleted), so the scratch
-    directory is safe to delete at that point.  Mid-run syncs, and results
-    whose outputs could not be copied, arrive with ``final=False`` and leave
-    the scratch intact; ``_sweep_scratch`` removes it later.
+    The manager sends ``final=True`` once it has given the attempt up
+    (cancelled, requeued, deleted), so the scratch directory is deleted at once.
+    With ``final=False`` the result is recorded and the scratch stays until the
+    worker's final push of the outputs is committed; ``_sweep_scratch`` removes
+    whatever is left later.
 
     A cleanup naming an attempt applies to that attempt only.  It neither
     acknowledges another attempt's result nor deletes the directory of a newer
@@ -1071,6 +1746,10 @@ def _handle_cleanup(msg: MsgCleanup, conn: ConnState) -> None:
         unacked = _unacked_results.get(key)
         if unacked is not None and same_attempt(msg.attempt, unacked.attempt):
             del _unacked_results[key]
+            if not msg.final:
+                # Recorded; the outputs go once their final push is committed.
+                _acked.add((msg.experiment, msg.run_id, unacked.attempt))
+                trashed = _discard_if_done_locked(msg.experiment, msg.run_id, unacked.attempt)
         current = _in_flight.get(key)
         newer_in_flight = current is not None and not same_attempt(msg.attempt, current.attempt)
         # A newer attempt that already finished waits in _unacked_results for its
@@ -1081,6 +1760,7 @@ def _handle_cleanup(msg: MsgCleanup, conn: ConnState) -> None:
         # a fresh directory instead of one being deleted.
         if msg.final and msg.experiment and not newer_in_flight:
             trashed = _discard_run_dir_locked(msg.experiment, msg.run_id)
+            _forget_push_locked(key)
     if trashed is not None:
         _scratch.remove_tree(trashed)
         _remove_empty_parents(msg.experiment, msg.run_id)
@@ -1211,6 +1891,13 @@ def _sweep_thread() -> None:
             _sweep_scratch(scratch_ttl, env_ttl, _env.cache_root(), time.time())
         except Exception as exc:  # a failed sweep must not take the worker down
             print(f"[worker] scratch sweep failed: {exc!r}", file=sys.stderr, flush=True)
+        own = _code_dir
+        if own:
+            # Code of earlier switches and launches that no worker or run on this host uses any more.
+            with _lock:
+                keep = {own, *(rs.code_dir for rs in _in_flight.values() if rs.code_dir)}
+            for path in _worker_bundle.remove_unused(os.path.dirname(own), keep=keep):
+                print(f"[worker] removed {path}, worker code no longer in use", file=sys.stderr, flush=True)
         _shutdown_event.wait(_SWEEP_INTERVAL)
 
 
@@ -1223,6 +1910,7 @@ def _handle_cancel(msg: MsgCancel) -> None:
     the old attempt after a reconnect.
     """
     key = (msg.experiment, msg.run_id)
+    _freezer.drop_held(lambda m: (m.experiment, m.run_id) == key and _cancel_covers(msg.attempt, m.attempt))
     with _lock:
         waiting = _deferred.get(key)
         if waiting is not None and _cancel_covers(msg.attempt, waiting.attempt):
@@ -1231,6 +1919,8 @@ def _handle_cancel(msg: MsgCancel) -> None:
         if state is None or not _cancel_covers(msg.attempt, state.attempt):
             return
         state.cancelled = True
+        if msg.kill_after > 0:
+            state.kill_at = time.time() + msg.kill_after
         pids = list(state.pids)
         setup_proc = state.setup_proc
     if setup_proc is not None:
@@ -1287,10 +1977,19 @@ def _kill_if_still_running(key: RunKey, state: RunState) -> None:
 
 
 def _handle_replay(msg: MsgReplay, conn: ConnState) -> None:
-    """Re-send a running run's log from the requested offset, and its metrics."""
+    """Re-send a run's log from the requested offset, and its metrics.
+
+    A run that has ended but whose result the manager has not recorded yet
+    (it waits for exactly this) is replayed from its finished files.
+    """
+    key = (msg.experiment, msg.run_id)
     with _lock:
-        state = _in_flight.get((msg.experiment, msg.run_id))
+        state = _in_flight.get(key)
+        finished = _unacked_results.get(key) if state is None else None
     if state is None:
+        if finished is not None:
+            threading.Thread(target=_replay_finished_thread, args=(msg, finished, conn),
+                             daemon=True, name=f"replay-{msg.run_id}").start()
         return
     t = threading.Thread(
         target=_replay_thread,
@@ -1299,6 +1998,42 @@ def _handle_replay(msg: MsgReplay, conn: ConnState) -> None:
         name=f"replay-{msg.run_id}",
     )
     t.start()
+
+
+def _replay_from_files(
+    run_dir: str, run_id: str, experiment: str, attempt: int,
+    from_seq: int, to_seq: int, metric_limit: int | None, conn: ConnState,
+) -> None:
+    """Re-send the log bytes [*from_seq*, *to_seq*) of *run_dir*, then each metric
+    line (up to *metric_limit* of them) numbered as when first sent (its line in
+    metrics.jsonl); the manager ignores the ones it already has."""
+    try:
+        with open(os.path.join(run_dir, "training.log"), "rb") as f:
+            f.seek(from_seq)
+            missed = f.read(max(0, to_seq - from_seq))
+    except OSError:
+        missed = b""
+    start = from_seq
+    for chunk in line_chunks(missed):
+        if conn.closed:
+            return
+        conn.send_queue.put(encode(MsgLog(run_id=run_id, experiment=experiment, attempt=attempt, start=start,
+                                          seq=start + len(chunk), data=chunk.decode("utf-8", errors="replace"))))
+        start += len(chunk)
+    try:
+        with open(os.path.join(run_dir, "metrics.jsonl"), "rb") as f:
+            for seq, raw in enumerate(f, 1):
+                if (metric_limit is not None and seq > metric_limit) or conn.closed:
+                    break
+                try:
+                    rec: dict[str, Any] = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                conn.send_queue.put(encode(MsgMetric(
+                    run_id=run_id, experiment=experiment, attempt=attempt,
+                    step=rec.get("step", 0), data={k: v for k, v in rec.items() if k != "step"}, seq=seq)))
+    except OSError:
+        pass
 
 
 def _replay_thread(
@@ -1312,44 +2047,20 @@ def _replay_thread(
     The log is re-sent up to what was written so far, which supersedes the
     lines still waiting to be sent; later lines continue from there.
     """
-    log_path = os.path.join(state.scratch_path, "training.log")
-    metrics_path = os.path.join(state.scratch_path, "metrics.jsonl")
-
     with state.log_lock:
-        try:
-            with open(log_path, "rb") as f:
-                f.seek(log_seq)
-                missed = f.read(max(0, state.log_seq - log_seq))
-        except OSError:
-            missed = b""
-        start = log_seq
-        for chunk in line_chunks(missed):
-            if not conn.closed:
-                conn.send_queue.put(_log_msg(state, start, chunk))
-            start += len(chunk)
+        _replay_from_files(state.scratch_path, run_id, state.experiment, state.attempt,
+                           log_seq, state.log_seq, None, conn)
         state.pending_log.clear()
         state.sent_seq = state.log_seq
 
-        # Replay every metric line; the manager ignores steps it already has.
-        try:
-            with open(metrics_path, "rb") as f:
-                while True:
-                    raw = f.readline()
-                    if not raw:
-                        break
-                    try:
-                        rec: dict[str, Any] = json.loads(raw)
-                        step = rec.get("step", 0)
-                        data = {k: v for k, v in rec.items() if k != "step"}
-                        if not conn.closed:
-                            conn.send_queue.put(encode(MsgMetric(
-                                run_id=run_id, experiment=state.experiment,
-                                attempt=state.attempt, step=step, data=data,
-                            )))
-                    except json.JSONDecodeError:
-                        pass
-        except OSError:
-            pass
+
+def _replay_finished_thread(msg: MsgReplay, result: MsgResult, conn: ConnState) -> None:
+    """Re-send a finished run's log from *msg.log_seq* up to what its result says
+    it sent, and every metric line it says it sent."""
+    paths = _run_dir_paths(msg.experiment, msg.run_id)
+    if paths is not None:
+        _replay_from_files(paths[1], msg.run_id, msg.experiment, result.attempt,
+                           msg.log_seq, result.log_seq, result.metric_seq, conn)
 
 
 # ── IPC thread (unix socket for logger.py) ─────────────────────────────────────
@@ -1396,39 +2107,41 @@ def _ipc_socket_path(port: int) -> str:
     return os.path.join(short, f"worker-{port}.sock")
 
 
-def _ipc_thread(sock_path: str) -> None:
-    """Accept connections from training scripts and route metric/sync messages."""
-    global _ipc_unclaimed
-    try:
-        os.unlink(sock_path)
-    except OSError:
-        pass
+def _ipc_thread(sock_path: str, listener: socket.socket | None = None) -> None:
+    """Accept connections from training scripts and route metric/sync messages.
 
-    ipc_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
+    *listener* is a socket already listening at *sock_path*, kept across a switch.
+    """
+    if listener is None:
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+        ipc_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             ipc_sock.bind(sock_path)
         except OSError as exc:
+            ipc_sock.close()
             print(f"  WARNING  cannot listen for loggers at {sock_path}: {exc}; "
                   f"runs' metrics will not be recorded", file=sys.stderr, flush=True)
             return
         ipc_sock.listen(50)
-        ipc_sock.settimeout(1.0)
+    else:
+        ipc_sock = listener
+    _freezer.join("ipc-accept")
+    try:
+        ipc_sock.settimeout(0.25)
         while not _shutdown_event.is_set():
+            _freezer.checkpoint("ipc-accept", lambda: {"fd": ipc_sock.fileno()})
             try:
                 client, _ = ipc_sock.accept()
             except socket.timeout:
                 continue
             except OSError:
                 break
-            # Counted here, not in its thread, so that _drain_ipc's barrier covers it.
-            with _lock:
-                _ipc_unclaimed += 1
-            t = threading.Thread(
-                target=_ipc_conn_thread, args=(client,), daemon=True
-            )
-            t.start()
+            _start_ipc_conn(client)
     finally:
+        _freezer.leave("ipc-accept")
         ipc_sock.close()
         try:
             os.unlink(sock_path)
@@ -1436,24 +2149,51 @@ def _ipc_thread(sock_path: str) -> None:
             pass
 
 
-def _ipc_conn_thread(sock: socket.socket) -> None:
+def _start_ipc_conn(sock: socket.socket, buf: bytes = b"", rs: "RunState | None" = None,
+                    claimed: bool = False) -> None:
+    """Serve one logger connection on its own thread.  *buf*, *rs* and *claimed* carry on
+    where a connection kept across a switch was."""
+    global _ipc_unclaimed
+    name = f"ipc:{sock.fileno()}"
+    # Counted here, not in its thread, so that _drain_ipc's barrier covers it, and
+    # joined here, so that a freeze waits for it to park.
+    with _lock:
+        if not claimed:
+            _ipc_unclaimed += 1
+        elif rs is not None:
+            rs.ipc_conns += 1
+    _freezer.join(name)
+    threading.Thread(target=_ipc_conn_thread, args=(sock, name, buf, rs, claimed), daemon=True).start()
+
+
+def _ipc_conn_thread(sock: socket.socket, name: str, buf: bytes = b"", rs: "RunState | None" = None,
+                     claimed: bool = False) -> None:
     """Handle one IPC connection from a training script.
 
     The connection counts toward its run's ``ipc_conns`` from its first message
     until it closes, so the run's result is only sent once it has drained.
     """
     global _ipc_unclaimed
-    claimed = False
-    rs: RunState | None = None
-    buf = b""
+
+    def describe() -> dict[str, Any]:
+        return {"fd": sock.fileno(), "buf": base64.b64encode(buf).decode(), "claimed": claimed,
+                "key": [rs.experiment, rs.run_id] if rs is not None else None}
+
     try:
+        sock.settimeout(0.25)
         while True:
-            chunk = sock.recv(4096)
+            # Whole lines are handled below before coming back here, so buf holds
+            # at most part of one: a switch can carry it over.
+            _freezer.checkpoint(name, describe)
+            try:
+                chunk = sock.recv(65536)
+            except socket.timeout:
+                continue
             if not chunk:
                 break
-            buf += chunk
-            while b"\n" in buf:
-                line_bytes, buf = buf.split(b"\n", 1)
+            *lines, buf = (buf + chunk).split(b"\n")
+            batch: list[list[Any]] = []
+            for line_bytes in lines:
                 line_bytes = line_bytes.strip()
                 if not line_bytes:
                     continue
@@ -1462,7 +2202,9 @@ def _ipc_conn_thread(sock: socket.socket) -> None:
                 except json.JSONDecodeError:
                     continue
                 if msg.get("type") == _IPC_BARRIER:
+                    sock.settimeout(_IPC_DRAIN_TIMEOUT)
                     sock.sendall(b"\n")
+                    sock.settimeout(0.25)
                     continue
                 if not claimed:
                     with _ipc_cond:
@@ -1472,10 +2214,12 @@ def _ipc_conn_thread(sock: socket.socket) -> None:
                         if rs is not None:
                             rs.ipc_conns += 1
                         _ipc_cond.notify_all()
-                _handle_ipc_msg(msg, rs)
+                _handle_ipc_msg(msg, rs, batch)
+            _send_metrics(rs, batch)
     except OSError:
         pass
     finally:
+        _freezer.leave(name)
         try:
             sock.close()
         except OSError:
@@ -1521,7 +2265,14 @@ def _ipc_run_state_locked(msg: dict[str, Any]) -> RunState | None:
     return next((rs for rs in _in_flight.values() if rs.run_id == run_id), None)
 
 
-def _handle_ipc_msg(msg: dict[str, Any], state: RunState | None) -> None:
+def _send_metrics(state: "RunState | None", batch: list[list[Any]]) -> None:
+    """Send the metrics gathered from one read of a logger's socket, in one message."""
+    if batch and state is not None:
+        _send_run_msg(encode(MsgMetrics(run_id=state.run_id, experiment=state.experiment,
+                                        attempt=state.attempt, items=batch)))
+
+
+def _handle_ipc_msg(msg: dict[str, Any], state: RunState | None, batch: "list[list[Any]] | None" = None) -> None:
     """Route an IPC message (metric or sync) from a training script.
 
     *state* is the run its connection was bound to by its first message.  A
@@ -1545,21 +2296,29 @@ def _handle_ipc_msg(msg: dict[str, Any], state: RunState | None) -> None:
         data: dict[str, Any] = msg.get("data", {})
         record: dict[str, Any] = {"step": step, **data}
         line = json.dumps(record) + "\n"
-        try:
-            with open(metrics_path, "a") as f:
-                f.write(line)
-        except OSError:
-            pass
-        secs = msg.get("step_seconds")
-        total = msg.get("total_steps")
+        # The line and its number go together, so a replay (which numbers the
+        # file's lines) agrees with what was sent.
+        with state.log_lock:
+            if state.ended:
+                return
+            try:
+                if state.metrics_fh is None:
+                    state.metrics_fh = open(metrics_path, "ab", buffering=0)
+                state.metrics_fh.write(line.encode())
+            except OSError:
+                pass
+            state.metric_seq += 1
+            seq = state.metric_seq
+        secs, total = opt_float(msg.get("step_seconds")), opt_int(msg.get("total_steps"))
+        if batch is not None and _metric_batches:
+            batch.append([step, data, seq, secs, total])
+            return
         _send_run_msg(encode(MsgMetric(
             run_id=run_id, experiment=state.experiment, attempt=state.attempt, step=step, data=data,
-            step_seconds=float(secs) if isinstance(secs, (int, float)) and not isinstance(secs, bool) else None,
-            total_steps=int(total) if isinstance(total, int) and not isinstance(total, bool) else None)))
+            step_seconds=secs, total_steps=total, seq=seq)))
 
     elif msg_type == "sync":
-        _send_run_msg(encode(MsgSyncReq(run_id=run_id, experiment=state.experiment,
-                                        attempt=state.attempt)))
+        _request_push(state.experiment, state.run_id, state.attempt, final=False)
 
     elif msg_type == "heartbeat":
         _send_run_msg(encode(MsgHeartbeat(run_id=run_id, experiment=state.experiment,
@@ -1573,15 +2332,11 @@ def _query_gpu_stats() -> list[dict[str, Any]]:
     """Return per-GPU utilization stats from nvidia-smi or rocm-smi."""
     if shutil.which("nvidia-smi"):
         try:
-            r = subprocess.run(
-                ["nvidia-smi",
-                 "--query-gpu=index,utilization.gpu,memory.used,memory.total,name",
-                 "--format=csv,noheader,nounits"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if r.returncode == 0:
+            stdout = run_tool(["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used,memory.total,name",
+                               "--format=csv,noheader,nounits"], timeout=5)
+            if stdout is not None:
                 stats: list[dict[str, Any]] = []
-                for line in r.stdout.strip().splitlines():
+                for line in stdout.strip().splitlines():
                     parts = [p.strip() for p in line.split(",")]
                     if len(parts) < 4:
                         continue
@@ -1602,12 +2357,10 @@ def _query_gpu_stats() -> list[dict[str, Any]]:
 
     if shutil.which("rocm-smi"):
         try:
-            r = subprocess.run(
-                ["rocm-smi", "--showuse", "--showmeminfo", "vram", "--showproductname", "--json"],
-                capture_output=True, text=True, timeout=5,
-            )
-            if r.returncode == 0:
-                data = json.loads(r.stdout)
+            stdout = run_tool(["rocm-smi", "--showuse", "--showmeminfo", "vram", "--showproductname", "--json"],
+                              timeout=5)
+            if stdout is not None:
+                data = json.loads(stdout)
                 stats = []
                 for key, val in sorted(data.items()):
                     if not isinstance(val, dict):
@@ -1777,13 +2530,371 @@ def _print_probe_changes(before: dict[int, str | None], after: dict[int, str | N
               file=sys.stderr, flush=True)
 
 
+# ── Switching to other code ───────────────────────────────────────────────────
+#
+# MsgUpgrade asks the worker to run other code without stopping its runs:
+#
+#   1. Unpack the bundle (if one came) and check that the new code starts and
+#      reads this code's handoff format (--handoff-check).
+#   2. Hold runs that arrive from now on, and tell the manager "switching".  It
+#      stops placing runs here and answers MsgSwitchAck, after which nothing
+#      new is sent here.
+#   3. Wait for runs setting up or finishing to be through with it, then stop
+#      every thread that reads from a pipe or socket (see _Freezer).
+#   4. Write the handoff file, close the manager connections, and exec the new
+#      code with --handoff.  The pid, the training processes (still our
+#      children), their output pipes, the logger sockets and the listening port
+#      all carry over.  The manager reconnects and the new code says hello,
+#      reporting the runs as resuming.
+#
+# Anything that fails before the exec calls the switch off, and the worker
+# carries on as before.  If the new code cannot restore the handoff, it execs
+# the old code back with it (``fallback``).
+
+HANDOFF_FORMAT = 1
+_SWITCH_ACK_WAIT = 30.0
+_SWITCH_SETUP_WAIT = _env_seconds("MLSWEEP_SWITCH_SETUP_WAIT", 600.0)
+_SWITCH_PARK_WAIT = 15.0
+# The longest a switch takes once it tells the manager "switching" (with time to exec).
+_SWITCH_DEADLINE = _SWITCH_ACK_WAIT + _SWITCH_SETUP_WAIT + _SWITCH_PARK_WAIT + 60
+_switch_ack = threading.Event()
+_switch_busy = threading.Lock()  # one switch at a time
+# Where the switch under way is: "staging", "awaiting_ack" (it told the manager
+# "switching"), or "" for none.  The bundle it switches to goes with it.
+_switch_phase = ""
+_switch_bundle = ""
+
+
+def _default_bundle_root() -> str:
+    """Where bundles go on this host: beside the one this worker runs from, else the default."""
+    return os.path.dirname(_BUNDLE_DIR) if _BUNDLE_DIR else _worker_bundle.local_root()
+
+
+def _worker_args() -> list[str]:
+    """This worker's command-line arguments, without --handoff."""
+    args = sys.argv[1:]
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--handoff":
+            i += 2
+            continue
+        if args[i].startswith("--handoff="):
+            i += 1
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
+def _own_command() -> list[str]:
+    """The interpreter and module or script that started this process, without the worker's arguments."""
+    orig = list(getattr(sys, "orig_argv", []) or [sys.executable, *sys.argv])
+    prefix = orig[:len(orig) - (len(sys.argv) - 1)]
+    return [sys.executable, *prefix[1:]]
+
+
+def _upgrade_status(state: str, error: str = "", bundle: str = "", deadline: float = 0.0) -> None:
+    _send_run_msg(encode(MsgUpgradeStatus(state=state, error=error, bundle=bundle, deadline=deadline)))
+
+
+def _handle_upgrade(msg: MsgUpgrade) -> None:
+    if not _switch_busy.acquire(blocking=False):
+        # A manager that reconnected asks again.  If this switch already told the
+        # old connection "switching", that ack will never come: tell this one.
+        # While it is still staging, its status goes to this connection anyway.
+        if _switch_phase == "awaiting_ack":
+            _upgrade_status("switching", bundle=_switch_bundle,
+                            deadline=_SWITCH_DEADLINE)
+        return
+    threading.Thread(target=_switch_thread, args=(msg,), daemon=True, name="switch").start()
+
+
+def _stage(msg: MsgUpgrade, run: Callable[..., "subprocess.CompletedProcess[str]"] = subprocess.run) -> list[str]:
+    """Unpack *msg*'s bundle and check that its code can take over; return the command to exec it."""
+    if msg.data:
+        target = _worker_bundle.unpack(base64.b64decode(msg.data), _default_bundle_root(), msg.bundle)
+        command = [sys.executable, os.path.join(target, _worker_bundle.LAUNCHER)]
+    elif msg.bundle:
+        target = os.path.join(_default_bundle_root(), msg.bundle)
+        if not os.path.isfile(os.path.join(target, _worker_bundle.COMPLETE)):
+            raise RuntimeError(f"bundle {msg.bundle} is not on this host and none was sent")
+        command = [sys.executable, os.path.join(target, _worker_bundle.LAUNCHER)]
+    else:
+        command = _own_command()
+    r = run([*command, "--handoff-check"], capture_output=True, text=True, timeout=120)
+    formats = r.stdout.split()[1:] if r.stdout.startswith("HANDOFF ") else []
+    if r.returncode != 0 or str(HANDOFF_FORMAT) not in formats:
+        why = (r.stderr.strip().splitlines() or [r.stdout.strip() or f"exit code {r.returncode}"])[-1]
+        raise RuntimeError(f"the new code cannot take over from this one: {why}")
+    return command
+
+
+def _switch_thread(msg: MsgUpgrade) -> None:
+    global _switch_phase, _switch_bundle
+    _switch_phase, _switch_bundle = "staging", msg.bundle
+    try:
+        try:
+            command = _stage(msg)
+        except Exception as exc:
+            print(f"[worker] not switching to {msg.bundle or 'the code on disk'}: {exc}", file=sys.stderr, flush=True)
+            _upgrade_status("failed", str(exc), msg.bundle)
+            return
+        _switch_ack.clear()
+        with _freezer.cond:
+            _freezer.holding = True
+        _switch_phase = "awaiting_ack"
+        _upgrade_status("switching", bundle=msg.bundle,
+                        deadline=_SWITCH_DEADLINE)
+        if not _switch_ack.wait(_SWITCH_ACK_WAIT):
+            _call_off(msg, "the manager did not acknowledge the switch")
+            return
+        _switch_phase = "freezing"
+        records, why = _freezer.freeze(_SWITCH_SETUP_WAIT, _SWITCH_PARK_WAIT)
+        if records is None:
+            _call_off(msg, why)
+            return
+        try:
+            path = _write_handoff(records, fallback=_fallback_command())
+            _close_manager_connections()
+            print(f"[worker] switching to {msg.bundle or 'the code on disk'}", file=sys.stderr, flush=True)
+            os.execv(command[0], [*command, *_worker_args(), "--handoff", path])
+        except BaseException as exc:  # the exec did not happen: carry on with this code
+            _call_off(msg, f"could not switch: {exc!r}")
+    finally:
+        _switch_phase = ""
+        if _switch_busy.locked():
+            _switch_busy.release()
+
+
+def _call_off(msg: MsgUpgrade, why: str) -> None:
+    # Thaw first: nothing after it may keep the worker frozen.
+    for held in _freezer.thaw():
+        _start_run(held)
+    print(f"[worker] switch called off: {why}", file=sys.stderr, flush=True)
+    _upgrade_status("failed", why, msg.bundle)
+
+
+def _close_manager_connections() -> None:
+    """Send what is queued for the manager, then close its connections.  Lines a
+    run logged meanwhile go out first; the rest the new code sends."""
+    with _lock:
+        runs = list(_in_flight.values())
+        conns = list(_connections)
+    for rs in runs:
+        with rs.log_lock:
+            _flush_log_locked(rs)
+    for c in conns:
+        c.send_queue.put(None)
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and not all(c.closed for c in conns):
+        time.sleep(0.01)
+    for c in conns:
+        try:
+            c.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def _inheritable(fd: int) -> int:
+    os.set_inheritable(fd, True)
+    return fd
+
+
+# The RunState fields a run's handoff record carries (beside what its monitor
+# records), restored as they were.  A field missing from an older record keeps
+# its default.
+_HANDOFF_RUN_FIELDS = ("run_id", "experiment", "attempt", "scratch_path", "gpu_ids", "pids", "code_dir",
+                       "cancelled", "kill_at", "started_at", "log_seq", "sent_seq", "metric_seq", "env_dir")
+
+
+def _write_handoff(records: dict[str, dict[str, Any]], fallback: list[str]) -> str:
+    """Write what the new code needs into a file only this user can read, and mark
+    the descriptors it names inheritable.  Returns its path."""
+    assert _server_sock is not None
+    with _lock:
+        runs = []
+        for name, rec in records.items():
+            if not name.startswith("run:"):
+                continue
+            rs = _in_flight[(rec["key"][0], rec["key"][1])]
+            runs.append({**rec, "fd": _inheritable(rec["fd"]),
+                         **{f: getattr(rs, f) for f in _HANDOFF_RUN_FIELDS}})
+        ipc = [{**rec, "fd": _inheritable(rec["fd"])} for name, rec in records.items() if name.startswith("ipc:")]
+        push = [[k[0], k[1], a, f, n] for k, (a, f, _, n) in _push_queue.items()]
+        push += [[k[0], k[1], a, f, n] for k, (a, f, n) in _push_current.items() if k not in _push_queue]
+        doc = {
+            "format": HANDOFF_FORMAT,
+            "fallback": fallback,
+            "port": _port,
+            "server_fd": _inheritable(_server_sock.fileno()),
+            "port_lock_fd": _inheritable(_port_lock.fileno()) if _port_lock is not None else None,
+            "scratch_claim_fd": _inheritable(_scratch_claim.fileno()) if _scratch_claim is not None else None,
+            "scratch_dir": _scratch_dir,
+            "ipc_sock_path": _ipc_sock_path,
+            "ipc_listen_fd": _inheritable(records["ipc-accept"]["fd"]) if "ipc-accept" in records else None,
+            "health": {str(g): why for g, why in _health.health.items()},
+            "link": dataclasses.asdict(_link) if _link is not None else None,
+            "runs": runs,
+            "ipc": ipc,
+            "deferred": [dataclasses.asdict(m) for m in _deferred.values()],
+            "held": [dataclasses.asdict(m) for m in _freezer.held],
+            "unacked": [dataclasses.asdict(r) for r in _unacked_results.values()],
+            "push": push,
+            "acked": [list(x) for x in _acked],
+            "pushed_final": [list(x) for x in _pushed_final],
+        }
+    path = os.path.join(_scratch_dir, f".handoff-{_port}.json")
+    atomic_write(Path(path), json.dumps(doc).encode(), mode=0o600)  # it holds the token
+    return path
+
+
+def _restore(path: str) -> tuple[socket.socket, socket.socket | None, list[Callable[[], None]]]:
+    """Take over from the code that wrote the handoff file at *path*.
+
+    Returns the listening socket, the logger socket, and the steps that start
+    the carried-over work, run once the worker's threads are up.  Raises if the
+    file cannot be used, before anything has started.
+    """
+    global _scratch_dir, _ipc_sock_path, _port, _port_lock, _scratch_claim, _link
+    with open(path) as handoff:
+        doc = json.load(handoff)
+    if doc.get("format") != HANDOFF_FORMAT:
+        raise ValueError(f"handoff format {doc.get('format')!r}, this code reads {HANDOFF_FORMAT}")
+    server = socket.socket(fileno=doc["server_fd"])
+    ipc_listener = socket.socket(fileno=doc["ipc_listen_fd"]) if doc.get("ipc_listen_fd") is not None else None
+    for fd in (doc["server_fd"], doc.get("port_lock_fd"), doc.get("scratch_claim_fd"), doc.get("ipc_listen_fd")):
+        if fd is not None:
+            os.set_inheritable(fd, False)
+    _port = int(doc["port"])
+    _port_lock = os.fdopen(doc["port_lock_fd"], "w") if doc.get("port_lock_fd") is not None else None
+    _scratch_claim = os.fdopen(doc["scratch_claim_fd"], "w") if doc.get("scratch_claim_fd") is not None else None
+    _scratch_dir = doc["scratch_dir"]
+    _ipc_sock_path = doc["ipc_sock_path"]
+    _health.health.update({int(g): why for g, why in doc["health"].items()})
+    if doc.get("link"):
+        _link = _ManagerLink(**doc["link"])
+
+    starts: list[Callable[[], None]] = []
+    now = time.time()
+    with _lock:
+        for r in doc["unacked"]:
+            res = from_obj(r)
+            _unacked_results[(res.experiment, res.run_id)] = res
+        for m in doc["deferred"]:
+            msg = from_obj(m)
+            _deferred[(msg.experiment, msg.run_id)] = msg
+        for e, r, a, final, failures in doc["push"]:
+            _push_queue[(e, r)] = (a, final, time.monotonic(), failures)
+        _acked.update((e, r, a) for e, r, a in doc["acked"])
+        _pushed_final.update((e, r, a) for e, r, a in doc["pushed_final"])
+        for run in doc["runs"]:
+            os.set_inheritable(run["fd"], False)
+            rs = RunState(**{f: run[f] for f in _HANDOFF_RUN_FIELDS if f in run}, monitored=True)
+            if rs.sent_seq < rs.log_seq:  # logged but not sent before the switch
+                try:
+                    with open(os.path.join(rs.scratch_path, "training.log"), "rb") as log:
+                        log.seek(rs.sent_seq)
+                        rs.pending_log.append(log.read(rs.log_seq - rs.sent_seq))
+                except OSError:
+                    rs.sent_seq = rs.log_seq
+            _in_flight[(rs.experiment, rs.run_id)] = rs
+            procs = [_AdoptedProc(pid, rc) for pid, rc in zip(rs.pids, run["rcs"])]
+            _freezer.join(_run_member(rs.experiment, rs.run_id))
+
+            def start_monitor(rs: RunState = rs, run: dict[str, Any] = run, procs: list[Any] = procs) -> None:
+                threading.Thread(
+                    target=_run_thread,
+                    args=(procs, rs, run["artifacts_path"], run["run_dir"], run["return_files"]),
+                    kwargs={"fd": run["fd"], "partial": base64.b64decode(run["partial"]),
+                            "exited": run["exited"]},
+                    daemon=True, name=f"run-{rs.run_id}").start()
+                if rs.kill_at:
+                    timer = threading.Timer(max(0.0, rs.kill_at - now), _kill_if_still_running,
+                                            args=((rs.experiment, rs.run_id), rs))
+                    timer.daemon = True
+                    timer.start()
+            starts.append(start_monitor)
+    for conn in doc["ipc"]:
+        os.set_inheritable(conn["fd"], False)
+        key = conn.get("key")
+        owner = _in_flight.get((key[0], key[1])) if key else None
+        starts.append(functools.partial(_start_ipc_conn, socket.socket(fileno=conn["fd"]),
+                                        base64.b64decode(conn["buf"]), owner, conn["claimed"]))
+    for m in doc["held"]:
+        starts.append(functools.partial(_start_run, from_obj(m)))
+    return server, ipc_listener, starts
+
+
+# ── Output ─────────────────────────────────────────────────────────────────────
+#
+# A worker's stdout and stderr are the pipes of whatever started it, for a
+# remote worker its ssh session.  When that manager goes away the pipes break,
+# and a print raising BrokenPipeError could stop any thread mid-way: a switch
+# stopped that way once left a worker frozen.  So writes never raise; after
+# the pipe breaks, the output goes to a log file in the scratch dir instead.
+
+
+class _Output:
+    def __init__(self, stream: Any, fallback: Callable[[], str]) -> None:
+        self._stream: Any = stream  # None once nothing can be written anywhere
+        self._fallback = fallback
+        self._lock = threading.Lock()
+        self._broken = False
+
+    def write(self, text: str) -> int:
+        with self._lock:
+            if not self._broken:
+                try:
+                    return int(self._stream.write(text))
+                except (OSError, ValueError):
+                    self._broken = True
+                    try:
+                        path = self._fallback()
+                        self._stream = open(path, "a", buffering=1)
+                        # The descriptors too, for what writes to them directly
+                        # (faulthandler, the interpreter's own fatal errors).
+                        for fd in (1, 2):
+                            os.dup2(self._stream.fileno(), fd)
+                    except OSError:
+                        self._stream = None
+            if self._stream is None:
+                return len(text)
+            try:
+                return int(self._stream.write(text))
+            except (OSError, ValueError):
+                return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            try:
+                if self._stream is not None:
+                    self._stream.flush()
+            except (OSError, ValueError):
+                self._broken = True
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _guard_output() -> None:
+    def log_path() -> str:
+        return os.path.join(_scratch_dir, f".worker-{_port}.log")
+    if not isinstance(sys.stdout, _Output):
+        sys.stdout = _Output(sys.stdout, log_path)
+    if not isinstance(sys.stderr, _Output):
+        sys.stderr = _Output(sys.stderr, log_path)
+
+
 # ── Accept loop ────────────────────────────────────────────────────────────────
 
 
 def _accept_loop(server_sock: socket.socket) -> None:
     """Accept incoming controller connections."""
-    server_sock.settimeout(1.0)
+    server_sock.settimeout(0.25)
+    _freezer.join("accept")
     while not _shutdown_event.is_set():
+        _freezer.checkpoint("accept", dict)
         try:
             client_sock, _ = server_sock.accept()
         except socket.timeout:
@@ -1800,6 +2911,7 @@ def _accept_loop(server_sock: socket.socket) -> None:
         read_t.start()
         write_t.start()
 
+    _freezer.leave("accept")
     server_sock.close()
 
 
@@ -1809,6 +2921,7 @@ def _accept_loop(server_sock: socket.socket) -> None:
 def main() -> None:
     try:
         global _scratch_dir, _remote_dir, _token, _device_override, _max_jobs_per_gpu
+        global _port, _server_sock, _port_lock, _ipc_sock_path
 
         parser = argparse.ArgumentParser(description="mlsweep worker daemon")
         parser.add_argument("--token", default="", help="Authentication token")
@@ -1831,7 +2944,18 @@ def main() -> None:
                             help="Enable ANSI color in human-readable output (default: off)")
         parser.add_argument("--version", action="version",
                             version=f"%(prog)s {importlib.metadata.version('mlsweep')} {CODE_FINGERPRINT}")
+        # A switch (see _switch_thread): take over from the code that wrote this file.
+        parser.add_argument("--handoff", default=None, help=argparse.SUPPRESS)
+        # Print the handoff formats this code reads, and exit.
+        parser.add_argument("--handoff-check", action="store_true", help=argparse.SUPPRESS)
         args = parser.parse_args()
+
+        if args.handoff_check:
+            print(f"HANDOFF {HANDOFF_FORMAT}", flush=True)
+            return
+        # Before anything else prints: after a switch, the pipes may be long broken.
+        _guard_output()
+        _claim_own_code()
 
         if args.color:
             set_color(True)
@@ -1844,57 +2968,71 @@ def main() -> None:
         if args.devices:
             _device_override = [int(x) for x in args.devices.split(",")]
 
-        os.makedirs(_scratch_dir, exist_ok=True)
-
-        # For a fixed port, use an flock to prevent two workers from racing to
-        # bind the same port.  The lock file is a pure synchronization token —
-        # no data is stored in it.
-        #
-        #   Winner:  LOCK_EX | LOCK_NB → bind → listen → downgrade to LOCK_SH.
-        #   Loser:   fail LOCK_EX | LOCK_NB → block on LOCK_SH (unblocks only
-        #            after winner downgrades, i.e. is already listening) →
-        #            print PORT={args.port} and exit.
-        #
-        # The controller always sees a normal "PORT=N" line and needs no
-        # special handling.  The winner holds LOCK_SH for its lifetime so
-        # late arrivals also wait correctly.
-        _lock_file = None
-        if args.port != 0:
-            lock_path = f"/tmp/.mlsweep_worker_port_{args.port}.lock"
-            _lock_file = open(lock_path, "w")
+        starts: list[Callable[[], None]] = []
+        ipc_listener: socket.socket | None = None
+        if args.handoff:
             try:
-                fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                fcntl.flock(_lock_file, fcntl.LOCK_SH)  # blocks until winner is listening
-                print(f"PORT={args.port}", flush=True)
-                sys.exit(0)
+                server_sock, ipc_listener, starts = _restore(args.handoff)
+            except BaseException as exc:
+                _fall_back(args.handoff, exc)
+                raise
+            try:
+                os.unlink(args.handoff)
+            except OSError:
+                pass
+            print(f"[worker] switched to {BUNDLE_ID or 'the code on disk'} ({CODE_FINGERPRINT}); "
+                  f"kept {len(_in_flight)} run(s)", file=sys.stderr, flush=True)
+        else:
+            os.makedirs(_scratch_dir, exist_ok=True)
 
-        # Bind TCP port (fixed or ephemeral)
-        server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        server_sock.bind(("", args.port))
-        port = server_sock.getsockname()[1]
-        server_sock.listen(10)
+            # For a fixed port, use an flock to prevent two workers from racing to
+            # bind the same port.  The lock file is a pure synchronization token —
+            # no data is stored in it.
+            #
+            #   Winner:  LOCK_EX | LOCK_NB → bind → listen → downgrade to LOCK_SH.
+            #   Loser:   fail LOCK_EX | LOCK_NB → block on LOCK_SH (unblocks only
+            #            after winner downgrades, i.e. is already listening) →
+            #            print PORT={args.port} and exit.
+            #
+            # The controller always sees a normal "PORT=N" line and needs no
+            # special handling.  The winner holds LOCK_SH for its lifetime so
+            # late arrivals also wait correctly.
+            if args.port != 0:
+                lock_path = f"/tmp/.mlsweep_worker_port_{args.port}.lock"
+                _port_lock = open(lock_path, "w")
+                try:
+                    fcntl.flock(_port_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fcntl.flock(_port_lock, fcntl.LOCK_SH)  # blocks until winner is listening
+                    print(f"PORT={args.port}", flush=True)
+                    sys.exit(0)
 
-        # Downgrade to LOCK_SH — unblocks any losers waiting to relay the port.
-        if _lock_file is not None:
-            fcntl.flock(_lock_file, fcntl.LOCK_SH)
+            # Bind TCP port (fixed or ephemeral)
+            server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            server_sock.bind(("", args.port))
+            _port = server_sock.getsockname()[1]
+            server_sock.listen(10)
 
-        # Before the hello reports it, so the manager looks for runs in the right place.
-        _scratch_dir = _claim_scratch_dir(_scratch_dir, port)
+            # Downgrade to LOCK_SH — unblocks any losers waiting to relay the port.
+            if _port_lock is not None:
+                fcntl.flock(_port_lock, fcntl.LOCK_SH)
 
+            # Before the hello reports it, so the manager looks for runs in the right place.
+            _scratch_dir = _claim_scratch_dir(_scratch_dir, _port)
+
+            # Print port so the controller can read it and connect
+            print(f"PORT={_port}", flush=True)
+
+            # A port-specific socket name, so several workers on one host
+            # (e.g. concurrent test workers) don't clobber each other's sockets.
+            _ipc_sock_path = _ipc_socket_path(_port)
+        _server_sock = server_sock
         # Ignore SIGHUP so brief SSH disconnects don't kill the worker
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
-        # Print port so the controller can read it and connect
-        print(f"PORT={port}", flush=True)
-
-        # Start IPC thread for logger.py connections.
-        # Use a port-specific socket name so multiple workers on the same host
-        # (e.g., concurrent test workers) don't clobber each other's sockets.
-        global _ipc_sock_path
-        _ipc_sock_path = _ipc_socket_path(port)
-        ipc_t = threading.Thread(target=_ipc_thread, args=(_ipc_sock_path,), daemon=True)
+        # The IPC thread takes logger.py connections.
+        ipc_t = threading.Thread(target=_ipc_thread, args=(_ipc_sock_path, ipc_listener), daemon=True)
         ipc_t.start()
 
         gpu_t = threading.Thread(target=_gpu_stats_thread, daemon=True)
@@ -1904,6 +3042,10 @@ def main() -> None:
             threading.Thread(target=_probe_thread, daemon=True).start()
         threading.Thread(target=_log_flush_thread, daemon=True).start()
         threading.Thread(target=_sweep_thread, daemon=True, name="scratch-sweep").start()
+        for i in range(_PUSH_THREADS):
+            threading.Thread(target=_push_thread, daemon=True, name=f"push-{i}").start()
+        for start in starts:
+            start()
 
         # Enter accept loop (blocks until _shutdown_event is set)
         _accept_loop(server_sock)
@@ -1918,6 +3060,53 @@ def main() -> None:
             pids = [pid for rs in _in_flight.values() for pid in rs.pids]
         _signal_ranks(pids, signal.SIGTERM)
         sys.exit(130)
+
+
+# The bundle directory of the code this worker runs: the one it was started
+# from, or for a worker not started from one (on the manager's machine) a copy
+# of the code it loaded.  That worker switches to the code on disk, so after a
+# switch the code it ran is gone, and a new version that cannot restore the
+# handoff would have nothing to go back to.  The worker holds the directory's
+# lock (see _worker_bundle.hold) for as long as it runs.
+_code_dir: str | None = None
+_code_hold: Any = None
+
+
+def _claim_own_code() -> None:
+    global _code_dir, _code_hold
+    if _BUNDLE_DIR:
+        _code_dir, _code_hold = _BUNDLE_DIR, _worker_bundle.hold(_BUNDLE_DIR)
+        return
+    try:
+        bundle = _worker_bundle.build()
+        target = _worker_bundle.unpack(bundle.data, _default_bundle_root(), bundle.id)
+    except Exception as exc:  # without it a switch can still go ahead, with no way back
+        print(f"[worker] could not keep a copy of this worker's code: {exc!r}", file=sys.stderr, flush=True)
+        return
+    if code_fingerprint(Path(target) / "mlsweep") != CODE_FINGERPRINT:
+        return  # the files changed since they were imported: not the code this process runs
+    _code_dir, _code_hold = target, _worker_bundle.hold(target)
+
+
+def _fallback_command() -> list[str]:
+    """How to start this worker's own code again, for a new version that cannot take over."""
+    if _code_dir:
+        return [sys.executable, os.path.join(_code_dir, _worker_bundle.LAUNCHER), *_worker_args()]
+    return [*_own_command(), *_worker_args()]
+
+
+def _fall_back(handoff: str, exc: BaseException) -> None:
+    """The handoff could not be restored: exec the code that wrote it, which can."""
+    try:
+        with open(handoff) as f:
+            fallback = json.load(f).get("fallback") or []
+    except (OSError, ValueError):
+        fallback = []
+    print(f"[worker] ERROR taking over after a switch: {exc!r}", file=sys.stderr, flush=True)
+    if fallback and fallback != [*_own_command(), *_worker_args()]:
+        print("[worker] going back to the code that was running", file=sys.stderr, flush=True)
+        os.execv(fallback[0], [*fallback, "--handoff", handoff])
+
 
 if __name__ == "__main__":
     main()

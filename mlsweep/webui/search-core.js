@@ -44,12 +44,12 @@
     { id: "notes", title: "Notes and git", keys: "notes git clone sync markdown comments", snippet:
       "mlsweep notes clone DIR\ncd DIR && git pull",
       body: "The Notes tab is a git repository hosted by the manager. Edit files locally or in the dashboard; changes sync through git." },
-    { id: "artifacts", title: "Artifacts and checkpoints", keys: "artifacts files checkpoint rsync MLSWEEP_RUN_DIR", snippet:
+    { id: "artifacts", title: "Artifacts and checkpoints", keys: "artifacts files checkpoint push sync MLSWEEP_RUN_DIR", snippet:
       "save_checkpoint(os.environ[\"MLSWEEP_RUN_DIR\"], step)\nlogger.sync()",
-      body: "Artifacts are rsynced at the end of a run and immediately on logger.sync(). The Artifacts tab previews text, JSON, CSV, and images." },
+      body: "Artifacts are pushed to the manager at the end of a run and immediately on logger.sync(). The Artifacts tab previews text and logs, CSV/TSV as a sortable table, images (GIF and WebP included), PDFs, video, audio, and model and array files." },
     { id: "placement", title: "Scheduler placement", keys: "placement pack spread gpu", snippet:
       "mlsweep scheduler --placement pack   # or spread (also on the System page)",
-      body: "Pack fills busy GPUs first, keeping whole machines free. Spread puts each job on the least busy GPU." },
+      body: "Pack fills one machine's idle GPUs before the next, keeping whole machines free. Spread puts each job on the least busy GPU of the least busy machine." },
   ];
 
   const ICONS = { run: "▶", experiment: "◈", note: "✎", artifact: "▣", doc: "▤", trace: "∿", answer: "◎", action: "⚡", page: "▦" };

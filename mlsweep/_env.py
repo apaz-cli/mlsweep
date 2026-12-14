@@ -43,6 +43,16 @@ MARKER = ".mlsweep-env"
 # Runs a command with output streamed to the run's log; raises on failure.
 RunCmd = Callable[[list[str], str], None]
 Log = Callable[[str], None]
+# Returns the path of a pip wheel (see ``_worker_bundle.pip_wheel``), for a
+# Python without ensurepip.
+GetPip = Callable[[], str]
+
+
+def has_ensurepip() -> bool:
+    """Whether this Python can put pip into the venvs it makes (Debian and Ubuntu
+    leave ensurepip out unless python3-venv is installed)."""
+    import importlib.util
+    return importlib.util.find_spec("ensurepip") is not None
 
 
 @dataclasses.dataclass
@@ -167,8 +177,20 @@ def detect(project_dir: str) -> EnvSpec | None:
     return None
 
 
-def _build(venv_dir: str, spec: EnvSpec, project_dir: str, run: RunCmd) -> None:
-    run([sys.executable, "-m", "venv", venv_dir], project_dir)
+def _build(venv_dir: str, spec: EnvSpec, project_dir: str, run: RunCmd,
+           get_pip: GetPip | None, ensurepip: bool) -> None:
+    if ensurepip:
+        run([sys.executable, "-m", "venv", venv_dir], project_dir)
+    else:
+        if get_pip is None:
+            raise RuntimeError(f"{sys.executable} has no ensurepip, so its venvs get no pip, and "
+                               "no manager is at hand to supply one. Install python3-venv on this "
+                               "host, or give the project a .venv")
+        # The wheel runs as ``python pip.whl/pip``: the venv's Python installs it into itself.
+        wheel = get_pip()
+        run([sys.executable, "-m", "venv", "--without-pip", venv_dir], project_dir)
+        run([os.path.join(venv_dir, "bin", "python"), os.path.join(wheel, "pip"), "install",
+             "--no-index", "--disable-pip-version-check", "--quiet", wheel], project_dir)
     if spec.install:
         run([os.path.join(venv_dir, "bin", "python"), "-m", "pip", "install",
              "--disable-pip-version-check", *spec.install], project_dir)
@@ -225,17 +247,24 @@ def _link_mlsweep(venv_dir: str) -> None:
 
 
 def ensure(spec: EnvSpec, project_dir: str, run_dir: str, run: RunCmd, log: Log,
-           cache_dir: str | None = None) -> str:
+           cache_dir: str | None = None, *, get_pip: GetPip | None = None,
+           ensurepip: bool | None = None) -> str:
     """Return a venv satisfying *spec*, building it if needed, with the worker's mlsweep importable.
 
-    Cached venvs live in *cache_dir*, by default ``cache_root()``.
+    Cached venvs live in *cache_dir*, by default ``cache_root()``.  When this
+    Python has no ensurepip (*ensurepip*, by default ``has_ensurepip()``), the
+    venv is made without pip and gets it from the wheel *get_pip* returns.
     """
-    venv_dir = _ensure_venv(spec, project_dir, run_dir, run, log, cache_dir or cache_root())
+    if ensurepip is None:
+        ensurepip = has_ensurepip()
+    venv_dir = _ensure_venv(spec, project_dir, run_dir, run, log, cache_dir or cache_root(),
+                            get_pip, ensurepip)
     _link_mlsweep(venv_dir)
     return venv_dir
 
 
-def _ensure_venv(spec: EnvSpec, project_dir: str, run_dir: str, run: RunCmd, log: Log, root: str) -> str:
+def _ensure_venv(spec: EnvSpec, project_dir: str, run_dir: str, run: RunCmd, log: Log, root: str,
+                 get_pip: GetPip | None, ensurepip: bool) -> str:
     """Return a venv satisfying *spec*, building it if needed.
 
     Cacheable specs share one venv per machine, built once under a file lock so
@@ -246,7 +275,7 @@ def _ensure_venv(spec: EnvSpec, project_dir: str, run_dir: str, run: RunCmd, log
     if spec.cache_key is None:
         venv_dir = os.path.join(run_dir, "venv")
         log(f"[mlsweep] no .venv found; building a per-run env from {spec.source}\n")
-        _build(venv_dir, spec, project_dir, run)
+        _build(venv_dir, spec, project_dir, run, get_pip, ensurepip)
         return venv_dir
 
     os.makedirs(root, exist_ok=True)
@@ -261,7 +290,7 @@ def _ensure_venv(spec: EnvSpec, project_dir: str, run_dir: str, run: RunCmd, log
         if os.path.exists(venv_dir):
             shutil.rmtree(venv_dir)
         log(f"[mlsweep] no .venv found; building cached env {venv_dir} from {spec.source}\n")
-        _build(venv_dir, spec, project_dir, run)
+        _build(venv_dir, spec, project_dir, run, get_pip, ensurepip)
         with open(marker, "w") as f:
             json.dump({"source": spec.source, "install": spec.install,
                        "python": sys.version, "built": time.time()}, f)

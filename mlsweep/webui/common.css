@@ -56,7 +56,7 @@ nav { background: var(--chrome); border-bottom: 1px solid var(--border); display
 .icon-btn svg { display: block; }
 .icon-btn:hover { background: var(--btn-hover); }
 /* "Code" links to the code a run used, on Logs, Artifacts and Experiments. */
-.code-btn { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; padding: 3px 10px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--btn-text); text-decoration: none; white-space: nowrap; cursor: pointer; flex-shrink: 0; }
+.code-btn { display: inline-flex; align-items: center; gap: 5px; height: 22px; font: inherit; font-size: 11px; padding: 0 10px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--btn-text); text-decoration: none; white-space: nowrap; cursor: pointer; flex-shrink: 0; }
 .code-btn:hover { background: var(--btn-hover); color: var(--text-strong); }
 .code-btn svg { flex-shrink: 0; }
 .code-btn .snap { font-family: monospace; font-size: 10px; color: var(--text-muted); }
@@ -85,7 +85,7 @@ nav { background: var(--chrome); border-bottom: 1px solid var(--border); display
 /* Row buttons and their menus (rowmenu.js). */
 .actions-cell { white-space: nowrap; }
 .actions { display: flex; gap: 6px; align-items: center; }
-.btn-link { font-size: 11px; padding: 2px 8px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; text-decoration: none; white-space: nowrap; }
+.btn-link { font-size: 11px; line-height: 13px; padding: 2px 8px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; text-decoration: none; white-space: nowrap; }
 .btn-link:hover { background: var(--btn-hover); }
 /* Two controls per row: View ▾ for the pages, Manage for the verbs.  The menu is
    fixed-positioned, so it can overhang the table however narrow the window is. */

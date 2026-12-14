@@ -40,10 +40,13 @@ function comboStr(job) {
   try { const c = typeof job.combo==="string" ? JSON.parse(job.combo) : (job.combo||{}); return Object.entries(c).map(([k,v])=>`${k}=${v}`).join("  "); }
   catch { return ""; }
 }
-function fileIcon(p) {
+function fileIcon(p, kind = fileKindOf(p)) {
   const e = (p.split(".").pop()||"").toLowerCase();
-  if (/^(png|jpg|jpeg|gif|svg|webp|bmp)$/.test(e)) return "🖼";
-  if (/^(pth|pt|ckpt|safetensors|bin|npz|npy|gguf|onnx|pkl|pickle)$/.test(e)) return "🧠";
+  if (kind === "image") return "🖼";
+  if (kind === "video") return "🎞";
+  if (kind === "audio") return "🔊";
+  if (kind === "pdf") return "📕";
+  if (kind === "model") return "🧠";
   if (/^(json|yaml|yml|toml|cfg|ini|conf)$/.test(e)) return "⚙";
   if (/^(csv|tsv)$/.test(e)) return "📊";
   if (/^(py|sh|bash)$/.test(e)) return "📝";
@@ -51,8 +54,12 @@ function fileIcon(p) {
   if (/^(zip|tar|gz|bz2)$/.test(e)) return "📦";
   return "📎";
 }
-const isImage = p => /\.(png|jpg|jpeg|gif|svg|webp|bmp)$/i.test(p);
-const isText  = p => /\.(txt|log|json|yaml|yml|toml|cfg|ini|conf|csv|tsv|md|py|sh|bash|xml)$/i.test(p);
+// A file's kind (chrome.js's fileKindOf): the listing's, which also looks
+// into files whose names say nothing, when the run's listing is loaded.
+function artifactFile(runId, path) { return (fileCache[runId] || []).find(f => f.path === path); }
+const artifactKind = (runId, path) => artifactFile(runId, path)?.kind || fileKindOf(path);
+const TEXT_PREVIEW_BYTES = 4 << 20;     // larger text files show their start
+const TEXT_CARD_BYTES = 256 << 10;      // ...and in a Compare card, less of it
 
 function artifactURL(expId, runId, filePath) {
   return `/api/experiments/${encodeURIComponent(expId)}/jobs/${encodeURIComponent(runId)}/artifacts/${filePath.split("/").map(encodeURIComponent).join("/")}`;
@@ -316,23 +323,42 @@ async function renderCompareGrid() {
 // ── Preview rendering ──────────────────────────────────────────────────────────
 function renderPreviewInto(eid, runId, filePath, el, compact) {
   const url = artifactURL(eid, runId, filePath);
+  const kind = artifactKind(runId, filePath);
   el.innerHTML = "";
 
-  if (isImage(filePath)) {
+  if (kind === "image") {
     const img = document.createElement("img");
     img.src = authURL(url);
     img.alt = filePath;
     img.addEventListener("click", () => openLightbox(authURL(url)));
     el.appendChild(img);
-  } else if (isText(filePath)) {
+  } else if (kind === "video" || kind === "audio") {
+    el.appendChild(MLFilePreview.media(authURL(url), kind));
+  } else if (kind === "pdf") {
+    const f = document.createElement("iframe");
+    f.className = "fp-pdf" + (compact ? " compact" : "");
+    f.src = authURL(url); f.title = filePath;
+    el.appendChild(f);
+  } else if (kind === "text" || kind === "md") {
     el.innerHTML = `<pre style="opacity:.4">Loading…</pre>`;
-    apiFetch(url).then(r => r.ok ? r.text() : null).then(text => {
+    const size = artifactFile(runId, filePath)?.size ?? 0;
+    const limit = compact ? TEXT_CARD_BYTES : TEXT_PREVIEW_BYTES;
+    const partial = size > limit;
+    // A big log shows its start: the server answers a Range request with just those bytes.
+    apiFetch(url, partial ? { headers: { Range: `bytes=0-${limit - 1}` } } : {}).then(r => r.ok ? r.text() : null).then(text => {
       if (text === null) { el.innerHTML = `<span class="no-file">Failed to load</span>`; return; }
+      if (partial) { const nl = text.lastIndexOf("\n"); if (nl > 0) text = text.slice(0, nl); }   // no cut-off last line
+      const note = partial ? `first ${fmtSize(limit)} of ${fmtSize(size)}` : "";
+      el.innerHTML = "";
+      if (MLFilePreview.isTable(filePath)) {
+        el.appendChild(MLFilePreview.table(text, filePath, { maxRows: compact ? 40 : 1000, note }));
+        return;
+      }
       const lines = text.split("\n");
       const maxL = compact ? 40 : Infinity;
       const pre = document.createElement("pre");
-      pre.textContent = lines.slice(0, maxL).join("\n") + (lines.length > maxL ? `\n… (${lines.length} lines)` : "");
-      el.innerHTML = ""; el.appendChild(pre);
+      pre.textContent = lines.slice(0, maxL).join("\n") + (lines.length > maxL ? `\n… (${partial ? "more than " : ""}${lines.length} lines)` : partial ? `\n… (${note})` : "");
+      el.appendChild(pre);
     }).catch(() => { el.innerHTML = `<span class="no-file">Error loading file</span>`; });
   } else if (MLModelPreview.isModel(filePath)) {
     MLModelPreview.render(url, el, compact);
@@ -388,7 +414,7 @@ async function loadBrowse(runId) {
     const row = document.createElement("div");
     row.className = "file-row" + (f.path === browseFile ? " selected" : "");
     row.dataset.path = f.path;
-    row.innerHTML = `<span class="file-icon">${fileIcon(f.path)}</span><span class="file-name" title="${escHtml(f.path)}">${escHtml(f.path)}</span><span class="file-size">${fmtSize(f.size)}</span><span class="file-modified">${fmtModified(f.modified)}</span>`;
+    row.innerHTML = `<span class="file-icon">${fileIcon(f.path, f.kind)}</span><span class="file-name" title="${escHtml(f.path)}">${escHtml(f.path)}</span><span class="file-size">${fmtSize(f.size)}</span><span class="file-modified">${fmtModified(f.modified)}</span>`;
     row.addEventListener("click", () => {
       browseFile = f.path;
       tree.querySelectorAll(".file-row").forEach(r => r.classList.remove("selected"));

@@ -426,14 +426,21 @@ def test_terminal_tab_types_survives_reload_and_moves(mgr, page) -> None:
     assert sid not in live_ids(mgr)
 
 
-def test_exit_shows_and_any_key_closes(mgr, page) -> None:
+def test_exit_closes_the_tab(mgr, page) -> None:
     page.eval("newTerminal()")
     page.wait_for(f"{SCREEN}.includes('sandbox:')", timeout=20)
     type_line(page, "exit 0")
-    page.wait_for(f"{SCREEN}.includes('exited with code 0')")
-    assert page.eval("activeTab().title").endswith("(ended)")
-    type_line(page, "")
     page.wait_for("!S.tabs.some(t => t.type === 'term')")
+    # A clean exit says nothing.
+    assert "exited" not in page.eval("document.body.innerText")
+
+
+def test_a_failed_exit_closes_the_tab_and_says_why(mgr, page) -> None:
+    page.eval("newTerminal()")
+    page.wait_for(f"{SCREEN}.includes('sandbox:')", timeout=20)
+    type_line(page, "exit 3")
+    page.wait_for("!S.tabs.some(t => t.type === 'term')")
+    page.wait_for("document.body.innerText.includes('exited with code 3')")
 
 
 def test_links_in_tools_bring_their_install(tmp_path) -> None:

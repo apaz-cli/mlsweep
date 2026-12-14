@@ -36,7 +36,7 @@ from typing import Any
 
 from aiohttp import BodyPartReader, web
 
-from mlsweep import _notes, _notes_blocks, _notes_code, _notes_git, _notes_lint, _notes_rules
+from mlsweep import _notes, _notes_blocks, _notes_code, _notes_git, _notes_lint, _notes_rules, _notes_trace
 from mlsweep._manager_db import list_experiment_meta, list_run_ids
 from mlsweep._manager_http import (
     DB_KEY,
@@ -48,6 +48,7 @@ from mlsweep._manager_http import (
     _json_response,
     _not_found,
     _not_found_exc,
+    inspect_file_response,
     untrusted_file_headers,
 )
 
@@ -306,8 +307,8 @@ def _int_query(request: web.Request, name: str, default: int) -> int:
 
 
 def _file_meta(root: Path, rel: str, data: bytes) -> dict[str, Any]:
-    st = _notes.resolve(root, rel).stat()
-    return {**_notes.Entry.of(rel, st).as_dict(), "hash": _sha(data)}
+    p = _notes.resolve(root, rel)
+    return {**_notes.Entry.of(rel, p.stat(), p).as_dict(), "hash": _sha(data)}
 
 
 def _unique_path(root: Path, rel: str) -> str:
@@ -353,7 +354,7 @@ async def notes_file(request: web.Request) -> web.Response:
 
     def _read() -> dict[str, Any]:
         st = p.stat()
-        meta = _notes.Entry.of(rel, st).as_dict()
+        meta = _notes.Entry.of(rel, st, p).as_dict()
         if st.st_size <= _notes.MAX_WRITE_BYTES:
             data = p.read_bytes()
             meta["hash"] = _sha(data)
@@ -535,16 +536,31 @@ async def notes_upload(request: web.Request) -> web.Response:
 
 @notes_routes.get("/api/notes/raw")
 async def notes_raw(request: web.Request) -> web.StreamResponse:
-    """A file's bytes.  Only images and PDFs display inline; text is served as
-    text/plain and everything else as a download, so no file in the notes can
-    run script on the dashboard's origin."""
+    """A file's bytes.  Only images, PDFs, video and audio display inline;
+    text is served as text/plain and everything else as a download, so no file
+    in the notes can run script on the dashboard's origin."""
     svc = _service(request)
     rel, p = _existing_param(request, svc)
     if not p.is_file():
         raise _not_found_exc("file not found")
-    headers = untrusted_file_headers(rel, as_text=_notes.kind_of(rel) in ("md", "text"),
+    kind = await asyncio.to_thread(lambda: _notes.sniff_kind(rel, p, p.stat()))
+    headers = untrusted_file_headers(rel, as_text=kind in ("md", "text"),
                                      download=request.query.get("download") == "1")
     return web.FileResponse(p, headers=headers)
+
+
+@notes_routes.get("/api/notes/file-info")
+async def notes_file_info(request: web.Request) -> web.Response:
+    """Describe a model or array file, as a run's ``artifact-info`` does."""
+    svc = _service(request)
+    _, p = _existing_param(request, svc)
+    try:
+        st = p.stat()
+    except OSError:
+        raise _not_found_exc("file not found") from None
+    if not p.is_file():
+        raise _not_found_exc("file not found")
+    return await inspect_file_response(p, st)
 
 
 @notes_routes.get("/api/notes/search")
@@ -726,7 +742,7 @@ async def notes_run_ids(request: web.Request) -> web.Response:
 
 @notes_routes.post("/api/notes/block")
 async def notes_block(request: web.Request) -> web.Response:
-    """Evaluate a ``mlsweep-chart`` or ``mlsweep-table`` block against the metrics.
+    """Evaluate a ``mlsweep-chart``, ``-table``, ``-code``, ``-diff`` or ``-trace`` block.
 
     The note sends the block's spec exactly as it is written, so the dashboard
     and ``mlsweep notes lint`` share this parser.
@@ -735,8 +751,8 @@ async def notes_block(request: web.Request) -> web.Response:
     body = await _json_body(request)
     kind = body.get("kind")
     raw = body.get("spec")
-    if kind not in ("chart", "table", "code", "diff"):
-        raise _bad_request("kind must be 'chart', 'table', 'code' or 'diff'")
+    if kind not in ("chart", "table", "code", "diff", "trace"):
+        raise _bad_request("kind must be 'chart', 'table', 'code', 'diff' or 'trace'")
     if not isinstance(raw, str):
         raise _bad_request("spec must be the block's text")
     if len(raw.encode("utf-8", "replace")) > _notes_blocks.MAX_SPEC_BYTES:
@@ -750,6 +766,12 @@ async def notes_block(request: web.Request) -> web.Response:
             result = await _notes_blocks.build_table(db, raw)
         elif kind == "code":
             result = await _notes_code.build_code_block(db, mlsweep_dir, raw)
+        elif kind == "trace":
+            from mlsweep._manager_capture import capture_enabled
+
+            if not capture_enabled(request.config_dict):
+                raise _notes_blocks.SpecError("capture is off on this manager, so it has no traces")
+            result = await _notes_trace.build_trace_block(db, raw)
         else:
             result = await _notes_code.build_diff_block(db, mlsweep_dir, raw)
     except _notes_blocks.SpecError as exc:

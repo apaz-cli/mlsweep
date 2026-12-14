@@ -25,6 +25,7 @@ from mlsweep._manager_db import (
     list_jobs_by_experiment,
     list_pending_jobs,
     list_schedulable_jobs,
+    schedulable_page,
     experiment_concurrency_caps,
     update_experiment_max_concurrent,
     insert_job_nodes,
@@ -652,6 +653,44 @@ def test_list_schedulable_jobs_excludes_paused_and_aborted():
     asyncio.run(run())
 
 
+def test_schedulable_pages_cover_the_queue_once_in_order():
+    """The scheduler reads the queue a page at a time (``schedulable_page``).  Read
+    page by page, it is the whole queue in scheduling order, each job once, also
+    across jobs that tie on priority and submit time."""
+    async def run():
+        db = await _init_db()
+        try:
+            await create_experiment(db, experiment_id="e", name="t", status="running", campaign="test")
+            await create_experiment(db, experiment_id="capped", name="t", status="running", campaign="test")
+            for i in range(23):
+                await insert_job(db, run_id=f"r{i:02d}", experiment_id="e", priority=i % 3,
+                                 gpus_per_run=i % 2, command=["echo"])
+            await insert_job(db, run_id="c", experiment_id="capped", priority=9, command=["echo"])
+            # Ties on (priority, submit_time), so the keyset needs job_key as well.
+            await db.execute("UPDATE jobs SET submit_time = 1000.0")
+            await db.commit()
+            whole = [j.run_id for j in await list_schedulable_jobs(db)]
+
+            async def paged(**kw):
+                out, after = [], None
+                while page := await schedulable_page(db, after=after, limit=4, **kw):
+                    out += page
+                    after = (page[-1].priority, page[-1].submit_time, page[-1].job_key)
+                return out
+
+            assert [j.run_id for j in await paged()] == whole
+            assert len(whole) == 24 and whole[0] == "c"
+            rest = await paged(exclude=["capped"])
+            assert [j.run_id for j in rest] == [r for r in whole if r != "c"]
+            cpu = await paged(exclude=["capped"], cpu_only=True)
+            assert cpu and all(j.gpus_per_run == 0 for j in cpu)
+            assert [j.run_id for j in cpu] == [j.run_id for j in rest if j.gpus_per_run == 0]
+        finally:
+            await db.close()
+
+    asyncio.run(run())
+
+
 def test_multinode_aggregation_via_db():
     """Multi-node result aggregation is derived from durable job_nodes rows, so
     it is correct and restart-safe (no in-memory counter). A run completes only
@@ -1130,6 +1169,53 @@ def test_code_file_counts():
             await init_db(db)
             assert await snapshot_file_counts(db, ["snap:old"]) == {"snap:old": 2}
         finally:
+            await db.close()
+
+    asyncio.run(run())
+
+
+def test_writes_queued_without_waiting_land_before_a_later_awaited_one():
+    """A run's log, metrics and start are queued without waiting for each commit;
+    its result's writes, awaited later, must still find them done."""
+    async def run():
+        db = await _init_db()
+        writer = DbWriter(db)
+        task = asyncio.create_task(writer.run())
+        try:
+            await create_experiment(db, experiment_id="e", name="t", status="running", campaign="test")
+            job = await insert_job(db, run_id="r", experiment_id="e", command=["echo"])
+            for i in range(200):
+                writer.insert_log_later(job.job_key, job.attempt, (i + 1) * 4, f"{i:03d}\n")
+            await writer.pack_metrics(job.job_key, job.attempt)  # awaited: runs after all of the above
+            text, seq = await get_logs_with_seq_for_run(db, "r", "e")
+            assert seq == 800 and text.splitlines()[-1] == "199"
+        finally:
+            task.cancel()
+            await db.close()
+
+    asyncio.run(run())
+
+
+def test_pace_waits_while_too_many_writes_are_queued():
+    async def run():
+        db = await _init_db()
+        writer = DbWriter(db)
+        writer.PACE_LIMIT = 10
+        done: list[int] = []
+
+        async def slow(i: int) -> None:
+            await asyncio.sleep(0.001)
+            done.append(i)
+
+        for i in range(50):
+            writer._later("test", lambda i=i: slow(i))
+        task = asyncio.create_task(writer.run())
+        try:
+            await writer.pace()
+            assert len(done) == 50  # it returned only once the queue had drained
+            await writer.pace()     # nothing queued: returns at once
+        finally:
+            task.cancel()
             await db.close()
 
     asyncio.run(run())

@@ -27,6 +27,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import unquote
 
+from mlsweep._file_kinds import MD_EXT, kind_of
+from mlsweep._file_kinds import sniff_kind as sniff_kind  # re-exported for _notes_http
 from mlsweep._shared import _resolve_safe_subpath
 from mlsweep._shared import atomic_write as atomic_write  # re-exported for the notes modules
 
@@ -34,33 +36,7 @@ MAX_TEXT_BYTES = 4 * 1024 * 1024        # larger files are not parsed or searche
 MAX_WRITE_BYTES = 8 * 1024 * 1024        # largest text file the UI may save
 MAX_UPLOAD_BYTES = 100 * 1024 * 1024     # largest upload
 
-MD_EXT = {".md", ".markdown"}
-IMAGE_EXT = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico", ".svg"}
-PDF_EXT = {".pdf"}
-TEXT_EXT = {
-    ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".ini", ".cfg", ".conf",
-    ".csv", ".tsv", ".py", ".sh", ".bash", ".zsh", ".js", ".ts", ".css", ".html", ".htm",
-    ".xml", ".tex", ".bib", ".rst", ".c", ".h", ".cc", ".cpp", ".hpp", ".cu", ".rs", ".go",
-    ".java", ".lua", ".sql", ".r", ".jl", ".ipynb", ".diff", ".patch", ".env", ".mk", ".cmake",
-}
-TEXT_NAMES = {"Makefile", "Dockerfile", "LICENSE", "README", "TODO", ".gitignore", ".gitattributes"}
-
 HIDDEN_DIRS = {".git", ".obsidian", ".trash", "__pycache__", ".ipynb_checkpoints", "node_modules"}
-
-
-def kind_of(path: str) -> str:
-    """``md``, ``image``, ``pdf``, ``text`` or ``binary`` by file name."""
-    p = PurePosixPath(path)
-    ext = p.suffix.lower()
-    if ext in MD_EXT:
-        return "md"
-    if ext in IMAGE_EXT:
-        return "image"
-    if ext in PDF_EXT:
-        return "pdf"
-    if ext in TEXT_EXT or p.name in TEXT_NAMES:
-        return "text"
-    return "binary"
 
 
 # ── paths ──────────────────────────────────────────────────────────────────────
@@ -129,8 +105,10 @@ class Entry:
     kind: str
 
     @classmethod
-    def of(cls, rel: str, st: os.stat_result) -> Entry:
-        return cls(rel, st.st_size, st.st_mtime, kind_of(rel))
+    def of(cls, rel: str, st: os.stat_result, abs_path: str | Path | None = None) -> Entry:
+        """With *abs_path*, a file whose name says nothing is looked into (``sniff_kind``)."""
+        kind = kind_of(rel) if abs_path is None else sniff_kind(rel, abs_path, st)
+        return cls(rel, st.st_size, st.st_mtime, kind)
 
     def as_dict(self) -> dict[str, Any]:
         return {"path": self.path, "size": self.size, "mtime": self.mtime, "kind": self.kind}
@@ -164,12 +142,12 @@ def walk(root: Path) -> tuple[list[Entry], list[str]]:
                 dirs.append(rel)
                 stack.append(Path(e.path))
             elif stat.S_ISREG(st.st_mode):
-                files.append(Entry.of(rel, st))
+                files.append(Entry.of(rel, st, e.path))
             elif stat.S_ISLNK(st.st_mode):
                 try:
                     real = Path(os.path.realpath(e.path))
                     if real.is_file() and real.is_relative_to(root):
-                        files.append(Entry.of(rel, real.stat()))
+                        files.append(Entry.of(rel, real.stat(), real))
                 except OSError:
                     pass
     files.sort(key=lambda f: f.path.lower())

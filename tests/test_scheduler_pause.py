@@ -105,7 +105,7 @@ def test_pauses_survive_a_manager_restart(cluster_factory):
     c.post("/api/scheduler/pause", {"worker_id": wid})
     c.kill_manager()
     c.start_manager()
-    assert c.get("/api/scheduler") == {"placement": "pack", "paused": True, "paused_workers": [wid]}
+    assert c.get("/api/scheduler") == {"placement": "pack", "paused": True, "paused_workers": [wid], "auto_update": True}
     eid = c.experiment("restart")
     c.submit(eid, "r", 0.1)
     stays(lambda: c.job(eid, "r")["status"] == "pending", 1.0, "the job to stay pending")
@@ -137,12 +137,12 @@ def test_the_cli_pauses_and_unpauses(cluster_factory, capsys):
     out = scheduler("--pause", wid)
     assert f"paused workers: {wid}" in out
     scheduler("--unpause", wid)  # the only worker, so nothing stays paused
-    assert c.get("/api/scheduler") == {"placement": "pack", "paused": False, "paused_workers": []}
+    assert c.get("/api/scheduler") == {"placement": "pack", "paused": False, "paused_workers": [], "auto_update": True}
     scheduler("--pause")
     scheduler("--pause", wid, "--placement", "spread")
-    assert json.loads(scheduler("--json")) == {"placement": "spread", "paused": True, "paused_workers": [wid]}
+    assert json.loads(scheduler("--json")) == {"placement": "spread", "paused": True, "paused_workers": [wid], "auto_update": True}
     scheduler("--unpause")
-    assert c.get("/api/scheduler") == {"placement": "spread", "paused": False, "paused_workers": []}
+    assert c.get("/api/scheduler") == {"placement": "spread", "paused": False, "paused_workers": [], "auto_update": True}
     assert "scheduling: running" in scheduler()
     with pytest.raises(SystemExit):
         scheduler("--pause", "nope")

@@ -106,7 +106,8 @@ Markdown is GitHub-flavored plus `[[links]]`, `![[embeds]]`, `$math$`, `> [!note
 callouts, `[^footnotes]`, numbered figure captions (`Figure: ...`), live data blocks
 fetched from the manager (`mlsweep-chart`, `mlsweep-table`), and links to the code an
 experiment ran (`[text](mlsweep:code/EXP/path#L40-60)`, and `mlsweep-code` and
-`mlsweep-diff` blocks). Pandoc `:::` divs do not render. Rename notes with `mlsweep notes mv`, which keeps links
+`mlsweep-diff` blocks), and session traces (`[text](mlsweep:trace/ID#E412)`, and
+`mlsweep-trace` blocks that show events). Pandoc `:::` divs do not render. Rename notes with `mlsweep notes mv`, which keeps links
 working. Full reference: `mlsweep docs notes`.
 
 ## Write for people

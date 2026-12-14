@@ -142,9 +142,9 @@ const MLViews = (function () {
     refreshIfStale();
     const q = { experiment: expId, run: runId };
     return [
-      { page: "results", label: "Results", icon: "results", href: pageHref("results.html", { experiment: expId }) },
-      { page: "files", label: "Artifacts", icon: "artifacts", href: pageHref("files.html", q) },
-      { page: "logs", label: "Logs", icon: "logs", href: pageHref("logs.html", q) },
+      { page: "results", label: "Results", icon: "results", href: pageHref("results.html", { experiment: expId }), title: "This run's metrics, with the rest of its experiment" },
+      { page: "files", label: "Artifacts", icon: "artifacts", href: pageHref("files.html", q), title: "The files this run saved" },
+      { page: "logs", label: "Logs", icon: "logs", href: pageHref("logs.html", q), title: "This run's training log" },
       codeItem(pageHref("code.html", q), codeFiles),
       notesItem(expId, runId),
       tracesItem(expId, runId),
@@ -158,15 +158,15 @@ const MLViews = (function () {
     const exp = S.exps.get(expId) || {};
     const q = { experiment: expId };
     return [
-      { page: "results", label: "Results", icon: "results", count: n.finished, href: pageHref("results.html", q) },
-      { page: "logs", label: "Logs", icon: "logs", count: n.total, href: pageHref("logs.html", q) },
-      { page: "files", label: "Artifacts", icon: "artifacts", count: n.withArtifacts, href: pageHref("files.html", q) },
+      { page: "results", label: "Results", icon: "results", count: n.finished, href: pageHref("results.html", q), title: "Charts of this experiment's metrics (the count is its finished runs)" },
+      { page: "logs", label: "Logs", icon: "logs", count: n.total, href: pageHref("logs.html", q), title: "The training logs of this experiment's runs (the count is its runs)" },
+      { page: "files", label: "Artifacts", icon: "artifacts", count: n.withArtifacts, href: pageHref("files.html", q), title: "The files its runs saved (the count is runs with files)" },
       { ...codeItem(pageHref("code.html", q), exp.code_files),
         title: "The code this experiment ran, with its file tree and where it came from"
           + (exp.code_files != null ? ` (${exp.code_files} file${exp.code_files === 1 ? "" : "s"})` : "") },
       notesItem(expId),
       tracesItem(expId),
-      { page: "export", label: "Export", icon: "export", count: n.finished, href: pageHref("export.html", q) },
+      { page: "export", label: "Export", icon: "export", count: n.finished, href: pageHref("export.html", q), title: "Download its metrics, logs and files, or send them to TensorBoard or W&B (the count is its finished runs)" },
     ].filter(leaveOut(skip));
   }
 

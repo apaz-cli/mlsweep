@@ -44,11 +44,20 @@ def test_spread_puts_one_job_on_each_gpu_before_doubling_up():
     assert c.place(_job(), "spread") is None
 
 
-def test_pack_fills_each_gpu_before_the_next():
+def test_pack_puts_one_job_on_each_gpu_before_doubling_up():
     c = _Cluster(_worker("a", 4, cap=2))
     gpus = [p[0][1][0] for p in c.fill(8, "pack")]
-    assert gpus == [0, 0, 1, 1, 2, 2, 3, 3]
+    assert gpus == [0, 1, 2, 3, 0, 1, 2, 3]
     assert c.place(_job(), "pack") is None
+
+
+def test_pack_fills_each_machine_with_idle_gpus_before_sharing_any():
+    """Pack fills machine a, then b, and doubles up only when no GPU is idle."""
+    c = _Cluster(_worker("a", 2, cap=2), _worker("b", 2, cap=2))
+    assert c.fill(6, "pack") == [
+        [("a", [0])], [("a", [1])], [("b", [0])], [("b", [1])],
+        [("a", [0])], [("a", [1])],
+    ]
 
 
 def test_spread_alternates_workers_and_pack_fills_one_first():
@@ -83,10 +92,10 @@ def test_pack_keeps_a_whole_worker_free_for_a_multi_gpu_job():
         assert (c.place(_job(gpus=2), placement) is not None) == fits, placement
 
 
-def test_pack_prefers_a_partly_used_gpu_over_an_idle_one():
-    c = _Cluster(_worker("a", 4, cap=2))
-    c.occ["a"][2] = 1
-    assert c.place(_job(), "pack") == [("a", [2])]
+def test_pack_prefers_an_idle_gpu_on_another_worker_over_sharing_one():
+    c = _Cluster(_worker("a", 1, cap=2), _worker("b", 1, cap=2))
+    c.place(_job(), "pack")
+    assert c.place(_job(), "pack") == [("b", [0])]
 
 
 def test_spread_multi_gpu_job_takes_the_idle_gpus():

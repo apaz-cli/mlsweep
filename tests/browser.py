@@ -14,6 +14,7 @@ import itertools
 import json
 import os
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -56,6 +57,8 @@ class Browser:
              f"--remote-debugging-port={port}", f"--user-data-dir={self._profile}",
              "--window-size=1300,800", "about:blank"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            # Its own group, so close() stops its helpers too (see there).
+            start_new_session=True,
         )
         base = f"http://127.0.0.1:{port}"
         deadline = time.time() + 20
@@ -166,4 +169,16 @@ class Browser:
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
-        shutil.rmtree(self._profile, ignore_errors=True)
+        # Chromium's helpers (network service, zygote) outlive the browser
+        # process: they wrote into the profile after it was deleted, leaving
+        # thousands of profiles in /tmp, and some lived on for weeks.  Stop the
+        # whole group, then delete the profile.
+        try:
+            os.killpg(self._proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        for _ in range(20):
+            shutil.rmtree(self._profile, ignore_errors=True)
+            if not os.path.exists(self._profile):
+                break
+            time.sleep(0.05)

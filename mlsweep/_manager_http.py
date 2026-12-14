@@ -28,6 +28,7 @@ import importlib.metadata
 import ipaddress
 import itertools
 import json
+import weakref
 import logging
 import logging.handlers
 import math
@@ -59,6 +60,7 @@ from mlsweep._export import (
     WandbSource,
     wandb_mode,
 )
+from mlsweep._file_kinds import sniff_kind
 from mlsweep._inspect_model import InspectError, inspect_file
 from mlsweep._manager_db import (
     ACTIVE_JOB_STATUSES,
@@ -100,6 +102,7 @@ from mlsweep._manager_optimizer import (
     status_view,
 )
 from mlsweep._manager_state import PLACEMENTS, STREAM_OVERFLOW, InFlightRun, ManagerState, Pin, RunKey
+from mlsweep._manager_fleet import UpdateRefused, request_update, update_all
 from mlsweep._manager_workers import (
     move_runs_locked,
     _check_experiments_complete_locked,
@@ -108,7 +111,6 @@ from mlsweep._manager_workers import (
     connect_single_worker,
     declare_worker_dead,
     requeue_runs_locked,
-    update_worker,
     worker_outdated,
     validate_worker_host,
     worker_id_for,
@@ -135,6 +137,8 @@ WANDB_KEY: web.AppKey[WandbSource] = web.AppKey("mlsweep_wandb", WandbSource)
 STATE_KEY: web.AppKey[ManagerState] = web.AppKey("mlsweep_state", ManagerState)
 TOKEN_KEY: web.AppKey[str] = web.AppKey("mlsweep_token", str)
 DIR_KEY: web.AppKey[Path] = web.AppKey("mlsweep_dir", Path)
+# Open event-stream WebSockets, closed when the manager stops (see _close_sockets).
+SOCKETS_KEY: web.AppKey["weakref.WeakSet[Any]"] = web.AppKey("mlsweep_sockets")
 EXPORTS_KEY: web.AppKey[dict[str, WandbExport]] = web.AppKey("mlsweep_exports")
 EXPORT_TASKS_KEY: web.AppKey[set[asyncio.Task[Any]]] = web.AppKey("mlsweep_export_tasks")
 THROTTLE_KEY: web.AppKey["_AuthThrottle"] = web.AppKey("mlsweep_auth_throttle", object)  # type: ignore[arg-type]
@@ -663,15 +667,18 @@ _INLINE_MIME = {
     ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".gif": "image/gif",
     ".webp": "image/webp", ".avif": "image/avif", ".bmp": "image/bmp", ".ico": "image/x-icon",
     ".svg": "image/svg+xml", ".pdf": "application/pdf",
+    ".mp4": "video/mp4", ".m4v": "video/mp4", ".webm": "video/webm", ".ogv": "video/ogg",
+    ".mov": "video/quicktime", ".mp3": "audio/mpeg", ".wav": "audio/wav", ".flac": "audio/flac",
+    ".ogg": "audio/ogg", ".oga": "audio/ogg", ".opus": "audio/ogg", ".m4a": "audio/mp4", ".aac": "audio/aac",
 }
 
 
 def untrusted_file_headers(name: str, *, as_text: bool, download: bool = False) -> dict[str, str]:
     """Response headers for a file whose contents the server does not trust.
 
-    Only images and PDFs display inline, *as_text* files are served as
-    text/plain and everything else as a download, so no such file can run
-    script on the dashboard's origin.
+    Only images, PDFs, video and audio display inline, *as_text* files are
+    served as text/plain and everything else as a download, so no such file
+    can run script on the dashboard's origin.
     """
     ext = PurePosixPath(name).suffix.lower()
     headers = {"Cache-Control": "no-cache"}   # _add_security_headers adds the rest
@@ -680,7 +687,13 @@ def untrusted_file_headers(name: str, *, as_text: bool, download: bool = False) 
     if ext in _INLINE_MIME and not download:
         ctype = _INLINE_MIME[ext]
         headers["Content-Disposition"] = f'inline; filename="{safe_name}"'
-        if ext != ".pdf":
+        if ctype.startswith(("video/", "audio/")):
+            # Opened on its own, the browser plays it in a page of its own
+            # that fetches the file again with CORS.  A sandboxed page has no
+            # origin of its own, so that fetch would fail: no sandbox here.
+            # default-src 'none' still lets that page run no script at all.
+            headers["Content-Security-Policy"] = "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'"
+        elif ext != ".pdf":
             # Chrome's PDF viewer will not run under a sandbox CSP; PDFs are
             # rendered by the browser's own viewer, not on this origin.
             headers["Content-Security-Policy"] = "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:"
@@ -2303,7 +2316,7 @@ async def handle_get_job_log(request: web.Request) -> web.Response:
 async def handle_list_job_artifacts(request: web.Request) -> web.Response:
     """List files in a job's artifacts/ directory, recursively.
 
-    Returns a JSON array of ``{path, size, modified}`` objects sorted by path.
+    Returns a JSON array of ``{path, size, modified, kind}`` objects sorted by path.
     Returns an empty array if the artifacts directory does not exist.
     """
     experiment_id = request.match_info["experiment_id"]
@@ -2316,17 +2329,20 @@ async def handle_list_job_artifacts(request: web.Request) -> web.Response:
 
 
 def _list_artifacts(artifacts_dir: Path) -> list[dict[str, Any]]:
-    """``{path, size, modified}`` for each file under *artifacts_dir*, sorted by path."""
+    """``{path, size, modified, kind}`` for each file under *artifacts_dir*,
+    sorted by path.  *kind* is ``_file_kinds.sniff_kind``'s."""
     if not artifacts_dir.is_dir():
         return []
     files = []
     for p in sorted(artifacts_dir.rglob("*")):
         if p.is_file():
             stat = p.stat()
+            rel = p.relative_to(artifacts_dir).as_posix()
             files.append({
-                "path": p.relative_to(artifacts_dir).as_posix(),
+                "path": rel,
                 "size": stat.st_size,
                 "modified": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+                "kind": sniff_kind(rel, p, stat),
             })
     return files
 
@@ -2428,8 +2444,9 @@ async def handle_get_job_artifact(request: web.Request) -> web.StreamResponse:
     if not file_path.is_file():
         return _not_found("artifact file")
 
-    guessed = mimetypes.guess_type(file_path.name)[0] or ""
-    as_text = (guessed.startswith("text/") and guessed != "text/html") or guessed == "application/json"
+    kind = await asyncio.to_thread(lambda: sniff_kind(file_path.name, file_path, file_path.stat()))
+    # A job's HTML stays a download: opened, it would read as a page from this site.
+    as_text = kind in ("md", "text") and file_path.suffix.lower() not in (".html", ".htm", ".xhtml")
     return web.FileResponse(file_path, headers=untrusted_file_headers(file_path.name, as_text=as_text))
 
 
@@ -2460,6 +2477,13 @@ async def handle_inspect_job_artifact(request: web.Request) -> web.Response:
         return _not_found("artifact file")
     if not file_path.is_file():
         return _not_found("artifact file")
+    return await inspect_file_response(file_path, st)
+
+
+async def inspect_file_response(file_path: Path, st: os.stat_result) -> web.Response:
+    """The ``artifact-info`` answer for *file_path* (whose stat is *st*): its
+    summary, cached while the file is unchanged, or a 422 for a format the
+    inspector does not read.  The notes tab's ``file-info`` uses it too."""
     key = (str(file_path), st.st_size, st.st_mtime_ns)
     info = _INSPECT_CACHE.get(key)
     if info is None:
@@ -2852,6 +2876,7 @@ def _enrich_worker(wr: WorkerRecord, state: ManagerState) -> dict[str, Any]:
         # "gpus" is what the scheduler can use now; pool GPUs held back by the
         # health probe are listed under unhealthy_gpus / pending_gpus instead.
         d["gpus"] = wc.usable_gpus
+        d["removed_gpus"] = sorted(wc.removed_gpus)
         d["unhealthy_gpus"] = wc.unhealthy_gpus
         d["unhealthy_reasons"] = wc.unhealthy_reasons
         d["pending_gpus"] = wc.pending_gpus
@@ -2860,10 +2885,13 @@ def _enrich_worker(wr: WorkerRecord, state: ManagerState) -> dict[str, Any]:
         d["scratch_disk"] = wc.scratch_disk
         d["max_jobs_per_gpu"] = wc.max_jobs_per_gpu
     else:
-        # devices holds every GPU the worker considered; the probe-excluded
-        # ones are reported separately, as for a live worker.
+        # Its pool as of its last hello: the GPUs it offered minus those removed
+        # by hand.  The probe-excluded ones are listed apart, as for a live worker.
         unhealthy = _json_list(d["unhealthy_devices"])
-        d["gpus"] = [g for g in _json_list(d["devices"]) if g not in unhealthy]
+        removed = set(_json_list(d["removed_devices"]))
+        offered = _json_list(d["reported_devices"])
+        d["gpus"] = [g for g in offered if g not in unhealthy and g not in removed]
+        d["removed_gpus"] = sorted(removed)
         d["unhealthy_gpus"] = unhealthy
         d["unhealthy_reasons"] = {}
         d["pending_gpus"] = []
@@ -2885,6 +2913,13 @@ def _enrich_worker(wr: WorkerRecord, state: ManagerState) -> dict[str, Any]:
         for key, pin in state.pins.items() if pin.worker_id == wr.worker_id
     ]
     d["outdated"] = worker_outdated(state, wr.worker_id)
+    wc = state.workers.get(wr.worker_id)
+    # An update under way ("staging", "switching", "draining", "restarting") or "",
+    # why the last one failed, and whether the worker can switch code in place.
+    d["update"] = wc.update if wc is not None else ""
+    d["update_error"] = wc.update_error if wc is not None else ""
+    d["can_switch"] = bool(wc is not None and wc.can_switch)
+    d["code"] = wc.code if wc is not None else ""
     d["paused"] = wr.worker_id in state.paused_workers
     return d
 
@@ -3050,38 +3085,41 @@ async def handle_delete_worker(request: web.Request) -> web.Response:
     return _json_response({"worker_id": worker_id, "status": status})
 
 
+@routes.post("/api/workers/update")
+async def handle_update_all_workers(request: web.Request) -> web.Response:
+    """Update every live worker that runs other mlsweep code than the manager.
+
+    Accepts JSON ``{"now": bool}`` (default false), as for one worker below.
+    Returns ``{worker_id: what it does}``.
+    """
+    db: aiosqlite.Connection = request.config_dict[DB_KEY]
+    state: ManagerState = request.config_dict[STATE_KEY]
+    body = await _json_body(request) if request.can_read_body else {}
+    return _json_response(await update_all(db, state, now=bool(body.get("now"))), status=202)
+
+
 @routes.post("/api/workers/{worker_id}/update")
 async def handle_update_worker(request: web.Request) -> web.Response:
-    """Relaunch a worker so it runs this manager's mlsweep code.
+    """Bring a worker onto this manager's mlsweep code.
 
-    Meant for a worker that runs older mlsweep code than the manager; the
-    relaunch reinstalls the host's venv when its code differs.  A live
-    worker is shut down first and its runs are requeued without spending
-    retries.  The update runs in the background and the worker's status shows
-    ``updating`` until it reconnects or fails with a reason.
+    A worker that can switch in place does, keeping its runs (``switching``).
+    An older one is restarted with the new code; it first finishes its runs
+    (``draining``), unless the JSON body says ``{"now": true}``, which
+    requeues them without spending retries (``restarting``).  A dead worker is
+    launched again (``restarting``).  The update goes on in the background;
+    the worker's ``update`` field and the manager's output follow it.
     """
     db: aiosqlite.Connection = request.config_dict[DB_KEY]
     state: ManagerState = request.config_dict[STATE_KEY]
     worker_id = request.match_info["worker_id"]
-    record = await get_worker(db, worker_id)
-    if record is None:
+    body = await _json_body(request) if request.can_read_body else {}
+    if await get_worker(db, worker_id) is None:
         return _not_found("worker")
-    if record.status == "disconnected":
-        return _error_response(f"worker {worker_id} is disconnected; connect it again instead", status=409)
-    async with state.lock:
-        wc = state.workers.get(worker_id)
-        if worker_id in state.launching:
-            return _error_response(f"worker {worker_id} is already launching", status=409)
-        live = wc is not None and wc.status != "dead"
-    if live:
-        await declare_worker_dead(db, state, worker_id, "", shutdown=True)
-    async with state.lock:
-        if not state.reserve_worker_id(worker_id):
-            return _error_response(f"worker {worker_id} is already launching", status=409)
-    # Before the task starts, so the page shows the update right away.
-    await state.db_writer.update_worker_status(worker_id, "updating")
-    asyncio.create_task(update_worker(db, state, worker_id))
-    return _json_response({"worker_id": worker_id, "status": "updating"}, status=202)
+    try:
+        what = await request_update(db, state, worker_id, now=bool(body.get("now")))
+    except UpdateRefused as e:
+        return _error_response(str(e), status=409)
+    return _json_response({"worker_id": worker_id, "status": what}, status=202)
 
 
 @routes.patch("/api/workers/{worker_id}/concurrency")
@@ -3146,11 +3184,16 @@ async def handle_patch_worker_devices(request: web.Request) -> web.Response:
         # Runs on a GPU being removed are requeued (no retry spent).
         remove_set = set(remove_gpus)
         evict = [r for r in state.runs_on(worker_id) if remove_set & set(r.nodes[worker_id])]
-        wc.gpus = sorted((set(wc.gpus) - remove_set - set(drain_gpus)) | set(add_gpus))
+        # Removals are kept, so they outlast a reconnect or a manager restart,
+        # until the GPU is added back.  An added GPU the worker has not offered
+        # (yet) joins the pool as it is, as before.
+        wc.removed_gpus = (wc.removed_gpus | remove_set | set(drain_gpus)) - set(add_gpus)
+        wc.reported_gpus = sorted(set(wc.reported_gpus) | set(add_gpus))
+        wc.update_pool()
         # A pin to a GPU that just left the pool is dropped by the next pass.
         await requeue_runs_locked(db, state, [r.key for r in evict], lost=False, source=_source(request),
                                   why=f"GPUs {','.join(map(str, sorted(remove_set)))} were removed from {worker_id}")
-        await state.db_writer.update_worker_devices(worker_id, json.dumps(wc.gpus))
+        await state.db_writer.update_worker_removed_devices(worker_id, json.dumps(sorted(wc.removed_gpus)))
         gpus = list(wc.gpus)
         to_evict = [r.run_id for r in evict]
         draining = sorted({r.run_id for r in state.runs_on(worker_id)
@@ -3165,15 +3208,17 @@ async def handle_patch_worker_devices(request: web.Request) -> web.Response:
 
 def _scheduler_settings(state: ManagerState) -> dict[str, Any]:
     return {"placement": state.placement, "paused": state.paused,
-            "paused_workers": sorted(state.paused_workers)}
+            "paused_workers": sorted(state.paused_workers), "auto_update": state.auto_update}
 
 
 @routes.get("/api/scheduler")
 async def handle_get_scheduler(request: web.Request) -> web.Response:
     """Return the scheduler settings.
 
-    ``{"placement": "pack" | "spread", "paused": bool, "paused_workers": [str]}``.
-    ``paused`` means nothing starts anywhere; ``paused_workers`` start nothing new.
+    ``{"placement": "pack" | "spread", "paused": bool, "paused_workers": [str],
+    "auto_update": bool}``.  ``paused`` means nothing starts anywhere;
+    ``paused_workers`` start nothing new.  ``auto_update`` switches workers to
+    the manager's worker code when it changes (see ``mlsweep._manager_fleet``).
     """
     state: ManagerState = request.config_dict[STATE_KEY]
     return _json_response(_scheduler_settings(state))
@@ -3181,22 +3226,35 @@ async def handle_get_scheduler(request: web.Request) -> web.Response:
 
 @routes.patch("/api/scheduler")
 async def handle_patch_scheduler(request: web.Request) -> web.Response:
-    """Change the GPU placement policy.
+    """Change the GPU placement policy, or automatic worker updates.
 
-    Accepts JSON: {"placement": "pack" | "spread"}.  Persisted across manager
-    restarts.  Applies to jobs dispatched from the next scheduling pass on;
-    running jobs stay where they are.
+    Accepts JSON with either or both of {"placement": "pack" | "spread"} and
+    {"auto_update": bool}.  Persisted across manager restarts.  A placement
+    applies to jobs dispatched from the next scheduling pass on; running jobs
+    stay where they are.
     """
     state: ManagerState = request.config_dict[STATE_KEY]
     body = await _json_body(request)
+    if "placement" not in body and "auto_update" not in body:
+        return _error_response("give 'placement' or 'auto_update'")
     placement = body.get("placement")
-    if placement not in PLACEMENTS:
+    if "placement" in body and placement not in PLACEMENTS:
         return _error_response(f"'placement' must be one of {list(PLACEMENTS)}")
-    await state.db_writer.set_setting("placement", placement)
-    async with state.lock:
-        state.placement = placement
-    state.request_schedule()
-    return _json_response({"placement": placement})
+    auto = body.get("auto_update")
+    if "auto_update" in body and not isinstance(auto, bool):
+        return _error_response("'auto_update' must be true or false")
+    out: dict[str, Any] = {}
+    if placement is not None:
+        await state.db_writer.set_setting("placement", placement)
+        async with state.lock:
+            state.placement = placement
+        out["placement"] = placement
+        state.request_schedule()
+    if isinstance(auto, bool):
+        await state.db_writer.set_setting("auto_update", "1" if auto else "0")
+        state.auto_update = auto
+        out["auto_update"] = auto
+    return _json_response(out)
 
 
 async def _save_pauses(state: ManagerState) -> None:
@@ -3318,6 +3376,26 @@ async def handle_list_complaints(request: web.Request) -> web.Response:
     db: aiosqlite.Connection = request.config_dict[DB_KEY]
     limit = max(1, min(_limit_param(request) or 100, 5000))
     return _json_response({"complaints": await list_complaints(db, limit)})
+
+
+# ── pip for workers ────────────────────────────────────────────────────────────
+
+
+@routes.get("/api/worker/pip.whl")
+async def handle_pip_wheel(request: web.Request) -> web.Response:
+    """The manager's pip as a wheel, named in ``X-Wheel-Name``.
+
+    A worker whose Python has no ensurepip makes run venvs without pip and
+    installs this into them (see ``mlsweep._env``).  404 when the manager's
+    Python has no pip.
+    """
+    from mlsweep import _worker_bundle
+    try:
+        wheel = await asyncio.to_thread(_worker_bundle.pip_wheel)
+    except ModuleNotFoundError:
+        return _not_found("pip")
+    return web.Response(body=wheel.data, content_type="application/zip",
+                        headers={"X-Wheel-Name": wheel.name})
 
 
 # ── Artifacts ──────────────────────────────────────────────────────────────────
@@ -3469,6 +3547,7 @@ async def handle_ws_experiment(request: web.Request) -> web.StreamResponse:
 
     ws = web.WebSocketResponse(max_msg_size=_MAX_WS_MESSAGE_BYTES)
     await ws.prepare(request)
+    request.config_dict[SOCKETS_KEY].add(ws)
 
     # Subscribe before the replay queries: anything broadcast from now on is
     # queued, so a run that finishes between the client's snapshot and this
@@ -3577,6 +3656,15 @@ async def handle_ws_experiment(request: web.Request) -> web.StreamResponse:
         logger.debug("WebSocket subscriber left experiment %s", experiment_id)
 
     return ws
+
+
+async def _close_sockets(app: web.Application) -> None:
+    """Close the open event streams.  A dashboard tab keeps one open for as long
+    as it is open, and the server would otherwise wait for it before stopping."""
+    open_sockets = app[SOCKETS_KEY]
+    sockets = list(open_sockets)
+    await asyncio.gather(*(ws.close(code=WSCloseCode.GOING_AWAY, message=b"manager stopping")
+                           for ws in sockets), return_exceptions=True)
 
 
 # ===============================================================================
@@ -3693,13 +3781,17 @@ def create_app(
     app[EXPORT_TASKS_KEY] = set()
     app[WANDB_KEY] = wandb or WandbSource()
     app[THROTTLE_KEY] = _AuthThrottle()
+    app[SOCKETS_KEY] = weakref.WeakSet()
+    app.on_shutdown.append(_close_sockets)
 
     # Register REST routes
     from mlsweep._manager_code import code_routes
     from mlsweep._manager_code_read import code_read_routes
+    from mlsweep._manager_outputs import outputs_routes
     app.add_routes(routes)
     app.add_routes(code_routes)
     app.add_routes(code_read_routes)
+    app.add_routes(outputs_routes)
 
     # Static file serving for web UI
     webui_dir = Path(mlsweep_dir).expanduser().resolve() / "webui"

@@ -52,15 +52,24 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
 #trace-header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 8px 14px 7px; display: flex; flex-direction: column; gap: 4px; flex-shrink: 0; }
 .hdr-row { display: flex; align-items: center; gap: 6px 8px; min-width: 0; }
-.hdr-row.meta { flex-wrap: wrap; min-height: 18px; }
-.trace-title { font-size: 14px; font-weight: 600; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 8em; flex: 0 1 auto; }
+.hdr-row.meta { flex-wrap: nowrap; height: 22px; }
+/* Every trace gets the same header: the meta row keeps one line of fixed
+   height, and the facts and experiment chips share it, each cut short with an
+   ellipsis (the full text is in the tooltip).  Only "+N more" opens it up. */
+.hdr-row.meta.expanded { flex-wrap: wrap; height: auto; }
+.hdr-row.meta .trace-meta { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hdr-row.meta .trace-links { margin-left: auto; }
+.hdr-row.meta:not(.expanded) .trace-links { flex: 0 1 auto; min-width: 140px; flex-wrap: nowrap; overflow: hidden; }
+.hdr-row.meta:not(.expanded) .chip-wrap { min-width: 0; flex: 0 1 auto; }
+.hdr-row.meta:not(.expanded) .link-chip { overflow: hidden; text-overflow: ellipsis; }
+.hdr-row.meta .more-links { flex-shrink: 0; }
+.trace-title { font-size: 14px; font-weight: 600; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 8em; flex: 1 1 0; }
 .trace-meta { font-size: 11px; color: var(--text-dim); }
 .trace-meta .sep { color: var(--text-muted); padding: 0 5px; }
 .trace-meta .mono { font-family: var(--font-mono); font-size: 10.5px; }
 .agent-tag { font-size: 10px; padding: 1px 6px; border-radius: 3px; background: var(--surface-3); color: var(--text-dim); flex-shrink: 0; }
 .link-chip { font-size: 10px; padding: 2px 7px; border: 1px solid var(--accent-border); border-radius: 10px; color: var(--accent-text); background: var(--accent-soft); text-decoration: none; white-space: nowrap; }
 .link-chip:hover { border-color: var(--accent); }
-.hdr-spacer { flex: 1; }
 .trace-links { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .chip-wrap { display: inline-flex; align-items: stretch; border: 1px solid var(--accent-border); border-radius: 10px; background: var(--accent-soft); overflow: hidden; }
 .chip-wrap .link-chip { border: 0; background: none; border-radius: 0; padding: 2px 2px 2px 8px; }
@@ -72,28 +81,37 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .trace-state.active::before { background: var(--ok); }
 .trace-state.imported { color: var(--info); }
 .trace-state.imported::before { background: var(--info); }
-.hdr-notes { font-size: 10px; color: var(--accent-text); text-decoration: none; }
+.hdr-notes { flex-shrink: 0; white-space: nowrap; font-size: 10px; color: var(--accent-text); text-decoration: none; }
 .hdr-notes:hover { text-decoration: underline; }
 .hdr-tools { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
-#ledger-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 5px 14px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
-.seg { display: inline-flex; border: 1px solid var(--border-input); border-radius: 5px; overflow: hidden; }
-.seg button { border: 0; border-left: 1px solid var(--border-input); background: var(--btn-bg); color: var(--btn-text); font-size: 11px; padding: 3px 9px; cursor: pointer; white-space: nowrap; }
-.seg button:first-child { border-left: 0; }
+/* The bar under the header: on the left what filters the events (text, then
+   kind), as on the Experiments page; on the right the pagers that step through
+   them, bordered boxes like the System page's toggles.  All 24px tall. */
+#ledger-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; padding: 7px 14px; background: var(--surface); border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.bar-filters { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.bar-nav { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+#ledger-bar.stacked .bar-nav { flex-basis: 100%; justify-content: flex-end; }
+#in-filter { width: 200px; height: 24px; padding: 0 8px; border: 1px solid var(--border-input); border-radius: 4px; font-size: 12px; background: var(--btn-bg); color: var(--text); }
+#in-filter:focus { outline: none; border-color: var(--accent); }
+/* Kind filter: the Experiments page's filter chips.  Counts get fixed room so
+   the chips keep their place from trace to trace. */
+.seg { display: inline-flex; gap: 4px; }
+.seg button { height: 24px; white-space: nowrap; font-size: 11px; padding: 0 9px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; font-family: inherit; }
 .seg button:hover:not(:disabled) { background: var(--btn-hover); }
-.seg button.active { background: var(--radio-checked-bg); color: var(--radio-checked-color); }
-.seg button:disabled { opacity: .4; cursor: default; }
-.seg .n { margin-left: 5px; font: 10px var(--font-mono); color: var(--text-muted); }
-.seg button.active .n { color: inherit; opacity: .75; }
-.bar-right { margin-left: auto; display: inline-flex; align-items: center; flex-wrap: wrap; justify-content: flex-end; gap: 6px 12px; }
-.jump-group { display: inline-flex; align-items: center; gap: 1px; }
-.jump-label { font-size: 10px; color: var(--text-dim); margin-right: 3px; }
+.seg button.active { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color); text-shadow: .35px 0 0 currentColor, -.35px 0 0 currentColor; }
+.seg button:disabled { opacity: .45; cursor: default; }
+.seg .n { display: inline-block; min-width: 3.5ch; margin-left: 4px; text-align: left; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.seg button.active .n { color: inherit; }
+/* A pager, ‹ Prompt 3 / 106 ›, in one bordered box. */
+.stepper { display: inline-flex; align-items: stretch; height: 24px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); overflow: hidden; }
+.step-btn { width: 24px; padding: 0; border: 0; background: none; color: var(--btn-text); font-size: 15px; line-height: 1; cursor: pointer; }
+.step-btn:hover:not(:disabled) { background: var(--btn-hover); color: var(--text-strong); }
+.step-btn:disabled { opacity: .35; cursor: default; }
+.step-text { display: inline-flex; align-items: center; gap: 6px; padding: 0 8px; border-left: 1px solid var(--border-input); border-right: 1px solid var(--border-input); font-size: 11px; color: var(--text-label); white-space: nowrap; }
+.turn-pos { min-width: 7ch; text-align: right; font-variant-numeric: tabular-nums; color: var(--text); }
 .more-links { font-size: 10px; padding: 2px 8px; border: 1px solid var(--border-input); border-radius: 10px; background: var(--btn-bg); color: var(--text-dim); cursor: pointer; white-space: nowrap; }
 .more-links:hover { color: var(--accent-text); border-color: var(--accent-border); }
 .trace-links.expanded { max-height: 30vh; overflow-y: auto; flex-basis: 100%; padding: 2px 0; }
-.turn-pos { min-width: 4.6em; text-align: center; font: 10px/1 var(--font-mono); color: var(--text-dim); }
-.icon-btn:disabled { opacity: .3; cursor: default; }
-#in-filter { width: 140px; padding: 4px 8px; border: 1px solid var(--border-input); border-radius: 4px; font-size: 11px; background: var(--btn-bg); color: var(--text); }
-#in-filter:focus { outline: none; border-color: var(--accent); }
 
 /* Ledger: a headerless table, time | kind | content.  Rows stay neutral; the
    kind tag carries the color, and each prompt opens a turn. */
@@ -110,6 +128,7 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 #ledger tbody tr { cursor: default; }
 #ledger tbody tr:hover td { background: color-mix(in srgb, var(--btn-hover) 70%, transparent); }
 #ledger tbody tr.selected td { background: var(--accent-soft); }
+#ledger tbody tr.in-range td { background: color-mix(in srgb, var(--accent-soft) 60%, transparent); }
 #ledger tbody tr.selected td:first-child { box-shadow: inset 2px 0 0 var(--accent); }
 
 /* A prompt starts a turn: a gap above, a tinted band, the turn number. */
@@ -194,18 +213,18 @@ tr.ev-tool td { padding-top: 4px; padding-bottom: 4px; }
       <div>
         <span class="sb-title">Agent</span>
         <div class="agent-chips" id="agent-chips">
-          <button class="chip active" data-agent="" aria-pressed="true">all</button>
-          <button class="chip" data-agent="pi" aria-pressed="false">pi</button>
-          <button class="chip" data-agent="claude_code" aria-pressed="false">claude</button>
+          <button class="chip active" data-agent="" aria-pressed="true" title="Traces from every agent">all</button>
+          <button class="chip" data-agent="pi" aria-pressed="false" title="Only pi traces">pi</button>
+          <button class="chip" data-agent="claude_code" aria-pressed="false" title="Only Claude Code traces">claude</button>
         </div>
       </div>
       <div>
         <span class="sb-title">State</span>
         <div class="agent-chips" id="state-chips">
-          <button class="chip active" data-state="all" aria-pressed="true">all</button>
-          <button class="chip" data-state="active" aria-pressed="false"><span class="state-dot"></span>live</button>
-          <button class="chip" data-state="closed" aria-pressed="false"><span class="state-dot closed"></span>closed</button>
-          <button class="chip" data-state="imported" aria-pressed="false"><span class="state-dot imported"></span>imported</button>
+          <button class="chip active" data-state="all" aria-pressed="true" title="Traces in any state">all</button>
+          <button class="chip" data-state="active" aria-pressed="false" title="Only sessions still being captured"><span class="state-dot"></span>live</button>
+          <button class="chip" data-state="closed" aria-pressed="false" title="Only sessions that have ended"><span class="state-dot closed"></span>closed</button>
+          <button class="chip" data-state="imported" aria-pressed="false" title="Only traces imported from a transcript file"><span class="state-dot imported"></span>imported</button>
         </div>
         <div class="list-info" id="list-info" aria-live="polite"></div>
       </div>
@@ -220,9 +239,9 @@ tr.ev-tool td { padding-top: 4px; padding-bottom: 4px; }
     <div id="trace-header">
       <div class="hdr-row">
         <span class="trace-title" id="trace-title">No trace selected</span>
+        <a class="hdr-notes" id="trace-notes" style="display:none"></a>
         <span class="agent-tag" id="trace-agent" style="display:none"></span>
         <span class="trace-state" id="trace-state" style="display:none"></span>
-        <span class="hdr-spacer"></span>
         <span class="hdr-tools">
           <a class="icon-btn" id="dl-btn" style="display:none" title="Download transcript (JSONL)">&#8599;</a>
           <button class="icon-btn" id="menu-btn" style="display:none" title="More actions">&#8942;</button>
@@ -232,32 +251,31 @@ tr.ev-tool td { padding-top: 4px; padding-bottom: 4px; }
       <div class="hdr-row meta">
         <span class="trace-meta" id="trace-meta"></span>
         <span id="trace-links" class="trace-links" style="display:none"></span>
-        <a class="hdr-notes" id="trace-notes" style="display:none"></a>
       </div>
     </div>
     <div id="ledger-bar" style="display:none">
-      <span class="seg" id="kind-chips" role="group" aria-label="Show events of kind">
-        <button type="button" data-kind="">all</button>
-        <button type="button" data-kind="user">user</button>
-        <button type="button" data-kind="assistant">assistant</button>
-        <button type="button" data-kind="thinking">thinking</button>
-        <button type="button" data-kind="tools">tools</button>
-        <button type="button" data-kind="mlsweep" title="Tool calls that run the mlsweep CLI">mlsweep</button>
+      <span class="bar-filters">
+        <input id="in-filter" type="search" placeholder="Filter events…" aria-label="Filter events" style="display:none">
+        <span class="seg" id="kind-chips" role="group" aria-label="Show events of kind">
+          <button type="button" data-kind="" title="Show every event">All</button>
+          <button type="button" data-kind="user" title="Only your prompts">User</button>
+          <button type="button" data-kind="assistant" title="Only the agent's replies">Assistant</button>
+          <button type="button" data-kind="thinking" title="Only the agent's thinking">Thinking</button>
+          <button type="button" data-kind="tools" title="Only tool calls and their results">Tools</button>
+          <button type="button" data-kind="mlsweep" title="Tool calls that run the mlsweep CLI">mlsweep</button>
+        </span>
       </span>
-      <span class="bar-right">
-      <span class="jump-group" id="turn-nav" style="display:none">
-        <span class="jump-label">prompt</span>
-        <button class="icon-btn" id="turn-prev" title="Previous prompt (&#91;)">&#8249;</button>
-        <span class="turn-pos" id="turn-pos"></span>
-        <button class="icon-btn" id="turn-next" title="Next prompt (&#93;)">&#8250;</button>
-      </span>
-      <span class="jump-group" id="cmd-nav" style="display:none">
-        <span class="jump-label">mlsweep</span>
-        <button class="icon-btn" id="cmd-prev" title="Previous mlsweep command (M)">&#8249;</button>
-        <span class="turn-pos" id="cmd-pos"></span>
-        <button class="icon-btn" id="cmd-next" title="Next mlsweep command (m)">&#8250;</button>
-      </span>
-      <input id="in-filter" type="search" placeholder="Filter events…" style="display:none">
+      <span class="bar-nav">
+        <span class="stepper" id="turn-nav" style="display:none">
+          <button class="step-btn" id="turn-prev" title="Previous prompt (&#91;)" aria-label="Previous prompt">&#8249;</button>
+          <span class="step-text">Prompt <span class="turn-pos" id="turn-pos"></span></span>
+          <button class="step-btn" id="turn-next" title="Next prompt (&#93;)" aria-label="Next prompt">&#8250;</button>
+        </span>
+        <span class="stepper" id="cmd-nav" style="display:none">
+          <button class="step-btn" id="cmd-prev" title="Previous mlsweep command (M)" aria-label="Previous mlsweep command">&#8249;</button>
+          <span class="step-text">mlsweep <span class="turn-pos" id="cmd-pos"></span></span>
+          <button class="step-btn" id="cmd-next" title="Next mlsweep command (m)" aria-label="Next mlsweep command">&#8250;</button>
+        </span>
       </span>
     </div>
     <div id="ledger-wrap" tabindex="0" role="region" aria-label="Trace events">
@@ -274,6 +292,7 @@ tr.ev-tool td { padding-top: 4px; padding-bottom: 4px; }
       <span class="kind-tag" id="inspector-kind">event</span>
       <span class="trace-meta" id="inspector-where"></span>
       <button class="note-link-btn" id="inspector-link" title="Copy a markdown link to this event, for a note">Copy note link</button>
+      <button class="note-link-btn" id="inspector-embed" title="Copy a block that shows this event in a note; shift+click another row for a range">Copy as embed</button>
       <button class="icon-btn" id="inspector-copy" title="Copy this event's text"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="5.5" width="9" height="9" rx="1.5"/><path d="M10.5 3.5v-.6a1.4 1.4 0 0 0-1.4-1.4H3.4A1.4 1.4 0 0 0 2 2.9v5.7A1.4 1.4 0 0 0 3.4 10h.6"/></svg></button>
       <button class="icon-btn" id="inspector-close">&times;</button>
     </div>

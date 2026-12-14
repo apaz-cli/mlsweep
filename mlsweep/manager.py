@@ -72,6 +72,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
              f"(env: MLSWEEP_SCRATCH_DIR, default: {DEFAULT_SCRATCH_DIR})",
     )
     parser.add_argument(
+        "--push-max-file-gb",
+        type=float,
+        default=float(os.environ.get("MLSWEEP_PUSH_MAX_FILE_GB", "0") or 0),
+        help="Workers do not push output files larger than this; they stay in the worker's "
+             "scratch dir and the run's outputs are marked partial "
+             "(env: MLSWEEP_PUSH_MAX_FILE_GB, default: 0 = push everything)",
+    )
+    parser.add_argument(
         "--notes",
         default=os.environ.get("MLSWEEP_NOTES", ""),
         metavar="DIR",
@@ -284,6 +292,7 @@ async def _async_main(args: argparse.Namespace) -> None:
         if p == placement:
             state.placement = p
     state.paused = await get_setting(read_db, "paused") == "1"
+    state.auto_update = await get_setting(read_db, "auto_update") != "0"
     try:
         paused_workers = json.loads(await get_setting(read_db, "paused_workers") or "[]")
     except json.JSONDecodeError:
@@ -325,11 +334,17 @@ async def _async_main(args: argparse.Namespace) -> None:
     )
 
     state.output_dir = os.path.join(str(mlsweep_dir), "experiments")
-    state.artifact_base_url = f"http://{args.host}:{args.port}"
+    # Remote workers reach a "localhost" manager through an SSH -R tunnel, which
+    # listens on 127.0.0.1.  Named "localhost", a host without IPv6 tries ::1 as
+    # well and reports that failure (EAFNOSUPPORT) in place of the real one.
+    state.artifact_base_url = f"http://{'127.0.0.1' if args.host == 'localhost' else args.host}:{args.port}"
     state.token = token
     state.manager_port = args.port
     state.scratch_dir = args.scratch_dir
+    state.push_max_file_bytes = max(0, int(args.push_max_file_gb * 1e9))
     scheduler_task = asyncio.create_task(scheduler_loop(read_db, state), name="scheduler")
+    from mlsweep._manager_fleet import fleet_loop
+    fleet_task = asyncio.create_task(fleet_loop(read_db, state), name="fleet")
 
     notes_dir = None if args.no_notes else _resolve_notes_dir(args.notes, mlsweep_dir)
     setup_audit_log(mlsweep_dir)
@@ -392,7 +407,7 @@ async def _async_main(args: argparse.Namespace) -> None:
 
     # ── Cleanup ──────────────────────────────────────────────────────────
     print("Shutting down HTTP server...")
-    background = (scheduler_task, compactor_task, dashboard_task)
+    background = (scheduler_task, compactor_task, dashboard_task, fleet_task)
     for task in background:
         task.cancel()
     await asyncio.gather(*background, return_exceptions=True)
@@ -417,8 +432,6 @@ def main() -> None:
     from mlsweep._colors import set_color
     if args.color:
         set_color(True)
-    from mlsweep._manager_workers import _ensure_worker_wheels
-    _ensure_worker_wheels()
     asyncio.run(_async_main(args))
 
 

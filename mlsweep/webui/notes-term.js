@@ -108,7 +108,6 @@ function startTerm(t) {
   const enc = new TextEncoder();
   const send = data => { if (T.ws && T.ws.readyState === WebSocket.OPEN) T.ws.send(data); };
   x.onData(d => {
-    if (T.exited) { closeTab(t.id); return; }   // "press any key to close"
     send(enc.encode(d));
   });
   x.onBinary(d => send(Uint8Array.from(d, c => c.charCodeAt(0))));
@@ -161,7 +160,7 @@ function connectTerm(t) {
     let m; try { m = JSON.parse(ev.data); } catch { return; }
     if (m.type === "reset") T.x.reset();
     else if (m.type === "hello") T.offset = m.offset;
-    else if (m.type === "exit") termEnded(t, `exited with code ${m.code}`);
+    else if (m.type === "exit") termEnded(t, `exited with code ${m.code}`, m.code === 0);
   };
   ws.onclose = async () => {
     if (T.ws !== ws || T.closing || T.exited) return;
@@ -174,13 +173,14 @@ function connectTerm(t) {
   };
 }
 
-function termEnded(t, why) {
+// The shell is gone, so its tab closes.  A clean exit closes quietly; any
+// other end says why, since the tab vanishing would otherwise be a mystery.
+function termEnded(t, why, clean = false) {
   const T = t.term;
   if (T.exited) return;
   T.exited = true;
-  T.x.write(`\r\n\x1b[31m[terminal ${why}; press any key to close the tab]\x1b[0m\r\n`);
-  t.title = (t.baseTitle || "Terminal") + " (ended)";
-  renderTabs();
+  if (!clean) toast(`${t.baseTitle || "Terminal"} ${why}`, "err");
+  closeTab(t.id);
 }
 
 // When a terminal tab closes, so does its shell.

@@ -50,7 +50,8 @@ from mlsweep._manager_http import (
     untrusted_file_headers,
 )
 from mlsweep._manager_state import STREAM_OVERFLOW, ManagerState
-from mlsweep._manager_workers import _check_worker_entry, _worker_shell_cmd
+from mlsweep._manager_workers import _check_worker_entry
+from mlsweep._worker_bundle import remote_command
 from mlsweep._provenance import redact_argv
 from mlsweep._shared import (
     MsgCleanup,
@@ -263,9 +264,10 @@ def test_json_output_has_no_bare_nan():
 
 def test_the_worker_launch_script_survives_a_quote_in_a_path(tmp_path):
     marker = tmp_path / "pwned"
-    script = _worker_shell_cmd([f"/nope/x'; touch {marker}; echo '"], ["--port", "0"])
-    proc = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
-    assert proc.returncode == 1 and "not found" in proc.stderr
+    script = remote_command("1.0-x", ["--port", "0"], venv=f"/nope/x'; touch {marker}; echo '",
+                            root=str(tmp_path / "root"))
+    proc = subprocess.run(["/bin/sh", "-c", script], input=b"", capture_output=True, env={"PATH": "/nonexistent"})
+    assert proc.returncode == 1 and b"no Python 3.10 or newer" in proc.stderr
     assert not marker.exists()
 
 
@@ -539,34 +541,160 @@ def test_an_append_keeps_status_and_rules_and_adds_expected_runs():
     asyncio.run(run())
 
 
-def test_a_run_whose_outputs_cannot_be_copied_fails_after_retries(tmp_path):
+def test_outputs_that_never_arrive_are_reported_without_failing_the_run(tmp_path):
+    """A run's result does not wait on its outputs: if the worker cannot push them,
+    or goes away first, the run stays done and its outputs status says why."""
     from mlsweep import _manager_workers as mw
     from mlsweep._manager_db import get_job
     from mlsweep._manager_state import InFlightRun, WorkerConn
+    from mlsweep._shared import MsgOutputs
 
     async def run():
         db, state, task = await _db_writer_state(tmp_path)
-        state.sync_retry_delays = (0.0, 0.0)
         await create_experiment(db, experiment_id="e", name="e", campaign="c")
         await upsert_worker(db, worker_id="w0", host="localhost", remote_dir="/")
-        await insert_job(db, run_id="r", experiment_id="e", command=["x"])
-        job = await dispatch_job(db, "r", "e", "w0", [0])
-        scratch = tmp_path / "scratch"
-        (scratch / "e" / "r" / "artifacts").mkdir(parents=True)
-        (tmp_path / "out" / "e" / "r").mkdir(parents=True)
-        (tmp_path / "out" / "e" / "r" / "artifacts").write_text("in the way")  # every copy fails
-        wc = WorkerConn(worker_id="w0", host="localhost", port=0, scratch_dir=str(scratch))
+        for rid in ("r", "s"):
+            await insert_job(db, run_id=rid, experiment_id="e", command=["x"])
+        wc = WorkerConn(worker_id="w0", host="localhost", port=0, scratch_dir=str(tmp_path))
         state.workers["w0"] = wc
-        state.runs[("e", "r")] = InFlightRun.from_job(job, "w0", nodes={"w0": [0]})
-        await mw._handle_result(db, state, wc, MsgResult(run_id="r", experiment="e", attempt=job.attempt,
-                                                         success=True, elapsed=1.0, exit_code=0))
-        done = await get_job(db, "r", "e")
-        assert done.status == "failed" and "could not be copied" in done.reason
+        for rid in ("r", "s"):
+            job = await dispatch_job(db, rid, "e", "w0", [0])
+            state.runs[("e", rid)] = InFlightRun.from_job(job, "w0", nodes={"w0": [0]})
+            await mw._handle_result(db, state, wc, MsgResult(run_id=rid, experiment="e", attempt=job.attempt,
+                                                             success=True, elapsed=1.0, exit_code=0))
         acks = []
         while not wc.send_queue.empty():
             acks.append(decode(wc.send_queue.get_nowait()[4:]))
-        assert [(type(m), m.final) for m in acks] == [(MsgCleanup, False)]  # scratch kept
+        assert [(type(m), m.final) for m in acks] == [(MsgCleanup, False)] * 2  # scratch kept
+        await mw._handle_outputs(db, state, wc, MsgOutputs(run_id="r", experiment="e", attempt=1,
+                                                           reason="disk on fire"))
+        r = await get_job(db, "r", "e")
+        assert (r.status, r.outputs_status, r.outputs_reason) == ("done", "failed", "disk on fire")
+        await mw.declare_worker_dead(db, state, "w0", "unreachable")
+        s = await get_job(db, "s", "e")
+        assert s.status == "done" and s.outputs_status == "failed"
+        assert "w0 went away before it pushed the outputs" in s.outputs_reason
         task.cancel()
         await db.close()
     asyncio.run(run())
 
+
+
+# ── 2026-12-12: retries' artifacts, pruned runs ranked, the GPU pool ─────────
+
+
+def test_a_retry_starts_with_no_artifacts_from_the_last_attempt(tmp_path):
+    from mlsweep._manager_workers import _set_aside_old_artifacts
+
+    run_dir = tmp_path / "out" / "e" / "lr" / "0.1"
+    (run_dir / "artifacts").mkdir(parents=True)
+    (run_dir / "artifacts" / "ckpt_100.pt").write_text("old")
+    (run_dir / "node1" / "artifacts").mkdir(parents=True)
+    (run_dir / "training.log").write_text("log")
+
+    async def run():
+        state = ManagerState(output_dir=str(tmp_path / "out"))
+        _set_aside_old_artifacts(state, "e", "lr/0.1")
+        assert not (run_dir / "artifacts").exists() and not (run_dir / "node1" / "artifacts").exists()
+        deadline = time.time() + 10
+        while any(p.name.startswith(".artifacts-replaced-") for p in run_dir.rglob("*")):
+            assert time.time() < deadline, "the old artifacts were never deleted"
+            await asyncio.sleep(0.05)
+    asyncio.run(run())
+    assert (run_dir / "training.log").exists()  # only artifacts go
+
+
+def test_pruned_runs_are_ranked_and_labelled():
+    from mlsweep.run_sweep import rank_leaderboard
+    jobs = [{"run_id": "a", "status": "done"}, {"run_id": "b", "status": "pruned"},
+            {"run_id": "c", "status": "failed"}]
+    metrics = {"a": [{"step": 1, "loss": 0.5}], "b": [{"step": 1, "loss": 0.9}, {"step": 2, "loss": 0.3}]}
+    rows = rank_leaderboard(jobs, metrics, "loss", "minimize")
+    assert [(r["run_id"], r["status"], r["value"]) for r in rows] == [
+        ("b", "pruned", 0.3), ("a", "done", 0.5), ("c", "failed", None)]
+
+
+def test_the_pool_follows_each_hello_and_keeps_hand_removals(tmp_path):
+    from mlsweep import _manager_workers as mw
+    from mlsweep._manager_state import WorkerConn
+    from mlsweep._shared import PROTOCOL_VERSION, MsgWorkerHello
+
+    async def run():
+        db, state, task = await _db_writer_state(tmp_path)
+        await upsert_worker(db, worker_id="w", host="localhost", remote_dir="", status="offline")
+        wc = WorkerConn(worker_id="w", host="localhost", port=0)
+        wc.removed_gpus = {1}
+        state.workers["w"] = wc
+
+        async def hello(gpus):
+            await mw._handle_worker_hello(db, state, wc, wc.conn_gen, MsgWorkerHello(
+                gpus=gpus, topo={}, resuming=[], scratch_dir="/s", protocol=PROTOCOL_VERSION, code=""))
+
+        await hello([0, 1, 2])
+        assert wc.gpus == [0, 2]
+        await hello([0, 1])  # the worker came back without GPU 2
+        assert wc.gpus == [0]
+        row = await (await db.execute("SELECT reported_devices, devices FROM workers WHERE worker_id = 'w'")).fetchone()
+        assert json.loads(row[0]) == [0, 1] and row[1] is None  # offered, and no narrowing configured
+        task.cancel()
+        await db.close()
+    asyncio.run(run())
+
+
+def test_an_offline_worker_shows_its_last_pool():
+    from mlsweep._manager_db import WorkerRecord
+    from mlsweep._manager_http import _enrich_worker
+    record = WorkerRecord(worker_id="w", host="h", remote_dir="/", reported_devices="[0, 1, 2]",
+                          removed_devices="[1]", unhealthy_devices="[2]")
+    d = _enrich_worker(record, ManagerState())
+    assert (d["gpus"], d["removed_gpus"], d["unhealthy_gpus"]) == ([0], [1], [2])
+
+
+
+def test_an_old_database_pool_is_no_limit_on_which_gpus_can_come_back(tmp_path):
+    async def run():
+        db = await aiosqlite.connect(tmp_path / "old.db")
+        await db.execute("CREATE TABLE workers (worker_id TEXT PRIMARY KEY, host TEXT NOT NULL, "
+                         "remote_dir TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', last_seen REAL, "
+                         "scratch_dir TEXT, port INTEGER NOT NULL DEFAULT 7890, ssh_key TEXT, venv TEXT, "
+                         "devices TEXT, unhealthy_devices TEXT, last_error TEXT, tunnel INTEGER NOT NULL DEFAULT 0)")
+        await db.execute("INSERT INTO workers (worker_id, host, remote_dir, devices) VALUES ('w', 'h', '/', '[4, 5]')")
+        await db.commit()
+        await init_db(db)
+        row = await (await db.execute("SELECT devices, reported_devices, legacy_pool FROM workers")).fetchone()
+        # GPUs 0-3, taken out before (or narrowed away), are not hidden from the
+        # worker; the old pool decides what its next hello takes out of the pool.
+        assert tuple(row) == (None, "[4, 5]", "[4, 5]")
+        await db.close()
+    asyncio.run(run())
+
+
+def test_after_the_upgrade_gpus_outside_the_old_pool_start_out_of_it(tmp_path):
+    """The old pool may have been a narrowing to the GPUs that are this user's on
+    a shared machine.  The worker now offers every GPU, so those outside it are
+    taken out of the pool, where they can be added back by hand."""
+    from mlsweep import _manager_workers as mw
+    from mlsweep._manager_state import WorkerConn
+    from mlsweep._shared import PROTOCOL_VERSION, MsgWorkerHello
+
+    async def run():
+        db, state, task = await _db_writer_state(tmp_path)
+        await upsert_worker(db, worker_id="w", host="localhost", remote_dir="", status="offline")
+        wc = WorkerConn(worker_id="w", host="localhost", port=0, legacy_pool={4, 5})
+        state.workers["w"] = wc
+
+        async def hello(gpus):
+            await mw._handle_worker_hello(db, state, wc, wc.conn_gen, MsgWorkerHello(
+                gpus=gpus, topo={}, resuming=[], scratch_dir="/s", protocol=PROTOCOL_VERSION, code=""))
+
+        await hello(list(range(8)))
+        assert wc.gpus == [4, 5] and wc.removed_gpus == {0, 1, 2, 3, 6, 7} and wc.legacy_pool is None
+        await state.db_writer.drain(timeout=5)
+        row = await (await db.execute("SELECT removed_devices, legacy_pool FROM workers")).fetchone()
+        assert json.loads(row[0]) == [0, 1, 2, 3, 6, 7] and row[1] is None
+        wc.removed_gpus.discard(0)  # added back by hand: a later hello keeps it
+        await hello(list(range(8)))
+        assert wc.gpus == [0, 4, 5]
+        task.cancel()
+        await db.close()
+    asyncio.run(run())

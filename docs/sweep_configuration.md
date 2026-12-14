@@ -47,7 +47,7 @@ WORKERS = {"localhost": [0]}  # start runs only on these workers and GPUs
 GPU_TYPE = "5090"     # only on GPUs whose name contains this
 EXCLUSIVE = True      # each run gets its GPUs to itself
 
-def EXCLUDE(combo: dict) -> bool: ...
+def EXCLUDE(combo: dict) -> bool: ...  # or a list of partial combos
 ```
 
 A sweep file is ordinary Python, so it can import what your project uses. It loads in your project's interpreter, which is the active virtualenv, or else the nearest `.venv` at or above the sweep file. When neither exists, or it is the environment mlsweep is installed in, the file loads in mlsweep's own Python. The project's Python must be 3.10 or newer. Settings come back to mlsweep as plain values (numpy scalars and arrays become floats, ints and lists), so keep them to str, numbers, bool, None, lists, tuples and dicts.
@@ -102,6 +102,22 @@ COMMAND = "python train.py --config configs/base.yaml"
 ```
 
 Each run is launched as `COMMAND + per-variation flags + extra overrides`.
+
+`COMMAND = []` is allowed when the dims supply each run's whole command, for example arms
+that start from different scripts. Put the dim that holds the command first in `OPTIONS`
+and leave `EXTRA_FLAGS` empty, since flags go out in that order. Lint reports a run left
+with no command, or one whose command would start with a flag.
+
+```python
+COMMAND = []
+OPTIONS = {
+    ".arm": {
+        ".dense": {"flags": ["python", "train_dense.py"]},
+        ".moe":   {"flags": ["python", "train_moe.py", "--experts", "8"]},
+    },
+    ".lr": {"values": [1e-3, 3e-4], "flags": "--lr"},
+}
+```
 
 ### `OPTIONS` Dictionary
 
@@ -341,7 +357,7 @@ COMMAND = ["bash", "-c", """
 """, "--"]
 ```
 
-`NODES_PER_RUN > 1` requires at least `NODES_PER_RUN` connected workers. Logs and metrics are streamed from all nodes, but only artifacts from rank 0's scratch directory are rsynced to the output directory. If your training script writes artifacts on all ranks, use a shared filesystem or handle aggregation in the script itself.
+`NODES_PER_RUN > 1` requires at least `NODES_PER_RUN` connected workers. Logs and metrics are streamed from rank 0. Each node pushes its own outputs, into `node0/`, `node1/`, ... of the run's output directory.
 
 ### `SET_DIST_ENV`
 
@@ -423,6 +439,20 @@ def EXCLUDE(combo: dict) -> bool:
 
 Subdims are usually the best approach, but EXCLUDE is useful when you want to sweep over dims where some values don't make sense together.
 
+`EXCLUDE` can also be a list of partial combos. A combination is dropped when it has every
+key and value of one entry. Keys are dim names as they appear in the combo (`lr` for
+`.lr`), and a subdim's value is the branch name:
+
+```python
+EXCLUDE = [
+    {"weight_decay": 0.0, "wd_compensation": True},
+    {"lr": 1e-2, "optimizer": "sgd"},
+]
+```
+
+Lint warns about an entry that drops no run, which is usually a misspelled name or a value
+that isn't in the dim.
+
 Prefer subdims over `EXCLUDE` when an entire dimension only applies to certain values of another dimension. Subdims express this as tree structure rather than a filter on a flat product.
 
 ## Monotonic Skipping (Skip on Failure)
@@ -486,8 +516,8 @@ the dashboard shows when you hover over its status.
 
 To stop a run, the worker sends it SIGTERM, and SIGKILL 30 seconds later if it is
 still going. A script that saves a checkpoint on SIGTERM keeps it: the run's
-artifacts, log and metrics are synced to the manager as for a run that exited by
-itself, and then its job is marked.
+artifacts, log and metrics reach the manager as for a run that exited by itself,
+and its job is marked.
 
 `mlsweep controls EXP` shows them, and changes them while the sweep runs:
 
@@ -1013,10 +1043,14 @@ Errors:
 - an unknown key in `OPTIMIZE` or `PRUNE`, with the likely one
 - `OPTIMIZE` with a `budget` but no `method="bayes"`, which would run as a grid
 - a dim whose `values` repeat, run names that collide, or no runs at all
+- with `COMMAND = []`, a run with no command or one whose command starts with a flag
 
 Warnings:
 
-- a flag passed twice in one run, by two dims or by a dim and `EXTRA_FLAGS`
+- a flag passed twice in one run, by two dims or by a dim and `EXTRA_FLAGS`. The warning
+  gives the values in order, so you can confirm that an arm overriding the base ends up
+  with its own value (scripts usually keep the last)
+- an `EXCLUDE` entry that matches no run
 - `flags` given for values that are not in the dim's `values`
 - `METRIC` without `GOAL`, or `GOAL` without `METRIC`
 - a grid of more than 2000 runs
@@ -1124,9 +1158,9 @@ Monitor / Control / Campaigns / Docs). Individual binaries remain as aliases.
 | `status` (`doctor`) | Diagnose manager / token / GPUs / results / disk. |
 | `ls [exp_id]` | List experiments, or the runs within one experiment. |
 | `logs <exp_id> <run_id>` | Print (and optionally follow) a run's training log. `logs <run_id> --experiment <exp_id>` also works. |
-| `metrics` | Print runs' logged metrics as tables, fetched on demand. `--keys REGEX` selects keys; `--pivot` turns keys into rows using the regex's capture group (e.g. `val/nll@r(\d+)` becomes value vs. r, one column per run); `--step`, `--tail` (table view only), `--json`, `--csv`. `--json` always has the shape `{"experiment_id", "runs": [{"run_id", "dims", ...}]}`, where each run carries `rows` (every step), `last` (with `--last`) or `pivot` (with `--pivot`). |
+| `metrics` | Print runs' logged metrics as tables, fetched on demand. `--keys REGEX` selects keys; `--pivot` turns keys into rows using the regex's capture group (e.g. `val/nll@r(\d+)` becomes value vs. r, one column per run); `--step`, `--tail` (table view only), `--json`, `--csv`. `--json` always has the shape `{"experiment_id", "runs": [{"run_id", "dims", ...}]}`, where each run carries `rows` (every step), `last` (with `--last`) or `pivot` (with `--pivot`). When no metric matches, it exits 1 with the reason on stderr, and `--json` gives the same shape with no runs. |
 | `cancel <exp_id>` | Cancel runs (`--active` for every unfinished one, `--running` (dispatched ones too) / `--pending` / run IDs / `--all`). |
-| `retry <exp_id>` | Re-queue finished runs (`--failed` / `--cancelled` / run IDs) with the code submitted with the experiment. Each gets a fresh `--max-retries` budget. |
+| `retry <exp_id>` | Re-queue finished runs (`--failed` / `--cancelled` / run IDs) with the code submitted with the experiment. Each gets a fresh `--max-retries` budget. Without a selector it changes nothing and prints how many runs each one would take. |
 | `resume <exp_id>` | Re-queue failed and cancelled runs, with the same code. A Bayesian sweep instead goes back to running, and the manager chooses new trials. It does not undo `pause`. |
 | `controls <exp_id>` | Show or change an experiment's [run controls](#run-controls) (`--max-runtime`, `--prune`, `--metric-check`, `--json`). |
 | `optimize <exp_id>` | Show or adjust a Bayesian sweep (`--budget N`, `--budget +N`, `--finish`, `--max-concurrent K`, `--max-failures N`, `--json`). See [Controlling a Bayesian sweep](#controlling-a-bayesian-sweep). |
@@ -1270,7 +1304,7 @@ Then submit sweeps normally:
 mlsweep_run sweeps/beta.py --manager http://localhost:7891
 ```
 
-The manager bootstraps mlsweep on remote machines automatically over SSH — no manual install required. It builds wheels from the local source at startup, SCPs them to each remote, and installs them into `/tmp/mlsweep_venv/`.
+The manager starts mlsweep on remote machines over SSH, with nothing to install there. A machine needs Python 3.10 or newer. The manager sends its worker code, a zip of mlsweep's Python files, and the machine runs it with `python3`.
 
 The workers file is TOML with one `[[workers]]` entry per machine. `remote_dir` is the repo root on that machine — the directory training commands run from.
 
@@ -1304,15 +1338,15 @@ venv = "/home/user/myproject/.venv"
 | `devices` | list of ints | Specific GPU device IDs to use (worker CLI: `-g`). Default: all visible. |
 | `ssh_key` | string | Path to SSH identity file (passed as `-i`) |
 | `pass` | string | SSH password. Requires `sshpass` to be installed. Falls back to `MLSWEEP_SSH_PASS` env var if omitted. |
-| `venv` | string | Existing venv to prefer over the auto-bootstrapped one. Accepts a project root (tries `venv/`, `.venv/`), a venv root, a `bin/` dir, an `activate` script, or a python binary. If omitted, the manager bootstraps mlsweep automatically. |
+| `venv` | string | The Python that runs the worker, tried before the machine's `python3`. Accepts a project root (tries `venv/`, `.venv/`), a venv root, a `bin/` dir, an `activate` script, or a python binary. It needs Python 3.10 or newer, and no mlsweep. |
 | `port` | int | TCP port the worker listens on (default: 7890; `0` = ephemeral). |
 | `scratch_dir` | string | Where the worker keeps each run's working files while it runs (default: the manager's `--scratch-dir`, `/tmp/mlsweep`). A second worker given a directory that a live worker already uses takes a `.worker-<port>` subdirectory of it. |
 
-The manager places jobs in one of two ways, chosen with the Placement toggle on the web UI's System page (or `PATCH /api/scheduler` with `{"placement": "spread"}`) and saved across manager restarts. Pack is the default. It puts each job on the busiest GPU and worker that still have room under `jobs`. With `jobs = 2`, GPU 0 takes two jobs before GPU 1 gets one, which keeps idle GPUs and whole machines free for multi-GPU and multi-node jobs.
+The manager places jobs in one of two ways, chosen with the Placement toggle on the web UI's System page (or `PATCH /api/scheduler` with `{"placement": "spread"}`) and saved across manager restarts. Pack is the default. It puts each job on an idle GPU of the busiest worker, so one machine fills up before the next is used, which keeps whole machines free for multi-GPU and multi-node jobs. A GPU gets a second job (with `jobs = 2` or more) only once no worker has an idle GPU left.
 
 Spread puts each job on the least busy GPU, so every GPU gets one job before any gets a second, and work is shared evenly across workers. The cost is that a later job needing a whole machine may have to wait for one to drain.
 
-The manager starts a worker process on each machine via SSH (`python -m mlsweep.worker`). The worker ignores SIGHUP so SSH disconnects do not kill it. If the manager exits cleanly it sends a shutdown signal; if the manager crashes, the worker keeps any in-flight runs running to completion and then exits. Run logs and metrics are streamed back to the manager over a persistent TCP connection and written to disk immediately. Artifacts are rsynced at the end of each run.
+The manager starts a worker process on each machine via SSH (`python -m mlsweep.worker`). The worker ignores SIGHUP so SSH disconnects do not kill it. If the manager exits cleanly it sends a shutdown signal; if the manager crashes, the worker keeps any in-flight runs running to completion and then exits. Run logs and metrics are streamed back to the manager over a persistent TCP connection and written to disk immediately. Each run's outputs are pushed to the manager over HTTP when it ends and on `logger.sync()` (see "Run outputs" in `mlsweep docs mlsweep`).
 
 ### Run environment
 
@@ -1328,7 +1362,7 @@ Each run gets an environment from the first of:
 
 When the dependencies are a plain list (static `[project].dependencies`, or a `requirements.txt` without `-e`, `-r` or local paths), the env holds only those dependencies and is cached per machine at `~/.cache/mlsweep/envs/<hash>/` (or `$MLSWEEP_ENV_CACHE`), keyed on the list, the Python version and the platform. The first run on a machine builds it; concurrent runs wait for that one build, and later runs reuse it until the dependencies change. Your project's own code always comes from the uploaded workspace, which is on `PYTHONPATH`. Anything else (`setup.py`, dynamic dependencies) is `pip install`ed per run into the run's scratch directory, and deleted when the run ends. A cached env that no run has used for 30 days is deleted (`MLSWEEP_ENV_CACHE_TTL` on the worker, in seconds).
 
-The build output goes to the run's `training.log`. The env uses the worker's Python (`/tmp/mlsweep_venv`'s interpreter on bootstrapped workers). To turn this off, set `MLSWEEP_AUTO_ENV=0` in the worker's environment; it is also off when the worker itself was started inside another venv or conda env, whose interpreter runs then inherit.
+The build output goes to the run's `training.log`. The env uses the worker's Python (the machine's `python3`, or the `venv` setting's, on workers the manager starts over SSH). To turn this off, set `MLSWEEP_AUTO_ENV=0` in the worker's environment; it is also off when the worker itself was started inside another venv or conda env, whose interpreter runs then inherit.
 
 ## Metrics API
 
@@ -1365,7 +1399,7 @@ The worker inherits the shell environment and adds the following variables befor
 
 | Variable | Always set? | Value |
 |----------|-------------|-------|
-| `MLSWEEP_RUN_DIR` | yes | Path to `artifacts/` inside the run's scratch directory. Write checkpoints here; they are rsynced to the output dir at the end of the run. |
+| `MLSWEEP_RUN_DIR` | yes | Path to `artifacts/` inside the run's scratch directory. Write checkpoints here; the worker pushes them to the output dir when the run ends and on `logger.sync()`. |
 | `MLSWEEP_RUN_NAME` | yes | The run's unique name (e.g. `my_sweep_lr1e-3_bs32`). |
 | `EXP_EXPERIMENT` | yes | The experiment name. |
 | `EXP_TAGS` | when non-empty | Comma-separated `key=value` pairs for this run's combo (e.g. `lr=0.001,bs=32`). |

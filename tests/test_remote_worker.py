@@ -223,8 +223,8 @@ def test_reconnect_known_workers_schedules_remote_only():
 
     Localhost is skipped (connect_workers already handles it), and so are
     workers whose host is covered by a worker launched this session, plus any
-    later DB worker sharing an already-scheduled host.  A worker disconnected
-    on purpose stays down.
+    later DB worker sharing an already-scheduled host; those are marked
+    disconnected.  A worker disconnected on purpose stays down.
     """
     import mlsweep._manager_workers as mw
 
@@ -243,7 +243,7 @@ def test_reconnect_known_workers_schedules_remote_only():
             "worker_id TEXT PRIMARY KEY, host TEXT NOT NULL, remote_dir TEXT NOT NULL, "
             "status TEXT NOT NULL DEFAULT 'offline', last_seen REAL, scratch_dir TEXT, "
             "port INTEGER NOT NULL DEFAULT 7890, ssh_key TEXT, venv TEXT, devices TEXT, "
-            "unhealthy_devices TEXT, "
+            "unhealthy_devices TEXT, reported_devices TEXT, removed_devices TEXT, "
             "last_error TEXT, tunnel INTEGER NOT NULL DEFAULT 0)"
         )
         await db.commit()
@@ -288,8 +288,12 @@ def test_reconnect_known_workers_schedules_remote_only():
 
         assert scheduled == 1, f"expected 1 scheduled, got {scheduled}"
         assert recorded == ["aaron@95.133.252.99:dynamic"], recorded
-        assert state.db_writer.updates == [
-            ("aaron@95.133.252.99:dynamic", "reconnecting", None)
+        # The other rows of covered hosts are left over from earlier sessions: they
+        # are disconnected, so the System page does not show them as failures.
+        assert sorted(state.db_writer.updates) == [
+            ("aaron@95.133.252.99:dynamic", "reconnecting", None),
+            ("aaron@95.133.252.99:other", "disconnected", None),
+            ("covered@example.com:dynamic", "disconnected", None),
         ], state.db_writer.updates
 
         await db.close()
@@ -329,19 +333,7 @@ def test_relay_copies_every_line_including_overlong_ones(capsys):
 def test_remote_workers_are_given_their_scratch_dir(tmp_path):
     """The scratch dir reaches a remote worker's command line, as it does a
     local worker's; remote workers used to keep the default regardless."""
-    import importlib.metadata
-    from types import SimpleNamespace
-
     from mlsweep import _manager_workers as mw
-    from mlsweep._shared import code_fingerprint
-
-    # A current wheel, and a remote venv that already runs it, so the bootstrap
-    # is only its version check.
-    version = importlib.metadata.version("mlsweep")
-    stamp = f"{version} {code_fingerprint()}"
-    wheels = mw.WheelCache(tmp_path)
-    (tmp_path / f"mlsweep-{version}-py3-none-any.whl").write_bytes(b"wheel")
-    (tmp_path / ".complete").write_text(stamp)
 
     launched: list[tuple[str, ...]] = []
 
@@ -349,21 +341,13 @@ def test_remote_workers_are_given_their_scratch_dir(tmp_path):
         pass
 
     async def spawn(*cmd, **kwargs):
-        if "--version" in cmd[-1]:  # the bootstrap's check
-            proc = SimpleNamespace(returncode=0)
-
-            async def communicate():
-                return f"mlsweep_worker {stamp}".encode(), b""
-            proc.communicate = communicate
-            return proc
         launched.append(cmd)
         raise Launched
 
     try:
         asyncio.run(mw.launch_worker("user@gpu.invalid", "/proj", "tok", scratch_dir="/big/scratch",
-                                     wheels=wheels, spawn=spawn))
+                                     spawn=spawn))
     except Launched:
         pass
     [cmd] = launched
     assert cmd[cmd.index("user@gpu.invalid") + 1].count("--scratch-dir /big/scratch") == 1
-

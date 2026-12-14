@@ -111,9 +111,13 @@ saves now, and hover the bottom one for the clone URL and current commit.
 - A lock marks folders of originals. A dot marks a file another machine changed in
   the last 15 minutes.
 
-What opens how: markdown in Live, with Live, Source and Split in the toolbar; text
-and code in an editor with line numbers (no mode switch); images and PDFs in place;
-anything else, or a file over 8 MB, as a download card.
+What opens how: markdown in Live, with Live, Source and Split in the toolbar. CSV and
+TSV files open as a table, with Table, Source and Split; click a column heading to sort
+by it. Other text and code open in an editor with line numbers (no mode switch). A file
+whose name the dashboard doesn't know, such as a `.out` log, opens as text if its
+contents are text. Images, PDFs, video and audio show in place. Model and array files
+(safetensors, PyTorch, pickle, NumPy, GGUF, ONNX) show their tensors, as on the
+Artifacts page. Anything else, or a file over 8 MB, gets a download card.
 
 ### Tabs and the toolbar
 
@@ -182,8 +186,8 @@ themselves, `[[` or Ctrl+Space completes links, experiment IDs complete after `m
 the `experiment:`, `from:` and `to:` lines of data blocks, Ctrl+B and Ctrl+I format. `E` switches
 Live and Source; Esc returns to Live (in a text file, it just leaves the editor). `S`
 shows source beside a rendered preview that follows as you type and scroll; click an
-image there to enlarge it. These views are for notes; other text and code files always
-use this editor.
+image there to enlarge it. These views are for notes and tables; other text and code
+files always use this editor.
 
 ### Terminals
 
@@ -273,10 +277,11 @@ Saving is automatic about a second after you stop typing (Ctrl+S to do it now), 
 every save is checked against the version you opened. A few seconds later it becomes
 a commit, named after the manager repo's git identity.
 
-If a push changes the open file: with no unsaved edits it simply updates, and an
-open block in Live stays open when the change is elsewhere in the note. With unsaved
-edits, nothing is overwritten and a banner offers Compare (a line diff, with Keep
-both), Keep mine and Take theirs. If the file was deleted elsewhere, you can
+When a push changes the open file and you have no unsaved edits, the tab simply
+updates. A block open in Live stays open when the change is elsewhere in the note. If
+the change rewrote that block, it closes and the new text stands. With unsaved edits,
+nothing is overwritten and a banner offers Compare (a line diff, with Keep both), Keep
+mine and Take theirs. If the file was deleted elsewhere, you can
 save your copy.
 
 ### Right panel
@@ -354,9 +359,9 @@ The browser keeps Ctrl+W for itself, so that key closes the browser tab and can'
 
 ### Safety
 
-Rendered markdown is sanitized. HTML files are served as text, SVGs sandboxed, and
-anything else not an image or PDF as a download, so a file in the notes can't run script
-in the dashboard. Paths can't leave the folder or reach `.git`, and symlinks leading
+Rendered markdown is sanitized. HTML files are served as text, SVGs sandboxed, video
+and audio with a policy that allows no script, and anything else not an image or PDF as
+a download, so a file in the notes can't run script in the dashboard. Paths can't leave the folder or reach `.git`, and symlinks leading
 out are not followed. Charts and tables are drawn from the manager's read-only
 metrics; a note can choose what to plot but cannot make the page run code or
 change a run.
@@ -401,8 +406,11 @@ lint reports it. A link to a missing note is dashed, and clicking it creates the
 | `![[plot.png\|300]]`, `![[plot.png\|300x200]]` | with a width, or width and height in pixels |
 | `![alt](plots/a.png)` | ordinary markdown image; remote URLs load too |
 | `![[paper.pdf]]` | PDF viewer in the page |
+| `![[rollout.mp4]]` | video player; MP4, WebM, OGV or MOV |
+| `![[sample.wav]]` | audio player; WAV, MP3, FLAC, OGG, Opus, M4A or AAC |
+| `![[results.csv]]` | the first 50 rows as a sortable table, CSV or TSV |
 | `![[Note]]`, `![[Note#Heading]]` | another note or one section, two levels deep at most |
-| `![[data.csv]]` | any other file, as a link |
+| `![[run.zip]]` | any other file, as a link |
 
 ### Charts
 
@@ -539,6 +547,7 @@ thinking, tools) shows only that kind, as in
 `[the second sweep](mlsweep:trace/9f6c0e22#E412)`. The Traces tab's **Copy note
 link** writes the event form for you. Lint reports a trace link that does not
 resolve, or names an event the trace lacks, like every other `mlsweep:` link.
+To show the events themselves in the note, use a [trace block](#trace-blocks).
 See [traces.md](traces.md).
 
 ### Code and diff blocks
@@ -571,6 +580,37 @@ path: yoco/
 `path` narrows it to one folder or file, and `context` sets the unchanged lines shown
 around each change (3 by default). Both blocks take `caption` and `title` like a chart,
 and the header's ↗ opens the code page.
+
+### Trace blocks
+
+A `mlsweep-trace` block shows part of a session trace in the note, one event or a range:
+
+````
+```mlsweep-trace
+trace: 9f6c0e22
+events: E410-E415
+kind: user, assistant
+caption: Where the warmup idea came from.
+```
+````
+
+`trace` takes the trace's id or a unique prefix of it. It also accepts a link copied
+from the Traces tab, and then the link's `#E412` and `?kind=` count too. `events` is
+one event (`E412`) or a range (`E410-E415`). A block shows at most 200 events.
+`kind` keeps only the kinds you list, with the names of the Traces tab's kind
+buttons: user, assistant, thinking, tools, mlsweep. The block also takes `caption` and
+`title`.
+
+The rows look like the Traces tab's. A tool call shows how it ended, even when its
+result comes after the range. Long text is cut to a few lines with Show all. Each
+event's number opens the trace at that event, and the header's ↗ opens it at the
+first one.
+
+The block reads the trace from the manager each time the note is shown. Nothing from
+the trace is copied into the note, so Obsidian or a plain clone shows only the block's
+source. In the Traces tab, select an event and use Copy as embed, or shift+click
+a second row to copy the range between them. A row's right-click menu has the same
+item. Lint reports a block whose trace or events the manager does not have.
 
 ### Footnotes
 

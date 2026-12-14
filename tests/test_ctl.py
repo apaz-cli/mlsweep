@@ -411,6 +411,24 @@ def test_retry_failed_jobs(manager_server, capsys):
     assert all(j["status"] == "pending" and j["retry_count"] == 0 for j in jobs)
 
 
+def test_retry_without_a_selector_says_what_each_would_pick(manager_server, capsys):
+    server, url = manager_server
+    _mk_exp(url, "e")
+    _mk_job(url, "e", "r1")
+    _mk_job(url, "e", "r2")
+    _set_status(url, "e", "r1", "failed", exit_code=1)
+    capsys.readouterr()
+
+    with pytest.raises(SystemExit) as exc:
+        ctl.retry_cmd(_base(url, server) + ["e"])
+    assert exc.value.code == 2
+    out = capsys.readouterr().out
+    assert "--failed (1)" in out and "--cancelled (0)" in out
+    assert "No matching runs" not in out
+    jobs = _api_get(url, _TOKEN, "/api/experiments/e/jobs")
+    assert {j["run_id"]: j["status"] for j in jobs}["r1"] == "failed"
+
+
 def test_retry_is_not_capped_by_max_retries(manager_server, capsys):
     server, url = manager_server
     _mk_exp(url, "e")

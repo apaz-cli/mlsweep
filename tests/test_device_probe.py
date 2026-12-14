@@ -113,8 +113,8 @@ def test_placement_skips_unhealthy_and_pending_but_keeps_them_in_pool():
                     unhealthy_gpus=[1], pending_gpus=[2])
     assert wc.usable_gpus == [0, 3]
     occ = {g: 0 for g in wc.gpus}
-    assert _find_gpu_group(wc, 2, {}, occupancy=occ, spread=True) == [0, 3]
-    assert _find_gpu_group(wc, 3, {}, occupancy=occ, spread=True) is None
+    assert _find_gpu_group(wc, 2, {}, occupancy=occ) == [0, 3]
+    assert _find_gpu_group(wc, 3, {}, occupancy=occ) is None
 
 
 def test_gpu_health_message_returns_recovered_gpu():
@@ -180,7 +180,7 @@ def test_enrich_worker_live_lists_only_usable_pool_gpus():
 def test_enrich_worker_offline_parses_db_health():
     state = ManagerState()
     rec = WorkerRecord(worker_id="w2", host="h", remote_dir="/",
-                       devices="[0, 1]", unhealthy_devices="[2, 3]")
+                       reported_devices="[0, 1]", unhealthy_devices="[2, 3]")
     d = _enrich_worker(rec, state)
     assert d["gpus"] == [0, 1]
     assert d["unhealthy_gpus"] == [2, 3]

@@ -11,11 +11,15 @@
 // Code: [text](mlsweep:code/EXP/path#L40-60) links to a file as an experiment
 // ran it, on the code page.  ```mlsweep-code shows those lines in the note and
 // ```mlsweep-diff what changed between two experiments' code.
+//
+// Traces: ```mlsweep-trace shows one event or a range of a session trace,
+// drawn live from the manager like the Traces tab's rows.
 "use strict";
 
 // Fence language -> block kind the manager evaluates.
 const NB_BLOCK_KINDS = {
   "mlsweep-chart": "chart", "mlsweep-table": "table", "mlsweep-code": "code", "mlsweep-diff": "diff",
+  "mlsweep-trace": "trace",
 };
 
 // The code page for a code reference (code/EXP[/path][#Lstart-end]).
@@ -81,6 +85,10 @@ function nbFigureMeta(raw) {
 // final title (which also covers runs picked by `experiments`).
 function nbInitialTitle(raw, kind) {
   if (kind === "code") return nbSpecField(raw, "title") || nbSpecField(raw, "path") || "Code";
+  if (kind === "trace") {
+    const ev = nbSpecField(raw, "events") || nbSpecField(raw, "event");
+    return nbSpecField(raw, "title") || ("Trace" + (ev ? " · " + ev : ""));
+  }
   if (kind === "diff") {
     const a = nbSpecField(raw, "from"), b = nbSpecField(raw, "to");
     return nbSpecField(raw, "title") || (a && b ? `${a} → ${b}` : "Diff");
@@ -475,9 +483,65 @@ function nbDiffBox(data) {
   return box;
 }
 
+// ── trace blocks ─────────────────────────────────────────────────────────────
+
+const NB_TRACE_CLAMP = 12;   // lines of an event's text before "show all"
+
+// The events as the Traces tab lists them: time, a kind tag, the text.  A
+// tool call says how it ended; an event's number opens the trace there.
+function nbTraceBox(data) {
+  const box = el("div", "nb-tracebox");
+  if (!data.rows.length) {
+    box.append(el("div", "nb-empty", "No events to show."));
+    return box;
+  }
+  for (const r of data.rows) {
+    const row = el("div", "nb-tev nb-tev-" + r.kind);
+    const head = el("div", "nb-tev-head");
+    const seq = el("a", "nb-tev-seq", "E" + r.seq);
+    seq.href = traceHref(`trace/${data.session_id}#E${r.seq}`, data.session_id);
+    seq.title = "Open the trace at this event";
+    const tag = el("span", "nb-tev-tag nb-tag-" + (r.mlsweep ? "mlsweep" : r.kind), r.label);
+    head.append(seq, tag);
+    if (r.ts) {
+      const t = el("span", "nb-tev-time", new Date(r.ts * 1000).toLocaleTimeString());
+      t.title = new Date(r.ts * 1000).toLocaleString();
+      head.append(t);
+    }
+    if ("ok" in r) {
+      const st = el("span", "nb-tev-status " + (r.ok ? "ok" : "err"),
+        (r.ok ? "✓" : "✗") + (r.duration_ms != null ? " " + fmtMs(r.duration_ms) : ""));
+      st.title = r.ok ? "Succeeded" : "Failed";
+      head.append(st);
+    }
+    row.append(head);
+    if (r.kind !== "tool_result" && r.text) {
+      const text = el("div", "nb-tev-text" + (r.kind === "tool" ? " mono" : ""));
+      text.textContent = r.text + (r.truncated ? `\n… (${r.truncated.toLocaleString()} characters; the trace has all of it)` : "");
+      row.append(text);
+      if (r.text.split("\n").length > NB_TRACE_CLAMP || r.text.length > 1200) {
+        text.classList.add("clamped");
+        const more = el("button", "nb-tev-more", "Show all");
+        more.onclick = e => {
+          e.stopPropagation();
+          const open = text.classList.toggle("clamped");
+          more.textContent = open ? "Show all" : "Show less";
+        };
+        row.append(more);
+      }
+    }
+    box.append(row);
+  }
+  if (data.hidden) {
+    box.append(el("div", "nb-diff-note",
+      `${data.hidden} other event${data.hidden === 1 ? "" : "s"} in this range not shown (kind: ${data.spec.kinds.join(", ")})`));
+  }
+  return box;
+}
+
 function nbRenderBody(kind, data) {
   const body = kind === "chart" ? nbChartBox(data) : kind === "table" ? nbTableBox(data)
-    : kind === "code" ? nbCodeBox(data) : nbDiffBox(data);
+    : kind === "code" ? nbCodeBox(data) : kind === "trace" ? nbTraceBox(data) : nbDiffBox(data);
   if (data.warnings && data.warnings.length) {
     const holder = el("div");
     holder.append(body);
@@ -516,7 +580,7 @@ function nbBlock(pre, kind, raw, figState) {
   const body = el("div", "nb-body");
   body.append(el("div", "nb-loading", "Loading…"));
   const refresh = el("button", "nb-refresh", "↻");
-  refresh.title = "Fetch the latest numbers";
+  refresh.title = kind === "trace" ? "Fetch the events again" : "Fetch the latest numbers";
   refresh.onclick = e => { e.stopPropagation(); load(true); };
   head.append(refresh);
   if (kind === "chart") {
@@ -533,9 +597,9 @@ function nbBlock(pre, kind, raw, figState) {
       }
     };
     head.append(png);
-  } else if (kind === "code" || kind === "diff") {
+  } else if (kind === "code" || kind === "diff" || kind === "trace") {
     const open = el("a", "nb-refresh nb-open", "↗");
-    open.title = "Open on the code page";
+    open.title = kind === "trace" ? "Open the trace at these events" : "Open on the code page";
     open.addEventListener("click", e => e.stopPropagation());
     head.append(open);
   } else {
@@ -582,7 +646,8 @@ function nbBlock(pre, kind, raw, figState) {
         || (kind === "chart" ? spec.metric || "Chart" : "Table");
       title.title = title.textContent;
       const open = head.querySelector(".nb-open");
-      if (open) {
+      if (open && kind === "trace") open.href = traceHref(data.ref, data.session_id);
+      else if (open) {
         open.href = kind === "code" ? codeHref(data.ref)
           : codeHref(`code/${data.to.experiment || data.to.snapshot}${data.path ? "/" + data.path : ""}`);
       }

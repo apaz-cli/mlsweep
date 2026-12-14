@@ -17,8 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import fcntl
-import importlib.metadata
 import json
 import os
 import re
@@ -26,24 +24,23 @@ import shlex
 import shutil
 import signal
 import socket
-import subprocess
 import sys
-import tempfile
 import time
 import traceback
+import uuid
 from pathlib import Path
-from typing import Any, Callable, Coroutine, Iterator, Sequence
+from typing import Any, AsyncIterator, Callable, Coroutine, Sequence
 
 import aiosqlite
 
 from mlsweep._manager_controls import PruneTracker, missing_metric_reason
 from mlsweep._manager_optimizer import advance_optimizers_locked, give_up_locked
 from mlsweep._manager_db import RunEvent, list_due_moves
+from mlsweep import _worker_bundle
 from mlsweep._shared import _resolve_safe_subpath, validate_run_id
 from mlsweep._manager_db import (
     MISSING_METRIC_REASON,
     FINISHED_JOB_STATUSES,
-    JobNodeRecord,
     JobRecord,
     JobStatus,
     SchedulableJob,
@@ -60,7 +57,8 @@ from mlsweep._manager_db import (
     list_active_jobs,
     list_controlled_experiments,
     list_job_nodes,
-    list_schedulable_jobs,
+    experiment_controls,
+    schedulable_page,
     list_workers,
     missing_metric_counts,
     multinode_progress,
@@ -71,7 +69,6 @@ from mlsweep._sweep import format_duration, metric_value, run_on_gpus
 from mlsweep._manager_state import (
     PIN_TTL_SECONDS, InFlightRun, ManagerState, Pin, Placement, RunKey, WorkerConn,
 )
-from mlsweep._parsync import parsync_bin
 from mlsweep._snapshot import is_snapshot_id
 from mlsweep._shared import (
     DEFAULT_SCRATCH_DIR,
@@ -82,6 +79,7 @@ from mlsweep._shared import (
     MsgHello,
     MsgLog,
     MsgMetric,
+    MsgMetrics,
     MsgPing,
     MsgPong,
     MsgReplay,
@@ -90,7 +88,9 @@ from mlsweep._shared import (
     MsgShutdown,
     MsgStarted,
     MsgHeartbeat,
-    MsgSyncReq,
+    MsgOutputs,
+    MsgSwitchAck,
+    MsgUpgradeStatus,
     MsgWorkerHello,
     PROTOCOL_VERSION,
     _GREEN,
@@ -105,7 +105,8 @@ from mlsweep._shared import (
     encode,
     from_obj,
     dist_master_port,
-    line_chunks,
+    opt_float,
+    opt_int,
     same_attempt,
 )
 from mlsweep._topology import _parse_topo_wire, closest_gpu_group
@@ -116,6 +117,10 @@ _HEARTBEAT_INTERVAL = 10.0
 # connection silent for this long is dead even if TCP has not noticed.
 _READ_TIMEOUT = 45.0
 _MAX_RECONNECT_ATTEMPTS = 10
+# Longest a connection's read loop runs before letting other tasks have the loop.
+_READ_SLICE = 0.02
+# How long after a switch began reconnects are retried quickly, uncounted.
+_SWITCH_RECONNECT_WINDOW = 60.0
 _SCHEDULE_INTERVAL = 5.0
 
 
@@ -199,283 +204,8 @@ def _parse_workers_file(
 # ===============================================================================
 
 
-def _worker_candidates(venv: str | None) -> list[str]:
-    """Return candidate ``mlsweep_worker`` binary paths, given a venv specifier.
-
-    The bootstrapped ``/tmp/mlsweep_venv/bin/mlsweep_worker`` is always
-    the highest-priority candidate.  After that the configured *venv* is
-    tried, and finally ``mlsweep_worker`` on PATH.
-    """
-    candidates: list[str] = ["/tmp/mlsweep_venv/bin/mlsweep_worker"]
-    if venv:
-        p = venv.rstrip("/")
-        bn = os.path.basename(p)
-        if bn == "mlsweep_worker":
-            candidates.append(p)
-        elif bn in ("python", "python3", "activate"):
-            candidates.append(os.path.join(os.path.dirname(p), "mlsweep_worker"))
-        elif bn == "bin":
-            candidates.append(os.path.join(p, "mlsweep_worker"))
-        else:
-            candidates += [
-                os.path.join(p, "bin", "mlsweep_worker"),
-                os.path.join(p, ".venv", "bin", "mlsweep_worker"),
-                os.path.join(p, "venv", "bin", "mlsweep_worker"),
-            ]
-    candidates.append("mlsweep_worker")
-    return candidates
-
-
-def _worker_shell_cmd(candidates: list[str], worker_args: list[str]) -> str:
-    """Return a self-contained shell command that execs the first available worker binary."""
-    args_str = shlex.join(worker_args)
-    paths_str = " ".join(shlex.quote(c) for c in candidates)
-    # The message is quoted as a whole: a path is already quoted, and nesting
-    # it inside another pair of single quotes would let a ' in it end them.
-    message = shlex.quote(f"mlsweep: mlsweep_worker not found (tried: {' '.join(candidates)})")
-    return (
-        f"for _p in {paths_str}; do\n"
-        f"    [ -x \"$_p\" ] && exec \"$_p\" {args_str}\n"
-        f"done\n"
-        f"echo {message} >&2; exit 1"
-    )
-
-
-class WheelCache:
-    """The worker wheel shipped to remote workers, built or fetched at manager startup.
-
-    *dir* holds the wheel and a ``.complete`` sentinel; *run* runs pip (like
-    ``subprocess.run``).
-    """
-
-    def __init__(self, dir: Path, run: Callable[..., "subprocess.CompletedProcess[bytes]"] = subprocess.run):
-        self.dir = dir
-        self.run = run
-
-    def ensure(self) -> None:
-        """Build or fetch the local mlsweep wheel into *dir*, unless it is current.
-
-        Remote workers are bootstrapped by SCPing this wheel and pip-installing
-        it there; pip resolves mlsweep's dependencies on the remote, against the
-        remote's own Python and platform.  We deliberately do not pre-download
-        dependency wheels: a wheel for the manager's Python may not fit the
-        remote's Python.
-
-        The ``.complete`` sentinel stores the mlsweep version and the worker
-        code's ``code_fingerprint()`` the wheel was built from, so a version bump
-        or a worker-code change in a source checkout (which keeps its version)
-        invalidates the cache.  Without this, a stale wheel would be shipped to
-        remote workers and install an ``mlsweep_worker`` that lacks flags the
-        manager passes (e.g. ``--jobs``).
-
-        Managers starting at the same time from one install build one at a time,
-        under a lock in the wheels directory; the others then reuse the result.
-        """
-        local_version = importlib.metadata.version("mlsweep")
-        if self.is_current(local_version):
-            return
-        self.dir.mkdir(exist_ok=True)
-        with open(self.dir / ".lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not self.is_current(local_version):  # not built while we waited
-                self.build(local_version)
-
-    def read_stamp(self) -> str | None:
-        """The stamp the last finished wheel build left, or None if there is none."""
-        try:
-            return (self.dir / ".complete").read_text(encoding="utf-8").strip()
-        except OSError:
-            return None
-
-    def is_current(self, local_version: str) -> bool:
-        """Whether the sentinel matches the version and code we are about to ship
-        *and* a wheel for that version is actually present."""
-        return self.read_stamp() == _wheel_stamp(local_version) and bool(
-            list(self.dir.glob(f"mlsweep-{local_version}-*.whl")))
-
-    def shipped_stamp(self, local_version: str) -> str:
-        """Version and code fingerprint of the wheel a bootstrap would install.
-
-        An installed worker prints the same pair after its name for ``--version``.
-        """
-        return self.read_stamp() or _wheel_stamp(local_version)
-
-    def wheels(self) -> list[Path]:
-        return sorted(self.dir.glob("*.whl"))
-
-    def build(self, local_version: str) -> None:
-        """Replace the cached wheel with one for *local_version*.  Caller holds the lock."""
-        complete = self.dir / ".complete"
-        stamp = _wheel_stamp(local_version)  # before the build, so a later edit invalidates it
-        print("[wheels] Building worker wheel...", flush=True)
-
-        # Drop stale mlsweep wheels from older versions.  We install the wheel
-        # file directly on the remote, so leave exactly one candidate behind.
-        for w in self.dir.glob("mlsweep-*.whl"):
-            w.unlink(missing_ok=True)
-
-        # From a source checkout (plain or editable), build the wheel from the
-        # tree so local changes ship to workers.  From a regular install the
-        # package's parent is site-packages, which pip cannot build, so fetch the
-        # published wheel for the exact installed version instead.
-        repo_root = Path(__file__).resolve().parent.parent
-        if (repo_root / "pyproject.toml").exists():
-            action = "wheel"
-            args = ["--wheel-dir", str(self.dir), str(repo_root)]
-        else:
-            action = "download"
-            args = ["--only-binary=:all:", "--dest", str(self.dir),
-                    f"mlsweep=={local_version}"]
-        r = self.run([sys.executable, "-m", "pip", action, "--no-deps", *args], capture_output=True)
-        if r.returncode != 0:
-            print(
-                f"[wheels] pip {action} failed:\n{r.stderr.decode(errors='replace')}",
-                file=sys.stderr,
-            )
-            return
-
-        # Record version and code so the sentinel self-invalidates the moment
-        # either changes.
-        try:
-            complete.write_text(stamp, encoding="utf-8")
-        except OSError:
-            pass
-
-        print(f"[wheels] Ready ({len(self.wheels())} wheel)", flush=True)
-
-
-def _wheel_stamp(local_version: str) -> str:
-    # The code on disk, which is what a build ships, not what this process loaded.
-    return f"{local_version} {code_fingerprint()}"
-
-
-# The manager's own wheel cache, next to the package.
-WHEELS = WheelCache(Path(__file__).resolve().parent / "_wheels")
-
-
-def _ensure_worker_wheels() -> None:
-    """Build or fetch the worker wheel at startup (see ``WheelCache.ensure``)."""
-    WHEELS.ensure()
-
-
-# How the manager starts ssh, scp and local workers: ``asyncio.create_subprocess_exec``.
+# How the manager starts ssh and local workers: ``asyncio.create_subprocess_exec``.
 Spawn = Callable[..., Any]
-
-
-async def _bootstrap_worker_venv(
-    host: str,
-    ssh_key: str | None = None,
-    password: str | None = None,
-    *,
-    wheels: WheelCache | None = None,
-    spawn: Spawn | None = None,
-) -> None:
-    """Ensure ``/tmp/mlsweep_venv/bin/mlsweep_worker`` on *host* runs this manager's worker code.
-
-    The wheel is first rebuilt if the worker code here changed since it was
-    built.  If the remote binary reports the wheel's version and code
-    fingerprint, returns immediately.  Otherwise the old venv, if any, is
-    removed and a fresh one installed (``/tmp/mlsweep_venv`` is
-    manager-owned ephemeral state, so reinstalling it is safe): the wheel is
-    copied to ``/tmp/mlsweep_wheels/``, the venv created and ``mlsweep``
-    pip-installed into it.  Comparing the fingerprint, not just the version,
-    matters for a source checkout, which changes code without changing its
-    version.
-
-    *wheels* is the wheel cache to ship from (default ``WHEELS``), and *spawn*
-    starts ssh and scp (default ``asyncio.create_subprocess_exec``).
-
-    Raises ``BootstrapError`` naming the step that failed and why.
-    """
-    wheels = wheels or WHEELS
-    spawn = spawn or asyncio.create_subprocess_exec
-    key_args = ["-i", ssh_key] if ssh_key else []
-    ssh_opts = ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes"]
-    sshpass_args, sshpass_env = _sshpass_args(password)
-
-    ssh = ["ssh", *ssh_opts, *key_args, "--", host]
-
-    async def run(step: str, argv: list[str], timeout: float) -> str:
-        try:
-            proc = await spawn(
-                *sshpass_args, *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=sshpass_env,
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        except (OSError, asyncio.TimeoutError) as e:
-            raise BootstrapError(f"{step} failed on {host}: {e or type(e).__name__}") from None
-        if proc.returncode != 0:
-            err = stderr.decode(errors="replace")
-            print(f"[bootstrap] {step} failed for {host}:\n{err}", file=sys.stderr)
-            raise BootstrapError(f"{step} failed on {host}: {_error_summary(err)}")
-        return str(stdout.decode(errors="replace")).strip()
-
-    # 1. Quick check: is the binary already present and up to date?
-    await asyncio.to_thread(wheels.ensure)
-    local_version = importlib.metadata.version("mlsweep")
-    expected = wheels.shipped_stamp(local_version)
-    check_cmd = (
-        "if [ -x /tmp/mlsweep_venv/bin/mlsweep_worker ]; then "
-        "/tmp/mlsweep_venv/bin/mlsweep_worker --version 2>/dev/null; "
-        "else echo MISSING; fi"
-    )
-    out = "MISSING"
-    with contextlib.suppress(BootstrapError):
-        out = await run("checking the venv", [*ssh, check_cmd], 15.0)
-    if out != "MISSING":
-        remote = " ".join(out.split()[1:])  # drop the program name
-        if remote == expected:
-            return  # present and matching — reuse it
-        print(
-            f"  {_YELLOW}WARN{_RESET}  worker on {host} is outdated "
-            f"(remote: {remote or 'older, no --version flag'}, expected: {expected}); "
-            f"reinstalling /tmp/mlsweep_venv",
-            flush=True,
-        )
-
-    # 2. Ship the bundled wheel into an emptied /tmp/mlsweep_wheels, so wheels
-    # from older managers do not pile up there.  Step 3 names the wheels it
-    # installs, since pip refuses two versions of mlsweep at once.
-    shipped = wheels.wheels()
-    if not shipped:
-        raise BootstrapError(f"no mlsweep wheel in {wheels.dir}; the manager failed to build it "
-                             "(its log has pip's error)")
-    await run("preparing /tmp/mlsweep_wheels",
-              [*ssh, "rm -rf /tmp/mlsweep_wheels && mkdir -p /tmp/mlsweep_wheels"], 30.0)
-    await run("copying the wheel",
-              ["scp", *ssh_opts, *key_args, "--", *map(str, shipped), f"{host}:/tmp/mlsweep_wheels/"],
-              120.0)
-
-    # 3. Remove any stale venv, then create a fresh one and install the
-    # bundled mlsweep wheel.  Dependencies are resolved by the remote's pip
-    # against its own Python/platform.  The rm -rf matters: python3 -m venv
-    # on an existing dir does not purge an old mlsweep install, and pip would
-    # leave the stale worker's console script in place alongside the new one.
-    remote_wheels = " ".join(shlex.quote(f"/tmp/mlsweep_wheels/{w.name}") for w in shipped)
-    await run("installing mlsweep", [*ssh, (
-        "rm -rf /tmp/mlsweep_venv && "
-        "python3 -m venv /tmp/mlsweep_venv && "
-        f"/tmp/mlsweep_venv/bin/pip install {remote_wheels}"
-    )], 300.0)
-
-
-class BootstrapError(RuntimeError):
-    """Installing mlsweep on a remote worker host failed; the message says why."""
-
-
-def _error_summary(stderr: str, limit: int = 300) -> str:
-    """The lines of a failed command's stderr that say what went wrong.
-
-    pip prints progress before its error, so prefer its ``ERROR:`` lines and
-    fall back to the last few lines.
-    """
-    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
-    errors = [ln for ln in lines if ln.startswith("ERROR")]
-    text = " ".join(errors or lines[-3:]) or "no output"
-    return text if len(text) <= limit else text[:limit] + "…"
-
 
 _sshpass_available: bool | None = None
 
@@ -648,20 +378,22 @@ async def launch_worker(
     ssh_key: str | None = None,
     venv: str | None = None,
     port: int = 0,
-    wheels: WheelCache | None = None,
     spawn: Spawn | None = None,
     tunnel: "PortForward | None" = None,
+    code_root: str = _worker_bundle.REMOTE_ROOT,
 ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter, int]:
     """Launch a worker process and return connected streams + port.
 
     For ``host == "localhost"``, spawns ``python -m mlsweep.worker`` as a
-    local subprocess.  For remote hosts, connects via SSH and runs the
-    ``mlsweep_worker`` binary.
+    local subprocess.  For remote hosts, one ssh command sends this manager's
+    worker code (see ``mlsweep._worker_bundle``) on its stdin, unpacks it on
+    the host under *code_root* unless it is there already, and starts it with
+    the host's Python.  The host needs Python 3.10 or newer and nothing else.
 
     Returns ``(reader, writer, port)`` where *reader* and *writer* are
-    asyncio stream objects connected to the worker's TCP port.  *wheels* and
-    *spawn* are as for ``_bootstrap_worker_venv``.  With *tunnel*, the
-    connection goes through that SSH forward instead of to the host's port,
+    asyncio stream objects connected to the worker's TCP port.  *spawn* starts
+    the processes (default ``asyncio.create_subprocess_exec``).  With *tunnel*,
+    the connection goes through that SSH forward instead of to the host's port,
     for a worker behind a firewall that lets only SSH in.
     """
     spawn = spawn or asyncio.create_subprocess_exec
@@ -701,10 +433,10 @@ async def launch_worker(
             stderr=asyncio.subprocess.PIPE,
         )
     else:
-        # Remote: bootstrap venv if needed, then SSH and run worker binary
+        # Remote: ship the worker code on ssh's stdin and start it from there.
         sshpass_args, sshpass_env = _sshpass_args(password)
-        await _bootstrap_worker_venv(host, ssh_key=ssh_key, password=password, wheels=wheels, spawn=spawn)
-        shell_cmd = _worker_shell_cmd(_worker_candidates(venv), worker_args)
+        bundle = await asyncio.to_thread(_worker_bundle.build)
+        shell_cmd = _worker_bundle.remote_command(bundle.id, worker_args, venv=venv, root=code_root)
         ssh_cmd = [
             *sshpass_args,
             "ssh", "-o", "ConnectTimeout=10",
@@ -713,10 +445,19 @@ async def launch_worker(
         ]
         proc = await spawn(
             *ssh_cmd,
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=sshpass_env,
         )
+        assert proc.stdin is not None
+        try:
+            proc.stdin.write(bundle.data)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # it failed before reading; its stderr says why
+        finally:
+            proc.stdin.close()
 
     assert proc.stdout is not None and proc.stderr is not None
 
@@ -747,12 +488,8 @@ async def launch_worker(
             hint = "\n  hint: connection timed out — check the hostname/IP and firewall"
         elif "Could not resolve" in stderr_out or "Name or service not known" in stderr_out:
             hint = "\n  hint: hostname not found — check the host field in workers.toml"
-        elif "No module named mlsweep" in stderr_out:
-            hint = "\n  hint: mlsweep is not installed on the remote machine"
-        elif "unrecognized arguments" in stderr_out:
-            hint = "\n  hint: the worker on the remote machine is outdated — update mlsweep there"
-        elif "python: command not found" in stderr_out or "python3: command not found" in stderr_out:
-            hint = "\n  hint: python not found on remote — is it in PATH?"
+        elif "no Python 3.10 or newer" in stderr_out:
+            hint = "\n  hint: install Python 3.10 or newer on the host, or name one with the worker's venv setting"
         elif "UNPROTECTED PRIVATE KEY" in stderr_out:
             hint = "\n  hint: ssh_key permissions are too open — run: chmod 600 <key>"
         last_line = stderr_out.splitlines()[-1] if stderr_out else (line or "(no output)")
@@ -849,7 +586,9 @@ def _start_connection_locked(
     wc.conn_gen += 1
     wc.status = "connecting"
     wc.send_queue = asyncio.Queue()
-    _send(wc, MsgHello(token=state.token, controller_id="manager"))
+    _send(wc, MsgHello(token=state.token, controller_id="manager", http_base=state.artifact_base_url,
+                       worker_id=wc.worker_id, push_max_file_bytes=state.push_max_file_bytes,
+                       metric_batches=True, object_batches=True))
     gen = wc.conn_gen
     asyncio.create_task(_worker_write_task(wc.send_queue, writer))
     asyncio.create_task(_worker_heartbeat_task(wc, gen))
@@ -904,7 +643,15 @@ async def _worker_read_task(
             traceback.print_exc()
         hello = None
 
+    loop = asyncio.get_running_loop()
+    yielded = loop.time()
     while hello is not None and wc.conn_gen == gen:
+        # A worker's buffered messages (thousands of metrics) are read and
+        # handled without suspending, since their writes are queued, not
+        # awaited.  Let the rest of the manager (the dashboard) run in between.
+        if loop.time() - yielded > _READ_SLICE:
+            await asyncio.sleep(0)
+            yielded = loop.time()
         try:
             payload = await asyncio.wait_for(aread_msg(reader), timeout=_READ_TIMEOUT)
         except (asyncio.TimeoutError, OSError, asyncio.IncompleteReadError):
@@ -918,6 +665,7 @@ async def _worker_read_task(
             continue
         try:
             await handler(db, state, wc, msg)
+            await state.db_writer.pace()
         except Exception as e:
             print(f"  {_RED}ERROR{_RESET} handling {type(msg).__name__} from {wc.host}: {e!r}")
             traceback.print_exc()
@@ -940,7 +688,10 @@ async def _on_connection_lost(
         if state.shutdown_event.is_set():
             return
         await state.db_writer.update_worker_status(wc.worker_id, "reconnecting")
-    print(f"  {_YELLOW}WARN{_RESET}  Worker {wc.host} disconnected; reconnecting...")
+    if wc.update == "switching":
+        print(f"  {_CYAN}SWITCH{_RESET} {wc.host}: the worker is changing to the new code", flush=True)
+    else:
+        print(f"  {_YELLOW}WARN{_RESET}  Worker {wc.host} disconnected; reconnecting...")
     asyncio.create_task(_reconnect_worker(db, state, wc))
 
 
@@ -968,12 +719,16 @@ async def _reconnect_worker(
                 f"unreachable after {_MAX_RECONNECT_ATTEMPTS} reconnect attempts",
             )
             return
-        await asyncio.sleep(min(2.0 ** wc.reconnect_attempts, 30.0))
-        wc.reconnect_attempts += 1
+        if wc.update == "switching" and time.monotonic() - wc.update_since < _SWITCH_RECONNECT_WINDOW:
+            # The new code takes over the listening socket within a second or so.
+            await asyncio.sleep(0.1)
+        else:
+            await asyncio.sleep(min(2.0 ** wc.reconnect_attempts, 30.0))
+            wc.reconnect_attempts += 1
         try:
             reader, writer, _ = await launch_worker(
                 host=wc.host, remote_dir=wc.remote_dir, token=state.token,
-                scratch_dir=wc.scratch_dir, devices=wc.gpus, max_jobs_per_gpu=wc.max_jobs_per_gpu,
+                scratch_dir=wc.scratch_dir, devices=wc.devices, max_jobs_per_gpu=wc.max_jobs_per_gpu,
                 password=wc.password, ssh_key=wc.ssh_key, venv=wc.venv, port=wc.port, tunnel=wc.forward,
             )
         except Exception:
@@ -1012,6 +767,10 @@ async def declare_worker_dead(
             _disconnect(wc, shutdown=shutdown)
             _close_tunnel(wc)
         await state.db_writer.update_worker_status(worker_id, "dead", last_error=reason or None)
+    # Finished runs whose outputs it had not pushed yet will not get them.
+    await state.db_writer.fail_pending_outputs_of_worker(
+        worker_id, f"its worker {worker_id} went away before it pushed the outputs"
+        + ("" if shutdown else f" ({reason})"))
     if not shutdown:
         print(f"  {_RED}FAIL{_RESET}  Worker {worker_id}: {reason}")
 
@@ -1082,10 +841,19 @@ async def _handle_worker_hello(
             # Removed, retired or replaced while this hello was on its way.
             _close_writer(wc.writer)
             return
+        # Every GPU the worker offers joins the pool, unless it was taken out by
+        # hand; the unhealthy and pending ones are skipped by placement until the
+        # worker reports them usable.  Every hello, so a worker that restarted
+        # with other GPUs is never sent work on one it no longer has.
+        wc.reported_gpus = sorted(set(msg.gpus) | set(msg.unhealthy_gpus) | set(msg.pending_gpus))
+        if wc.legacy_pool is not None:
+            # Its first hello since the database upgrade: GPUs outside its old pool
+            # (narrowed away, or taken out by hand) start out of the pool.
+            wc.removed_gpus |= set(wc.reported_gpus) - wc.legacy_pool
+            wc.legacy_pool = None
+            await state.db_writer.settle_legacy_pool(wc.worker_id, json.dumps(sorted(wc.removed_gpus)))
+        wc.update_pool()
         if not wc.hello_seen:
-            # Every GPU the worker offers joins the pool; the unhealthy and pending
-            # ones are skipped by placement until the worker reports them usable.
-            wc.gpus = sorted(set(msg.gpus) | set(msg.unhealthy_gpus) | set(msg.pending_gpus))
             wc.max_jobs_per_gpu = msg.max_jobs_per_gpu
             wc.hello_seen = True
         _set_health(wc, msg)
@@ -1132,7 +900,24 @@ async def _handle_worker_hello(
         wc.reconnect_attempts = 0
         # Compared with the code on disk when the worker is listed (see
         # ``worker_outdated``), so an update clears it without a manager restart.
+        if wc.update == "switching":
+            took = time.monotonic() - wc.update_since
+            if wc.update_target and msg.code != wc.update_target:
+                # The new code could not take over and went back to the old (see
+                # worker._fall_back).  update_target stays, so it is not retried at once.
+                wc.update_failed(f"it came back running {msg.code or 'unknown code'}, not "
+                                 f"{wc.update_target}; the worker's output says why "
+                                 f"({len(resuming)} run(s) kept)")
+            else:
+                wc.update_target = ""
+                print(f"  {_GREEN}UPDATED{_RESET} {wc.host}: now runs {msg.bundle or msg.code} "
+                      f"({took:.1f}s, {len(resuming)} run(s) kept)", flush=True)
+        if wc.updating:
+            # A staging worker that reconnects lost its switch with the old connection.
+            wc.update, wc.update_since, wc.update_deadline = "", 0.0, 0.0
         wc.code = msg.code
+        wc.can_switch = msg.can_switch
+        wc.bundle = msg.bundle
         state.outdated.discard(wc.worker_id)
         await state.db_writer.upsert_worker(
             worker_id=wc.worker_id,
@@ -1142,10 +927,11 @@ async def _handle_worker_hello(
             port=wc.port,
             ssh_key=wc.ssh_key,
             venv=wc.venv,
-            # The pool includes probe-excluded GPUs: a manager restart relaunches
-            # the worker with --devices from this column, and a GPU that is reset
-            # later must still be a candidate for the next probe.
-            devices=json.dumps(wc.gpus),
+            # The configured narrowing, which a relaunch passes as --devices.  The
+            # GPUs offered are kept apart, so a removal never hides a GPU from
+            # the worker itself and adding it back needs no relaunch.
+            devices=json.dumps(wc.devices) if wc.devices else None,
+            reported_devices=json.dumps(wc.reported_gpus),
             unhealthy_devices=json.dumps(wc.unhealthy_gpus),
             status="connected",
             tunnel=wc.forward is not None,
@@ -1202,6 +988,11 @@ async def _adopt_run_locked(
     run.nodes[wc.worker_id] = [int(g) for g in report.get("gpu_ids", [])]
     if running and report.get("pid") and job.status == "dispatched":
         await state.db_writer.mark_job_running(job.run_id, job.experiment_id)
+    if running and run.ending is not None:
+        # Being stopped (pruned, timed out): the cancel may have been lost with
+        # the old connection, for example during a switch.  Again does no harm.
+        _send(wc, MsgCancel(run_id=run.run_id, experiment=run.experiment_id,
+                            kill_after=STOP_GRACE_SECONDS, attempt=run.attempt))
 
 
 # ===============================================================================
@@ -1223,12 +1014,13 @@ def _find_run(
 async def _handle_started(
     db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgStarted,
 ) -> None:
-    async with state.lock:
-        run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
-        if run is None:
-            return
-        run.last_progress = time.time()
-        await state.db_writer.mark_job_running(run.run_id, run.experiment_id)
+    # No lock, as for logs: the write is queued in order after the dispatch's,
+    # and only moves a job that is still dispatched.
+    run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
+    if run is None:
+        return
+    run.last_progress = time.time()
+    state.db_writer.mark_job_running_later(run.run_id, run.experiment_id)
     state.broadcast(run.experiment_id, {
         "type": "job_started", "run_id": run.run_id, "worker_id": wc.worker_id, "pid": msg.pid,
     })
@@ -1254,10 +1046,48 @@ async def _handle_log(
     run.log_end = msg.seq
     run.replay_requested = False
     run.last_progress = time.time()
-    await state.db_writer.insert_log(run.job_key, run.attempt, msg.seq, msg.data)
+    state.db_writer.insert_log_later(run.job_key, run.attempt, msg.seq, msg.data)
     state.broadcast(run.experiment_id, {
         "type": "log", "run_id": run.run_id, "seq": msg.seq, "data": msg.data,
     })
+
+
+def _take_metric(
+    state: ManagerState, wc: WorkerConn, run: InFlightRun, step: int, data: dict[str, Any], seq: int,
+    step_seconds: float | None, total_steps: int | None,
+) -> str | None:
+    """Store one metric of *run*; returns why to prune the run, if its controls say so.
+
+    Numbered metrics: a duplicate (from a replay) is dropped, a gap asks for a
+    replay, as for the log.  Stored metrics merge per step, so a replay of rows
+    already stored changes nothing.
+    """
+    if seq and wc.worker_id == run.primary:
+        if seq <= run.metric_seq:
+            return None
+        if seq != run.metric_seq + 1:
+            if not run.replay_requested:
+                run.replay_requested = True
+                _send(wc, MsgReplay(run_id=run.run_id, experiment=run.experiment_id, log_seq=run.log_end))
+            return None
+        run.metric_seq = seq
+        run.replay_requested = False
+    run.last_progress = time.time()
+    run.note_step(step, step_seconds, run.last_progress, total_steps)
+    state.db_writer.insert_metric_later(run.job_key, run.attempt, step, data)
+    state.broadcast(run.experiment_id, {
+        "type": "metric", "run_id": run.run_id, "step": step, "data": data,
+        "step_seconds": step_seconds, "total_steps": run.total_steps,
+        "eta_seconds": run.eta_seconds(run.last_progress),
+    })
+    return _apply_metric_controls(state, run, step, data)
+
+
+async def _prune_if(state: ManagerState, run: InFlightRun, why: str | None) -> None:
+    if why is not None:
+        async with state.lock:
+            if state.runs.get(run.key) is run:
+                stop_runs_locked(state, [run.key], "pruned", why)
 
 
 async def _handle_metric(
@@ -1266,59 +1096,37 @@ async def _handle_metric(
     run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
     if run is None:
         return
-    run.last_progress = time.time()
-    run.note_step(msg.step, msg.step_seconds, run.last_progress, msg.total_steps)
-    await state.db_writer.insert_metric(run.job_key, run.attempt, msg.step, msg.data)
-    state.broadcast(run.experiment_id, {
-        "type": "metric", "run_id": run.run_id, "step": msg.step, "data": msg.data,
-        "step_seconds": msg.step_seconds, "total_steps": run.total_steps,
-        "eta_seconds": run.eta_seconds(run.last_progress),
-    })
-    why = _apply_metric_controls(state, run, msg.step, msg.data)
-    if why is not None:
-        async with state.lock:
-            if state.runs.get(run.key) is run:
-                stop_runs_locked(state, [run.key], "pruned", why)
+    await _prune_if(state, run, _take_metric(state, wc, run, msg.step, msg.data, msg.seq,
+                                             msg.step_seconds, msg.total_steps))
 
 
-async def _handle_sync_req(
-    db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgSyncReq,
+async def _handle_metrics(
+    db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgMetrics,
 ) -> None:
-    """Copy a running run's artifacts to the manager, off the read loop.
-
-    A node of a multi-node run syncs into its own ``nodeN`` subdir, as its
-    result does.
-    """
-    async with state.lock:
-        run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
-        # A second sync request from this node while one runs adds nothing.
-        if run is None or wc.worker_id in run.syncs_pending:
-            return
-        run.syncs_pending.add(wc.worker_id)
-        subdir = _node_subdir(await list_job_nodes(db, run.run_id, run.experiment_id)
-                              if run.multinode else [], wc.worker_id)
-
-    def result_came() -> bool:
-        # The node's result syncs everything this sync would.  The worker also
-        # takes any MsgCleanup for the run as the result's acknowledgement, so
-        # none may be sent while the result is still being handled.
-        return wc.worker_id in run.results_pending or _find_run(
-            state, wc, run.experiment_id, run.run_id, run.attempt) is not run
-
-    async def sync() -> None:
+    """A batch of one run's metrics, handled as each would be on its own."""
+    run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
+    if run is None:
+        return
+    why = None
+    for item in msg.items:
         try:
-            async with state.sync_lock(run.key):
-                if result_came():
-                    return
-                await _run_rsync(state, wc, run.experiment_id, run.run_id, subdir)
-            if not result_came():
-                # final=False because the run is still executing; the worker keeps its scratch.
-                _send(wc, MsgCleanup(run_id=run.run_id, experiment=run.experiment_id,
-                                     attempt=run.attempt, final=False))
-        finally:
-            run.syncs_pending.discard(wc.worker_id)
+            step, data, seq, secs, total = item
+            step, seq = int(step), int(seq)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        why = _take_metric(state, wc, run, step, data, seq, opt_float(secs), opt_int(total)) or why
+    await _prune_if(state, run, why)
 
-    _start_task(sync(), "MsgSyncReq", wc)
+
+async def _handle_outputs(
+    db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgOutputs,
+) -> None:
+    """A worker gave up pushing a run's outputs: say so on the job."""
+    reason = msg.reason or f"its outputs could not be pushed from {wc.worker_id}"
+    if await state.db_writer.set_outputs_status(msg.run_id, msg.experiment, msg.attempt, msg.status, reason):
+        print(f"  {_YELLOW}WARN{_RESET}  outputs of {msg.experiment}/{msg.run_id}: {reason}")
 
 
 async def _handle_result(
@@ -1326,15 +1134,18 @@ async def _handle_result(
 ) -> None:
     """Record a node's result; the run finishes when its last node reports.
 
-    The node's outputs are synced and its log and metrics completed before the
-    result is recorded, so a job is never seen finished with a partial log or
-    missing metrics.  Its GPUs are freed at once, since its process has exited.
+    The result says how much log and metrics the run produced.  Its job is
+    recorded once the manager has all of them (a replay is asked for if not),
+    so a job is never seen finished with a partial log or missing metrics.
+    Nothing waits on files: the worker pushes the run's outputs separately, and
+    the job's outputs status follows them.  Its GPUs are freed at once, since its
+    process has exited.
 
-    A result for a run not in flight on *wc* (cancelled, requeued or deleted,
-    before or during the sync), or for an earlier attempt of it, is only
-    acknowledged, with ``final`` set if its outputs were given up (see
-    ``_outputs_abandoned``).  A copy of a result already being handled (re-sent
-    in a hello) is dropped; the first copy's handling acknowledges it.
+    A result for a run not in flight on *wc* (cancelled, requeued or deleted),
+    or for an earlier attempt of it, is only acknowledged, with ``final`` set
+    if its outputs were given up (see ``_outputs_abandoned``).  A copy of a
+    result already being handled (re-sent in a hello) is dropped; the first
+    copy's handling acknowledges it.
     """
     async with state.lock:
         run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
@@ -1357,35 +1168,15 @@ async def _handle_result(
     state.request_schedule()
 
     try:
-        # Copy the node's outputs to the manager and fill in what the live stream missed.
-        subdir = _node_subdir(nodes, wc.worker_id)
-        async with state.sync_lock(run.key):  # a mid-run sync must not delete what this one copies
-            synced = await _run_rsync(state, wc, eid, rid, subdir)
-            # The outputs exist only on the worker until they are copied, so a
-            # failed copy is tried again, with backoff, while the run is still ours.
-            for delay in state.sync_retry_delays:
-                if synced or _find_run(state, wc, eid, rid, msg.attempt) is not run:
-                    break
-                print(f"  {_YELLOW}RETRY{_RESET} copying {eid}/{rid} from {wc.host} in {delay:g}s")
-                await asyncio.sleep(delay)
-                synced = await _run_rsync(state, wc, eid, rid, subdir)
-            if not synced:
-                run.sync_failed.append(wc.host)
-            if synced and wc.worker_id == run.primary:
-                await _store_log_tail(state, run, subdir)
-                # Only a file this sync just copied is this attempt's.  The output dir is
-                # per run, not per attempt, so after a failed sync it can hold an
-                # earlier attempt's metrics.
-                run.synced_metrics = await asyncio.to_thread(
-                    _read_metric_rows, _run_output_dir(state, eid, rid, subdir) / "metrics.jsonl")
-
+        incomplete = None
+        if wc.worker_id == run.primary:
+            incomplete = await _await_stream(state, wc, run, msg)
         async with state.lock:
             if _find_run(state, wc, eid, rid, msg.attempt) is not run:
-                final = synced or await _outputs_abandoned(db, eid, rid, run.attempt)
+                final = await _outputs_abandoned(db, eid, rid, run.attempt)
                 _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=final))
                 return
-            # A run whose outputs could not be copied failed, however it exited.
-            node_success = msg.success and synced
+            node_success = msg.success
             if nodes:
                 await state.db_writer.mark_job_node_result(rid, eid, wc.worker_id, node_success, msg.elapsed)
                 del run.nodes[wc.worker_id]
@@ -1396,15 +1187,13 @@ async def _handle_result(
 
             if finished:
                 del state.runs[run.key]
-                await state.db_writer.pack_metrics(run.job_key, run.attempt, run.synced_metrics)
+                await state.db_writer.pack_metrics(run.job_key, run.attempt)
                 # A run the manager stopped ends as what it stopped it for, however it exited.
                 status, reason = run.ending if run.ending is not None else (None, None)
                 if status is not None:
                     success = False
-                if run.sync_failed and reason is None:
-                    reason = (f"its outputs could not be copied from {', '.join(run.sync_failed)} "
-                              f"(they stay in the worker's scratch dir for MLSWEEP_SCRATCH_TTL, "
-                              f"7 days by default)")
+                if incomplete and reason is None:
+                    reason = incomplete
                 def finished_event(job: JobRecord | None) -> RunEvent:
                     ended_as = status or (job.status if job is not None else ("done" if success else "failed"))
                     return RunEvent(
@@ -1415,8 +1204,9 @@ async def _handle_result(
                     rid, eid, success=success, exit_code=msg.exit_code, elapsed=elapsed,
                     status=status, reason=reason, history=finished_event,
                 )
-                if nodes:
-                    await state.db_writer.delete_job_nodes(rid, eid)
+                # Its job_nodes rows stay: each node pushes its outputs after its
+                # result, and the push finds its node there (see _manager_outputs).
+                # The next dispatch, a requeue or a cancel replaces them.
                 # The job is finished now.  Nothing below may stop the event or
                 # the completion check, which nothing else would retry.
                 xfailed: list[str] = []
@@ -1441,9 +1231,9 @@ async def _handle_result(
                 finally:
                     await _check_experiments_complete_locked(db, state, {eid})
         state.request_schedule()
-        # With the outputs safe on the manager the worker may delete its scratch.
-        # Without, the result is still acknowledged, and the scratch kept.
-        _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=synced))
+        # The result is recorded.  The worker deletes its scratch once its final
+        # push of the outputs is committed.
+        _send(wc, MsgCleanup(run_id=rid, experiment=eid, attempt=run.attempt, final=False))
     finally:
         run.results_pending.discard(wc.worker_id)
 
@@ -1460,54 +1250,72 @@ async def _outputs_abandoned(db: aiosqlite.Connection, experiment: str, run_id: 
     return job is None or not same_attempt(attempt, job.attempt) or job.status == "cancelled"
 
 
-def _node_subdir(nodes: Sequence[JobNodeRecord], worker_id: str) -> str | None:
-    """The subdir of the run's output dir that *worker_id*'s node syncs into.
+_REPLACED_ARTIFACTS = ".artifacts-replaced-"
 
-    *nodes* are the run's ``job_nodes`` rows, none for a single-node run,
-    which syncs into the output dir itself.
+
+def _set_aside_old_artifacts(state: ManagerState, experiment_id: str, run_id: str) -> None:
+    """Start a retry with no artifacts on the manager from an earlier attempt.
+
+    The output dir is per run, not per attempt, so an earlier attempt's
+    checkpoints would otherwise show up as the retry's until its first push.
+    The folders are renamed here, which is quick, and deleted in the I/O pool.
     """
-    if not nodes:
-        return None
-    return f"node{next((n.node_rank for n in nodes if n.worker_id == worker_id), 0)}"
-
-
-def _run_output_dir(state: ManagerState, experiment_id: str, run_id: str, subdir: str | None = None) -> Path:
-    """Where a run's (or one node's) outputs are synced to on the manager."""
-    return Path(state.output_dir, experiment_id, run_id, subdir or "")
-
-
-async def _store_log_tail(state: ManagerState, run: InFlightRun, subdir: str | None) -> None:
-    """Store the part of the synced training.log that the live stream missed."""
-    def read_tail() -> bytes:
-        try:
-            with open(_run_output_dir(state, run.experiment_id, run.run_id, subdir) / "training.log", "rb") as f:
-                f.seek(run.log_end)
-                return f.read()
-        except OSError:
-            return b""
-
-    start = run.log_end
-    for chunk in line_chunks(await asyncio.to_thread(read_tail)):
-        start += len(chunk)
-        await state.db_writer.insert_log(
-            run.job_key, run.attempt, start, chunk.decode("utf-8", errors="replace"))
-
-
-def _read_metric_rows(path: Path) -> list[tuple[int, str]]:
-    """``(step, json)`` rows of a metrics.jsonl file."""
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return []
-    rows = []
-    for line in lines:
-        try:
-            rec = json.loads(line)
-            step = int(rec.pop("step"))
-        except (ValueError, KeyError, TypeError, AttributeError):
+    if not state.output_dir:
+        return
+    run_dir = _run_output_dir(state, experiment_id, run_id)
+    if not run_dir.is_dir():
+        return
+    doomed = [p for p in run_dir.glob(f"{_REPLACED_ARTIFACTS}*")]  # left by a manager that stopped mid-delete
+    for parent in [run_dir, *(p for p in run_dir.glob("node[0-9]*") if p.is_dir() and not p.is_symlink())]:
+        art = parent / "artifacts"
+        if not art.is_dir() or art.is_symlink():
             continue
-        rows.append((step, json.dumps(rec, separators=(",", ":"))))
-    return rows
+        dest = parent / f"{_REPLACED_ARTIFACTS}{uuid.uuid4().hex[:8]}"
+        try:
+            os.rename(art, dest)
+        except OSError as e:
+            print(f"  {_YELLOW}WARN{_RESET}  could not clear the earlier artifacts of {experiment_id}/{run_id}: {e}")
+            continue
+        doomed.append(dest)
+    def delete() -> None:
+        for p in doomed:
+            shutil.rmtree(p, ignore_errors=True)
+
+    if doomed:
+        state.run_io(delete)
+
+
+def _run_output_dir(state: ManagerState, experiment_id: str, run_id: str) -> Path:
+    """Where a run's pushed outputs are written on the manager."""
+    return Path(state.output_dir, experiment_id, run_id)
+
+
+async def _await_stream(state: ManagerState, wc: WorkerConn, run: InFlightRun, msg: MsgResult) -> str | None:
+    """Wait until the run's stored log and metrics reach what its result says it sent.
+
+    Asks for a replay at once if they fall short; gives up after
+    ``state.result_stream_wait`` seconds (or when the worker goes away) and
+    returns why the record is incomplete, else None.
+    """
+    def short() -> bool:
+        return run.log_end < msg.log_seq or run.metric_seq < msg.metric_seq
+
+    if not short():
+        return None
+    # The result may come in a hello, before the connection counts as up; the
+    # request queues on it.  If the worker reconnects meanwhile, ask again.
+    asked_on = wc.conn_gen
+    _send(wc, MsgReplay(run_id=run.run_id, experiment=run.experiment_id, log_seq=run.log_end))
+    deadline = time.monotonic() + state.result_stream_wait
+    while short() and time.monotonic() < deadline and wc.status != "dead" and not state.shutdown_event.is_set():
+        await asyncio.sleep(0.2)
+        if wc.conn_gen != asked_on and wc.status == "connected":
+            asked_on = wc.conn_gen
+            _send(wc, MsgReplay(run_id=run.run_id, experiment=run.experiment_id, log_seq=run.log_end))
+    if not short():
+        return None
+    return (f"the manager has {run.log_end} of {msg.log_seq} bytes of its log and {run.metric_seq} of "
+            f"{msg.metric_seq} metric messages; the rest arrive with its pushed outputs")
 
 
 async def _handle_pong(
@@ -1569,42 +1377,43 @@ async def _handle_result_off_loop(
 ) -> None:
     """Handle a result in its own task, so the read loop goes on.
 
-    Its sync can take minutes for a run with large outputs.  Meanwhile the
-    worker's other runs keep sending logs, metrics and heartbeats.  Read
-    inline, those would wait, and the runs would look stalled.
+    It can wait for a replay of the run's log and metrics, which come in on this
+    same read loop.
     """
     _start_task(_handle_result(db, state, wc, msg), "MsgResult", wc)
 
 
+async def _handle_upgrade_status(
+    db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgUpgradeStatus,
+) -> None:
+    """A worker's progress on a MsgUpgrade (see mlsweep._manager_fleet)."""
+    async with state.lock:
+        if msg.state == "switching":
+            # From here on no run is placed here, and after the ack nothing more
+            # is sent on this connection: the worker switches once it reads it.
+            wc.update, wc.update_since = "switching", time.monotonic()
+            if msg.deadline > 0:
+                wc.update_deadline = wc.update_since + msg.deadline
+            _send(wc, MsgSwitchAck())
+            return
+        if msg.state == "failed":
+            wc.update_failed(msg.error or "the worker gave up the switch")
+    state.request_schedule()
+
+
 _HANDLERS: dict[type, Any] = {
+    MsgUpgradeStatus: _handle_upgrade_status,
     MsgHeartbeat: _handle_heartbeat,
     MsgStarted: _handle_started,
     MsgLog: _handle_log,
     MsgMetric: _handle_metric,
-    MsgSyncReq: _handle_sync_req,
+    MsgMetrics: _handle_metrics,
+    MsgOutputs: _handle_outputs,
     MsgResult: _handle_result_off_loop,
     MsgPong: _handle_pong,
     MsgGpuStats: _handle_gpu_stats,
     MsgGpuHealth: _handle_gpu_health,
 }
-
-
-async def _run_rsync(
-    state: ManagerState, wc: WorkerConn, experiment_id: str, run_id: str, subdir: str | None = None,
-) -> bool:
-    """Copy *wc*'s scratch for a run into the manager's output dir (in a thread).
-
-    Never raises: a sync that cannot even start (no parsync binary, a failed
-    spawn) is a failed sync, so the result is still recorded.
-    """
-    try:
-        return await asyncio.to_thread(
-            _rsync_sync, wc.host, os.path.join(wc.scratch_dir, experiment_id, run_id),
-            str(_run_output_dir(state, experiment_id, run_id, subdir)), run_id, wc.password, wc.ssh_key,
-        )
-    except Exception as e:
-        print(f"  {_YELLOW}WARN{_RESET}  syncing {experiment_id}/{run_id} from {wc.host} failed: {e!r}")
-        return False
 
 
 # ===============================================================================
@@ -2082,7 +1891,8 @@ async def reconnect_known_workers(
 
     A worker is skipped when its host is already covered by a worker launched
     this session (the workers file is authoritative for that host), or when its
-    worker id is already claimed.  Returns the number of workers scheduled for
+    worker id is already claimed.  A skipped one of a covered host is marked
+    disconnected, which takes it off the System page's worker cards.  Returns the number of workers scheduled for
     reconnect.
     """
     known = await list_workers(db)
@@ -2092,9 +1902,19 @@ async def reconnect_known_workers(
 
     scheduled = 0
     for wr in known:
-        if wr.host == "localhost" or wr.status == "disconnected":
+        if wr.status in ("disconnected", "removed"):
             continue
         if wr.host in covered:
+            async with state.lock:
+                superseded = wr.worker_id not in state.workers and wr.worker_id not in state.launching
+            if superseded:
+                # A worker of an earlier session (another port, or an older config)
+                # on a host this session already runs a worker on.  It is out of
+                # the pool, and left listed as dead with its old error it looks
+                # like a failure of the host's live worker.
+                await state.db_writer.update_worker_status(wr.worker_id, "disconnected", last_error=None)
+            continue
+        if wr.host == "localhost":
             continue
         async with state.lock:
             if not state.reserve_worker_id(wr.worker_id):
@@ -2195,7 +2015,13 @@ async def connect_single_worker(
             venv=venv,
             max_jobs_per_gpu=max_jobs_per_gpu,
             forward=forward,
+            devices=list(devices) if devices else None,
         )
+        stored = await get_worker(db, worker_id, include_removed=True)
+        if stored is not None and stored.removed_devices:
+            wc.removed_gpus = {g for g in json.loads(stored.removed_devices) if isinstance(g, int)}
+        if stored is not None and stored.legacy_pool:
+            wc.legacy_pool = {g for g in json.loads(stored.legacy_pool) if isinstance(g, int)}
         if host != "localhost" and manager_port:
             wc.tunnel_proc = await _launch_tunnel(host, manager_port, ssh_key=ssh_key, password=password)
             wc.tunnel_task = asyncio.create_task(_tunnel_monitor_task(wc, manager_port, state.shutdown_event))
@@ -2226,16 +2052,15 @@ def worker_outdated(state: ManagerState, worker_id: str, on_disk: str | None = N
 
     True for a worker refused at its hello for speaking another protocol (a
     long-lived worker on a fixed port from an older mlsweep), and for a
-    connected remote worker whose fingerprint differs from the worker modules
-    on disk here (an older worker sends none).  A local worker runs this
-    manager's own interpreter, so a restart of the manager, not an update, is
-    what changes its code.  *on_disk* is the fingerprint of the worker code
-    on disk, read now if not given.
+    connected worker whose fingerprint differs from the worker modules on
+    disk here (an older worker sends none).  That includes a local worker:
+    it loaded the code when it started.  *on_disk* is the fingerprint of the
+    worker code on disk, read now if not given.
     """
     if worker_id in state.outdated:
         return True
     wc = state.workers.get(worker_id)
-    return (wc is not None and wc.status == "connected" and wc.host != "localhost"
+    return (wc is not None and wc.status == "connected"
             and wc.code != (on_disk if on_disk is not None else code_fingerprint()))
 
 
@@ -2289,9 +2114,9 @@ async def update_worker(
 ) -> None:
     """Relaunch a retired worker, so it runs this manager's worker code.
 
-    The launch's bootstrap reinstalls ``/tmp/mlsweep_venv`` on a remote host
-    whose venv has other code (see ``_bootstrap_worker_venv``).  A local
-    worker runs the manager's own interpreter and code on disk.
+    The launch sends a remote host the manager's worker code (see
+    ``_worker_bundle.remote_command``).  A local worker runs the manager's own
+    interpreter and code on disk.
 
     The caller has retired the old worker, claimed *worker_id* with
     ``state.reserve_worker_id`` and set its status to ``updating``; the claim
@@ -2393,28 +2218,38 @@ async def _schedule_pass_locked(db: aiosqlite.Connection, state: ManagerState) -
     if state.paused:
         return
     connected = [wc for wc in state.workers.values()
-                 if wc.status == "connected" and wc.worker_id not in state.paused_workers]
+                 if wc.schedulable and wc.worker_id not in state.paused_workers]
     if not connected:
         return
     occupancy = {wc.worker_id: state.occupancy(wc) for wc in connected}
-    gpu_free = any(
-        wc.max_jobs_per_gpu <= 0 or n < wc.max_jobs_per_gpu
-        for wc in connected for n in occupancy[wc.worker_id].values()
-    )
+
+    def gpu_room() -> bool:
+        return any(wc.max_jobs_per_gpu <= 0 or n < wc.max_jobs_per_gpu
+                   for wc in connected for n in occupancy[wc.worker_id].values())
+
     now = time.time()
     # A pin to a paused worker does not age: it is where someone put the job.
     for key in [k for k, p in state.pins.items()
                 if now - p.made > PIN_TTL_SECONDS and p.worker_id not in state.paused_workers]:
         del state.pins[key]
-    # A pinned job goes to its GPUs even when every GPU is at its cap.
-    pending = await list_schedulable_jobs(db, cpu_only=not gpu_free and not state.pins)
-    if not pending:
-        return
     caps = await experiment_concurrency_caps(db)
     topos = {wc.worker_id: _parse_topo_wire(wc.topo) for wc in connected}
     running: dict[str, int] = {}
     on_worker = {wc.worker_id: 0 for wc in connected}
-    limits = _placement_limits(state, pending)
+    # Each experiment's WORKERS, GPU_TYPE and EXCLUSIVE, parsed once.  state.controls
+    # has only running and paused experiments; the controls of others (a completed
+    # one's retries) come with their jobs, or are read for their running runs,
+    # which may be exclusive too.
+    limits = {eid: _placement_limits(c) for eid, c in state.controls.items()}
+    others = sorted({run.experiment_id for run in state.runs.values()} - limits.keys())
+    for eid, c in (await experiment_controls(db, others)).items():
+        limits[eid] = _placement_limits(c)
+
+    def limits_of(job: SchedulableJob) -> dict[str, Any]:
+        if job.experiment_id not in limits:
+            limits[job.experiment_id] = _placement_limits(job.controls)
+        return limits[job.experiment_id]
+
     held: set[tuple[str, int]] = set()  # GPUs of running exclusive jobs
     for run in state.runs.values():
         running[run.experiment_id] = running.get(run.experiment_id, 0) + 1
@@ -2429,15 +2264,18 @@ async def _schedule_pass_locked(db: aiosqlite.Connection, state: ManagerState) -
     # Occupancy, held GPUs and reservations only grow during a pass, so a job
     # that did not fit never will, nor will another like it.
     no_fit: set[tuple[Any, ...]] = set()
-    for job in pending:
+    async for job in _pending_in_order(db, state, caps, running, gpu_room):
         cap = caps.get(job.experiment_id, 0)
         if cap and running.get(job.experiment_id, 0) >= cap:
             continue
-        lim = limits.get(job.experiment_id, {})
+        lim = limits_of(job)
         exclusive = bool(lim.get("exclusive")) and job.gpus_per_run > 0
         pin = state.pins.get((job.experiment_id, job.run_id))
         if pin is not None and pin.worker_id in state.paused_workers:
             continue
+        pinned_to = state.workers.get(pin.worker_id) if pin is not None else None
+        if pinned_to is not None and pinned_to.status == "connected" and not pinned_to.schedulable:
+            continue  # it is being updated: the job waits for it
         placements = _pinned_placement(job, pin, state) if pin is not None else None
         if pin is not None and placements is None:
             # The worker left or the GPUs left its pool: place it as usual.
@@ -2464,29 +2302,48 @@ async def _schedule_pass_locked(db: aiosqlite.Connection, state: ManagerState) -
             _reserve(job, lim, connected, occupancy, topos, reserved)
 
 
-def _placement_limits(state: ManagerState, pending: Sequence[SchedulableJob]) -> dict[str, dict[str, Any]]:
-    """Each experiment's WORKERS, GPU_TYPE and EXCLUSIVE, by experiment id (those that set any)."""
-    keys = ("run_on", "gpu_type", "exclusive")
-    out: dict[str, dict[str, Any]] = {}
-    for eid, controls in state.controls.items():
-        lim = {k: controls[k] for k in keys if controls.get(k)}
-        if lim:
-            out[eid] = lim
-    # state.controls has only running and paused experiments; a completed one's retries come here.
-    # Parse each such experiment's controls once, not once per pending job.
-    seen = set(state.controls)
-    for job in pending:
-        if job.experiment_id in seen or not job.controls:
-            continue
-        seen.add(job.experiment_id)
+_SCHEDULE_PAGE = 256
+
+
+async def _pending_in_order(
+    db: aiosqlite.Connection,
+    state: ManagerState,
+    caps: dict[str, int],
+    running: dict[str, int],
+    gpu_room: Callable[[], bool],
+) -> AsyncIterator[SchedulableJob]:
+    """The schedulable jobs in scheduling order, read a page at a time.
+
+    Each page leaves out what the pass can no longer start: experiments at
+    their concurrency cap, and jobs that need a GPU once no GPU has room (a
+    pinned job goes to its GPUs even then, so not while there are pins).  Both
+    only grow during a pass, so nothing left out would have started.  A long
+    queue then costs a pass only the part of it that can still run, not a read
+    of all of it after every result.
+    """
+    after: tuple[int, float, int] | None = None
+    while True:
+        exclude = sorted(eid for eid, cap in caps.items() if cap and running.get(eid, 0) >= cap)
+        page = await schedulable_page(db, after=after, exclude=exclude,
+                                      cpu_only=not state.pins and not gpu_room(), limit=_SCHEDULE_PAGE)
+        for job in page:
+            yield job
+        if len(page) < _SCHEDULE_PAGE:
+            return
+        last = page[-1]
+        after = (last.priority, last.submit_time, last.job_key)
+
+
+def _placement_limits(controls: "dict[str, Any] | str | None") -> dict[str, Any]:
+    """An experiment's WORKERS, GPU_TYPE and EXCLUSIVE (those set) from its controls, parsed or JSON."""
+    if isinstance(controls, str):
         try:
-            controls = json.loads(job.controls)
+            controls = json.loads(controls)
         except ValueError:
-            continue
-        lim = {k: controls[k] for k in keys if isinstance(controls, dict) and controls.get(k)}
-        if lim:
-            out[job.experiment_id] = lim
-    return out
+            return {}
+    if not isinstance(controls, dict):
+        return {}
+    return {k: controls[k] for k in ("run_on", "gpu_type", "exclusive") if controls.get(k)}
 
 
 def _allowed_gpus(wc: WorkerConn, lim: dict[str, Any]) -> list[int] | None:
@@ -2571,7 +2428,7 @@ def _pinned_placement(
     A pin ignores ``max_jobs_per_gpu``: whoever chose the GPU chose to share it.
     """
     wc = state.workers.get(pin.worker_id)
-    if wc is None or wc.status != "connected" or job.nodes_per_run > 1:
+    if wc is None or not wc.schedulable or job.nodes_per_run > 1:
         return None
     if len(pin.gpus) != job.gpus_per_run or not set(pin.gpus) <= set(wc.usable_gpus):
         return None
@@ -2608,30 +2465,32 @@ def _place(
 ) -> list[tuple[WorkerConn, list[int]]] | None:
     """Choose a worker and GPUs for each node of *job*, or ``None`` if it does not fit.
 
-    Each worker offers its best GPU group.  The offers are ranked by how busy
-    their GPUs are, then by how busy the whole worker is.  "spread" takes the
-    least busy and "pack" the busiest.  Ties keep connection order.  With
-    *pools*, only the workers in it are used, and only the GPUs it lists.
+    Each worker offers its least busy GPU group, and the offers are ranked
+    least busy GPUs first, so a GPU is shared only when no worker has an idle
+    one.  Among equally busy GPUs, "spread" takes the least busy worker and
+    "pack" the busiest, which fills one machine before starting the next.
+    Ties keep connection order.  With *pools*, only the workers in it are
+    used, and only the GPUs it lists.
     """
-    spread = placement == "spread"
+    sign = 1 if placement == "spread" else -1
     offers: list[tuple[tuple[int, float], WorkerConn, list[int]]] = []
     for wc in workers:
         if pools is not None and wc.worker_id not in pools:
             continue
         occ = occupancy[wc.worker_id]
         gpus = _find_gpu_group(wc, job.gpus_per_run, topos[wc.worker_id],
-                               occupancy=occ, spread=spread,
+                               occupancy=occ,
                                pool=pools[wc.worker_id] if pools is not None else None)
         if gpus is None:
             continue
         gpu_load = max((occ[g] for g in gpus), default=0)
         worker_load = on_worker[wc.worker_id] / max(1, len(wc.usable_gpus))
-        offers.append(((gpu_load, worker_load), wc, gpus))
+        offers.append(((gpu_load, sign * worker_load), wc, gpus))
     n_nodes = max(1, job.nodes_per_run)
     if len(offers) < n_nodes:
         return None
-    # Sorting is stable, also when reversed, so ties keep connection order.
-    offers.sort(key=lambda o: o[0], reverse=not spread)
+    # Sorting is stable, so ties keep connection order.
+    offers.sort(key=lambda o: o[0])
     return [(wc, gpus) for _, wc, gpus in offers[:n_nodes]]
 
 
@@ -2655,6 +2514,8 @@ async def _dispatch_locked(
     )
     if claimed is None:
         return False  # no longer pending
+    if claimed.attempt > 1:
+        _set_aside_old_artifacts(state, job.experiment_id, job.run_id)
     run = InFlightRun.from_job(
         claimed, primary=primary.worker_id,
         nodes={wc.worker_id: gpus for wc, gpus in placements},
@@ -2713,14 +2574,13 @@ def _find_gpu_group(
     topo: dict[tuple[int, int], int],
     *,
     occupancy: dict[int, int],
-    spread: bool,
     pool: list[int] | None = None,
 ) -> list[int] | None:
     """Find *gpus_needed* GPUs on *wc* with room for another job, or ``None``.
 
     Per-GPU packing is bounded by the worker's ``max_jobs_per_gpu`` (0 =
-    unlimited).  Takes the least busy GPUs when *spread*, otherwise the
-    busiest, and among GPUs equally suitable prefers topologically close ones.
+    unlimited).  Takes the least busy GPUs, and among GPUs equally suitable
+    prefers topologically close ones.
     CPU-only jobs (``gpus_needed == 0``) get ``[]``.  *pool* narrows the
     GPUs to choose from (default: the worker's usable GPUs).
     """
@@ -2731,7 +2591,7 @@ def _find_gpu_group(
     if len(free) < gpus_needed:
         return None
     # Sorting is stable, so GPUs at the same load stay in device order.
-    free.sort(key=lambda g: occupancy[g], reverse=not spread)
+    free.sort(key=lambda g: occupancy[g])
     # Go only as far past the best load level as the group needs.
     level = occupancy[free[gpus_needed - 1]]
     pool = free[:gpus_needed] + [g for g in free[gpus_needed:] if occupancy[g] == level]
@@ -2739,130 +2599,8 @@ def _find_gpu_group(
 
 
 # ===============================================================================
-# Artifact sync and SSH reverse tunnels
+# SSH reverse tunnels
 # ===============================================================================
-
-
-@contextlib.contextmanager
-def _private_ssh_agent(ssh_key: str) -> Iterator[str]:
-    """Run an ssh-agent holding only *ssh_key*; yield its socket path.
-
-    parsync has no option for an identity file.  It does try the agent first,
-    so this is how a worker's ``ssh_key`` reaches it.  The user's own ssh
-    config and agent are left alone.  The agent is stopped on exit.
-    """
-    if shutil.which("ssh-agent") is None or shutil.which("ssh-add") is None:
-        raise RuntimeError("ssh-agent and ssh-add are needed to sync with ssh_key")
-    tmp = tempfile.mkdtemp(prefix="mlsweep-agent-")
-    sock = os.path.join(tmp, "agent.sock")
-    agent = subprocess.Popen(
-        ["ssh-agent", "-D", "-a", sock],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    )
-    try:
-        deadline = time.monotonic() + 5.0
-        while not os.path.exists(sock):
-            if agent.poll() is not None or time.monotonic() > deadline:
-                raise RuntimeError("ssh-agent did not start")
-            time.sleep(0.02)
-        added = subprocess.run(
-            ["ssh-add", "-q", os.path.expanduser(ssh_key)],
-            stdin=subprocess.DEVNULL, capture_output=True,
-            env={**os.environ, "SSH_AUTH_SOCK": sock, "SSH_ASKPASS_REQUIRE": "never"},
-            timeout=10,
-        )
-        if added.returncode != 0:
-            raise RuntimeError(
-                f"ssh-add {ssh_key} failed: {added.stderr.decode(errors='replace').strip()}")
-        yield sock
-    finally:
-        agent.terminate()
-        try:
-            agent.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            agent.kill()
-            agent.wait()
-        shutil.rmtree(tmp, ignore_errors=True)
-
-
-# The files a run writes at the top of its scratch dir, beside artifacts/.
-_RUN_FILES = ("metrics.jsonl", "training.log")
-
-
-def _rsync_sync(
-    worker_host: str,
-    remote_scratch: str,
-    local_run_dir: str,
-    run_id: str,
-    password: str | None = None,
-    ssh_key: str | None = None,
-) -> bool:
-    """Synchronous artifact sync (runs in executor thread).  Returns True on success."""
-    ok = True
-    if worker_host == "localhost":
-        os.makedirs(local_run_dir, exist_ok=True)
-        src_artifacts = os.path.join(remote_scratch, "artifacts")
-        dst_artifacts = os.path.join(local_run_dir, "artifacts")
-        # Compared resolved: the same directory under two spellings would be
-        # deleted here before it is copied.
-        same_dir = os.path.realpath(remote_scratch) == os.path.realpath(local_run_dir)
-        if not same_dir and os.path.isdir(src_artifacts):
-            try:
-                if os.path.exists(dst_artifacts):
-                    shutil.rmtree(dst_artifacts)
-                shutil.copytree(src_artifacts, dst_artifacts, symlinks=True)  # as parsync -l: never copy what a link points at
-            except OSError as e:
-                ok = False
-                print(f"  {_YELLOW}WARN{_RESET}  parsync failed for {run_id}: {e}")
-        for fname in _RUN_FILES:
-            src_f = os.path.join(remote_scratch, fname)
-            dst_f = os.path.join(local_run_dir, fname)
-            if same_dir:
-                continue
-            try:
-                if os.path.isfile(src_f):
-                    shutil.copy2(src_f, dst_f)
-                elif os.path.exists(dst_f):
-                    os.remove(dst_f)  # an earlier attempt's
-            except OSError as e:
-                ok = False
-                print(f"  {_YELLOW}WARN{_RESET}  copy {fname} failed for {run_id}: {e}")
-    else:
-        # parsync never deletes, so drop the run's own files first.  Otherwise
-        # an attempt that never wrote one would leave an earlier attempt's in
-        # place.  The worker holds the current copies.  (Never when both paths
-        # are the same, as with an ssh alias for this machine.)
-        if os.path.realpath(local_run_dir) != os.path.realpath(remote_scratch):
-            for fname in _RUN_FILES:
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(os.path.join(local_run_dir, fname))
-        env = os.environ.copy()
-        if password:
-            env["PARSYNC_SSH_PASSWORD"] = password
-        with contextlib.ExitStack() as stack:
-            if ssh_key:
-                try:
-                    env["SSH_AUTH_SOCK"] = stack.enter_context(_private_ssh_agent(ssh_key))
-                except (OSError, RuntimeError, subprocess.SubprocessError) as e:
-                    print(f"  {_YELLOW}WARN{_RESET}  parsync failed for {run_id}: {e}")
-                    return False
-            result = subprocess.run(
-                [
-                    parsync_bin(),
-                    "-rlu",
-                    f"{worker_host}:{remote_scratch}/",
-                    f"{local_run_dir}/",
-                ],
-                capture_output=True,
-                env=env,
-            )
-        if result.returncode != 0:
-            ok = False
-            print(
-                f"  {_YELLOW}WARN{_RESET}  parsync failed for {run_id}: "
-                f"{result.stderr.decode(errors='replace').strip()}"
-            )
-    return ok
 
 
 def _load_prctl() -> Callable[..., int] | None:

@@ -285,7 +285,7 @@ def test_trace_list_and_events(mgr, page):
 
     # An event: inspect it or copy a way back to it.
     assert _right_click(page, '#ledger tr.event[data-seq="2"] .content-col')
-    assert _ctx_menu(page) == ["Inspect", "Copy text", "Copy note link", "Copy note reference"]
+    assert _ctx_menu(page) == ["Inspect", "Copy text", "Copy note link", "Copy note reference", "Copy as embed"]
     page.eval("[...document.querySelectorAll('.ml-ctx-item')].find(b => b.textContent.startsWith('Inspect')).click()")
     page.wait_for("document.getElementById('inspector').classList.contains('open')")
 

@@ -60,3 +60,31 @@ def test_flush_saves_waits_for_an_in_flight_save(mgr):
         assert body["content"] == "new text\n"
     finally:
         page.close()
+
+
+def test_a_sync_that_rewrites_the_open_live_block_is_not_reverted(mgr):
+    """A push rewrote the block open in Live (with nothing typed in it).  Closing
+    the block must not write the old text back over the pushed version."""
+    path = f"sync-open-block-{uid('note')}.md"
+    old, new = "# Title\n\nold section\n", "# Title\n\npushed rewrite\n"
+    first = ok(mgr, "PUT", "/api/notes/file", {"path": path, "content": old, "base_hash": None})
+    page = Browser(CHROME)
+    try:
+        page.goto(static_url(mgr, "notes.html", path=path))
+        tab = f"S.tabs.find(t => t.path === {json.dumps(path)})"
+        page.wait_for(f"{tab} && {tab}.live && !{tab}.saving")
+        page.eval(f"lvEdit({tab}.live, 1); true")
+        page.wait_for(f"{tab}.live.editing === 1 && {tab}.live.ta && {tab}.live.ta.value === 'old section'")
+        # Someone else's push rewrites that block on the manager.
+        ok(mgr, "PUT", "/api/notes/file", {"path": path, "content": new, "base_hash": first["hash"]})
+        page.eval("window.__synced = false; loadTree().then(checkOpenTabs).then(() => { window.__synced = true; }); true")
+        page.wait_for(f"window.__synced === true && {tab}.doc.getValue() === {json.dumps(new)}")
+        page.wait_for(f"{tab}.live.editing < 0 || {tab}.live.ta.value === 'pushed rewrite'")
+        # The reader clicks away: whatever is open closes and any save goes out.
+        page.eval(f"if ({tab}.live.editing >= 0) lvCommit({tab}.live); flushSaves(); true")
+        time.sleep(1.5)
+        page.wait_for(f"!{tab}.saving && !{tab}.dirty")
+        status, body = call(mgr, "GET", f"/api/notes/file?path={path}")
+        assert status == 200 and body["content"] == new
+    finally:
+        page.close()

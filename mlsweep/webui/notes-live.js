@@ -90,7 +90,7 @@ function lvRenderBlock(el, b, path, ctx) {
     fnNumbers: ctx && ctx.numbers,
   });
   const visible = el.textContent.trim() !== "" ||
-    el.querySelector("img,hr,iframe,svg,table,canvas,.katex,.embed-note,.nb-block,.footnotes,input");
+    el.querySelector("img,hr,iframe,video,audio,svg,table,canvas,.katex,.embed-note,.nb-block,.footnotes,input");
   if (!visible) lvGhost(el, b);
 }
 // Blocks that render to nothing (comments, link definitions) show their source, greyed.
@@ -321,9 +321,10 @@ function lvKey(L, e) {
 function lvMouseDown(L, e) {
   if (e.button !== 0) return;
   if (e.target.closest("textarea")) return;
-  // Links, experiment chips, checkboxes and the chart itself act; the rest
+  // Links, experiment chips, checkboxes, players, tables, the chart and the
+  // code, diff and trace boxes act (or select text); the rest
   // edits.  A chart's header is still inside the block, so clicking it edits.
-  if (e.target.closest("a, input, button, .nb-legend, .nb-table, .embed-note .embed-title, .nb-chart, .nb-srcbox, .nb-diffbox")) return;
+  if (e.target.closest("a, input, button, video, audio, .nb-legend, .nb-table, .embed-note .embed-title, .nb-chart, .nb-srcbox, .nb-diffbox, .nb-tracebox, .fp-table-root")) return;
   const blk = e.target.closest(".lv-block");
   if (blk) {
     e.preventDefault();
@@ -487,9 +488,19 @@ function lvSuspend(t) {
 }
 // After a redraw: reopen it where its original text now is.
 function lvResume(L, s) {
-  let i = L.doc.blocks.findIndex(b => lvSrc(b) === s.orig);
-  if (i < 0) i = Math.min(s.index, L.doc.blocks.length - 1);
-  if (i < 0) return;
+  const i = L.doc.blocks.findIndex(b => lvSrc(b) === s.orig);
+  if (i < 0) {
+    // The change rewrote the block that was open.  Reopening another block
+    // with the old text would write that text over the new version when it
+    // closes, a silent revert.  Leave it closed: the new text stands.  Text
+    // typed and not yet saved can't be lost here, since typing marks the tab
+    // dirty and a dirty tab gets the conflict banner instead of the new text.
+    if (s.value !== s.orig) {
+      navigator.clipboard?.writeText(s.value).catch(() => {});
+      toast("The block you had open was changed by sync. Your text is on the clipboard.", "err");
+    }
+    return;
+  }
   lvEdit(L, i);
   L.ta.value = s.value;
   lvAutosize(L.ta);

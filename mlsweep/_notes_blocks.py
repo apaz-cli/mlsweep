@@ -212,8 +212,19 @@ def _as_int(value: Any, name: str, *, minimum: int, maximum: int) -> int:
     return n
 
 
-def parse_spec(raw: str) -> dict[str, Any]:
-    """A block body as a dict.  Raises :class:`SpecError` on anything unusable."""
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def parse_spec(raw: str, *, coerce: bool = True) -> dict[str, Any]:
+    """A block body as a dict.  Raises :class:`SpecError` on anything unusable.
+
+    With ``coerce=False`` a ``key: value`` line's value stays text (quotes
+    stripped), for a block whose values are ids that can look like numbers.
+    """
     if not isinstance(raw, str):
         raise SpecError("spec must be text")
     if len(raw.encode("utf-8", "replace")) > MAX_SPEC_BYTES:
@@ -239,7 +250,7 @@ def parse_spec(raw: str) -> dict[str, Any]:
         key, sep, val = line.partition(":")
         if not sep:
             raise SpecError(f"line {lineno}: expected `key: value`, got {line!r}")
-        spec[key.strip().lower().replace("-", "_")] = _scalar(val)
+        spec[key.strip().lower().replace("-", "_")] = _scalar(val) if coerce else _unquote(val)
     if not spec:
         raise SpecError("the block has no keys")
     return spec

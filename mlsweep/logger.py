@@ -246,7 +246,7 @@ class MLSweepLogger:
         self._send({"type": "heartbeat", "run_id": self._run_id, "experiment": self._experiment})
 
     def sync(self) -> None:
-        """Fire-and-forget: signal the worker to rsync artifacts to the controller."""
+        """Fire-and-forget: signal the worker to push the run's outputs to the manager."""
         self._send({"type": "sync", "run_id": self._run_id, "experiment": self._experiment})
 
     def close(self) -> None:

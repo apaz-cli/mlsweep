@@ -176,7 +176,7 @@
     // Preview / actions pane
     if (sel) {
       const acts = itemActions(sel);
-      const actionHtml = `<div class="pal-actions">${acts.map((a, i) => `<button class="pal-action ${actionMode && i === actionIndex ? "sel" : ""}" data-action="${i}"><span>${esc(a.icon || "›")}</span>${esc(a.label)}</button>`).join("")}</div>`;
+      const actionHtml = `<div class="pal-actions">${acts.map((a, i) => `<button class="pal-action ${actionMode && i === actionIndex ? "sel" : ""}" data-action="${i}" title="${esc(a.title || a.label)}"><span>${esc(a.icon || "›")}</span>${esc(a.label)}</button>`).join("")}</div>`;
       previewEl.innerHTML = `<div class="pal-preview-kind">${esc(sel.kind)}</div>${sel.preview || `<div class="sp-title">${esc(sel.title || "")}</div><div class="sp-body">${esc(sel.sub || "")}</div>`}${actionHtml}`;
     } else {
       previewEl.innerHTML = `<div class="pal-empty">Type to search.</div>`;

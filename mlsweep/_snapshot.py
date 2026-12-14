@@ -18,6 +18,7 @@ project has it, is recorded beside the snapshot by the client as provenance.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import hashlib
 import io
 import json
@@ -718,3 +719,189 @@ def diff_manifests(old: Manifest, new: Manifest, prefix: str | None = None) -> T
 def looks_binary(data: bytes) -> bool:
     """A NUL byte in the first 8 KB, as git decides."""
     return b"\0" in data[:8192]
+
+
+# ── Many objects in one request ───────────────────────────────────────────────
+#
+# Over a slow link, one request per object is bound by the round trip: a
+# repo of a few thousand small files took minutes to reach a worker behind an
+# SSH jump host, though its bytes took seconds.  So objects also travel many
+# to a request, as a stream of frames:
+#
+#   b"O" + hash (64 hex) + b"r" or b"z"   an object follows, raw or zlib-compressed
+#   b"D" + length (u32, big-endian) + bytes   a piece of it
+#   b"E"                                  the end of it
+#   b"M" + hash                           the sender lacks this one
+#
+# The manager sends what it stores compressed as it stores it.  The receiver
+# checks each object against its hash before keeping it.
+
+_FRAME_PIECE = 1 << 20
+
+
+def _frames(h: str, flag: bytes, pieces: Iterable[bytes]) -> Iterator[bytes | memoryview]:
+    """One object's frames: its header, its *pieces* (cut to _FRAME_PIECE), its end."""
+    yield b"O" + h.encode() + flag
+    for piece in pieces:
+        view = memoryview(piece)
+        for i in range(0, len(view), _FRAME_PIECE):
+            part = view[i:i + _FRAME_PIECE]
+            yield b"D" + len(part).to_bytes(4, "big")
+            yield part
+    yield b"E"
+
+
+def object_frames(store: ObjectStore, hashes: Iterable[str]) -> Iterator[bytes | memoryview]:
+    """The frames that carry *hashes* out of *store*, as they are stored."""
+    for h in hashes:
+        path = store.locate(h)
+        try:
+            f = open(path, "rb") if path is not None else None
+        except OSError:
+            f = None
+        if path is None or f is None:
+            yield b"M" + h.encode()
+            continue
+        with f:
+            yield from _frames(h, b"z" if path.name.endswith(_COMPRESSED_SUFFIX) else b"r",
+                               iter(functools.partial(f.read, _FRAME_PIECE), b""))
+
+
+def raw_frames(h: str, pieces: Iterable[bytes]) -> Iterator[bytes | memoryview]:
+    """The frames that carry one object given as its raw *pieces*."""
+    return _frames(validate_object_hash(h), b"r", pieces)
+
+
+def frame_blocks(frames: Iterable[bytes | memoryview], size: int = _FRAME_PIECE) -> Iterator[bytes]:
+    """*frames* joined into blocks of about *size* bytes, to send with fewer writes."""
+    block = bytearray()
+    for frame in frames:
+        block += frame
+        if len(block) >= size:
+            yield bytes(block)
+            block.clear()
+    if block:
+        yield bytes(block)
+
+
+def batches(sizes: dict[str, int], max_bytes: int, max_objects: int) -> list[list[str]]:
+    """*sizes*' hashes in groups of at most *max_objects* and about *max_bytes*
+    (an object larger than that goes alone), largest first, for sending many to a request."""
+    out: list[list[str]] = []
+    current: list[str] = []
+    total = 0
+    for h, n in sorted(sizes.items(), key=lambda kv: -kv[1]):
+        if current and (total + n > max_bytes or len(current) >= max_objects):
+            out.append(current)
+            current, total = [], 0
+        current.append(h)
+        total += n
+    if current:
+        out.append(current)
+    return out
+
+
+class TooLarge(ValueError):
+    """An object in a frame stream is larger than the receiver takes."""
+
+
+class FrameReader:
+    """Keeps the objects of a frame stream in *store*; feed it the stream in pieces.
+
+    ``stored`` and ``missing`` list the hashes that came and those the sender
+    lacked.  An object larger than *max_object_bytes* (0: no limit), one that
+    does not hash to its name, or a malformed stream raises ValueError
+    (TooLarge for the size, HashMismatch for the hash).
+    """
+
+    def __init__(self, store: ObjectStore, max_object_bytes: int = 0) -> None:
+        self.store = store
+        self.max_object_bytes = max_object_bytes
+        self.stored: list[str] = []
+        self.missing: list[str] = []
+        self.bytes = 0
+        self._buf = bytearray()
+        self._writer: ObjectWriter | None = None
+        self._inflate: Any = None
+
+    def feed(self, data: bytes) -> None:
+        self._buf += data
+        buf = self._buf
+        pos = 0
+        try:
+            while pos < len(buf):
+                kind = bytes(buf[pos:pos + 1])
+                if kind in (b"O", b"M"):
+                    need = 1 + 64 + (1 if kind == b"O" else 0)
+                    if len(buf) - pos < need:
+                        break
+                    h = validate_object_hash(buf[pos + 1:pos + 65].decode("ascii", "replace"))
+                    if kind == b"M":
+                        self.missing.append(h)
+                    else:
+                        if self._writer is not None:
+                            raise ValueError("an object began inside another")
+                        flag = bytes(buf[pos + 65:pos + 66])
+                        if flag not in (b"r", b"z"):
+                            raise ValueError(f"unknown object encoding {flag!r}")
+                        self._writer = self.store.writer(h)
+                        self._inflate = zlib.decompressobj() if flag == b"z" else None
+                    pos += need
+                elif kind == b"D":
+                    if len(buf) - pos < 5:
+                        break
+                    n = int.from_bytes(buf[pos + 1:pos + 5], "big")
+                    if n > _FRAME_PIECE:
+                        # Senders cut pieces at this size; a larger one would be buffered whole.
+                        raise ValueError(f"a piece of {n} bytes, more than {_FRAME_PIECE}")
+                    if len(buf) - pos < 5 + n:
+                        break
+                    if self._writer is None:
+                        raise ValueError("data outside an object")
+                    with memoryview(buf) as view:
+                        piece = bytes(view[pos + 5:pos + 5 + n])
+                    if self._inflate is None:
+                        self._write(piece)
+                    else:
+                        # Inflated a piece at a time, so a small piece cannot
+                        # expand past the object limit in memory.
+                        self._write(self._inflate.decompress(piece, _FRAME_PIECE))
+                        while self._inflate.unconsumed_tail:
+                            self._write(self._inflate.decompress(self._inflate.unconsumed_tail, _FRAME_PIECE))
+                    pos += 5 + n
+                elif kind == b"E":
+                    if self._writer is None:
+                        raise ValueError("an object ended that never began")
+                    if self._inflate is not None:
+                        self._write(self._inflate.flush())
+                    w, self._writer = self._writer, None
+                    try:
+                        self.stored.append(w.commit())
+                    finally:
+                        w.abort()
+                    pos += 1
+                else:
+                    raise ValueError(f"unknown frame {kind!r}")
+        except BaseException:
+            self.abort()
+            raise
+        finally:
+            del buf[:pos]
+
+    def _write(self, data: bytes) -> None:
+        assert self._writer is not None
+        self._writer.write(data)
+        self.bytes += len(data)
+        if self.max_object_bytes and self._writer.size > self.max_object_bytes:
+            raise TooLarge(f"object larger than {self.max_object_bytes} bytes")
+
+    def close(self) -> None:
+        """The stream has ended: anything left over is an error."""
+        if self._writer is not None or self._buf:
+            self.abort()
+            raise ValueError("the stream ended inside an object")
+
+    def abort(self) -> None:
+        if self._writer is not None:
+            self._writer.abort()
+            self._writer = None

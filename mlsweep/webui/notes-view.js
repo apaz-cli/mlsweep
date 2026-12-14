@@ -21,6 +21,7 @@ function saveTabs() {
 
 const TAB_ICONS = { graph: () => ICONS.graph, diff: () => ICONS.diff, version: () => ICONS.diff, term: () => ICONS.term };
 function renderTabs() {
+  updateNavButtons();
   if (TabDrag) { stripsStale = true; return; }
   for (const g of Groups.values()) renderStrip(g);
 }
@@ -81,7 +82,7 @@ function activate(id, { pushNav = true } = {}) {
   const prev = activeTab();
   const hidden = tabById(g.active);
   if (hidden && hidden.id !== id) stashScroll(hidden);
-  if (pushNav && prev && prev.id !== id && prev.path) { S.navBack.push({ type: prev.type, path: prev.path }); S.navFwd = []; }
+  if (pushNav && prev && prev.id !== id && prev.path) pushNavBack(prev.path);
   g.active = id;
   S.focus = g.id;
   markFocus();
@@ -129,10 +130,11 @@ async function openFile(path, { newTab: inNew = false, mode = null, line = null,
     const g = focusedGroup();
     const cur = activeTab();
     const kind = kindOf(path);
-    const defMode = kind === "text" ? "source" : "live";
+    const defMode = kind === "text" && !isTablePath(path) ? "source" : "live";
     if (cur && cur.type === "file" && !inNew && !cur.dirty) {
       stashScroll(cur);
-      if (pushNav && cur.path) { S.navBack.push({ type: "file", path: cur.path }); S.navFwd = []; }
+      if (pushNav && cur.path) pushNavBack(cur.path);
+      MLFilePreview.dropOwner(cur.id);   // its video, if it was one, stops with it
       Object.assign(cur, newTab({ id: cur.id, group: cur.group, path, title: titleFor(path), kind, mode: mode || defMode }));
       t = cur;
       pushNav = false;
@@ -248,13 +250,33 @@ async function checkOpenTabs() {
   }
 }
 
+// Back and Forward ([ and ]), like a browser's, over the notes viewed in any pane.
+// Leaving a note records it; going somewhere new clears Forward.  The same
+// note twice in a row is recorded once.
+function pushNavBack(path) {
+  const top = S.navBack[S.navBack.length - 1];
+  if (!top || top.path !== path) S.navBack.push({ type: "file", path });
+  S.navFwd = [];
+}
+// A history entry worth going to: a file that still exists and is not the one shown.
+function navTarget(e, cur) { return e.type === "file" && S.fileMap.has(e.path) && e.path !== cur; }
 function navigate(dir) {
   const from = dir < 0 ? S.navBack : S.navFwd, to = dir < 0 ? S.navFwd : S.navBack;
+  const cur = activeTab() && activeTab().path;
   while (from.length) {
     const target = from.pop();
-    const cur = activeTab();
-    if (cur && cur.path) to.push({ type: cur.type, path: cur.path });
-    if (target.type === "file" && S.fileMap.has(target.path)) { openFile(target.path, { pushNav: false }); return; }
+    if (!navTarget(target, cur)) continue;   // gone, or where we are: skip it
+    if (cur && (!to.length || to[to.length - 1].path !== cur)) to.push({ type: "file", path: cur });
+    openFile(target.path, { pushNav: false });
+    return;
+  }
+}
+// Each pane's tab arrows, greyed out when it has no other tab to go to.
+function updateNavButtons() {
+  for (const g of Groups.values()) {
+    const none = g.tabs.length < 2;
+    g.root.querySelector(".btn-back").disabled = none;
+    g.root.querySelector(".btn-fwd").disabled = none;
   }
 }
 // ── Rendering a group's active tab ─────────────────────────────────────────────
@@ -277,6 +299,7 @@ function disposeTab(t) {
   clearTimeout(autosave.get(t.id));
   autosave.delete(t.id);
   const d = tabType(t).dispose; if (d) d(t);
+  MLFilePreview.dropOwner(t.id);   // a video it left playing out of sight stops
 }
 function renderActive(opts = {}) { const g = focusedGroup(); if (g) renderGroup(g, opts); }
 function renderGroup(g, { keepEditor = false } = {}) {
@@ -286,6 +309,8 @@ function renderGroup(g, { keepEditor = false } = {}) {
   const focused = g.id === S.focus;
   const right = () => { if (focused) refreshRight(); };
   if (!keepEditor || !t || t.type !== "file") g.editor.detach();
+  MLFilePreview.keepMedia(view);   // a playing video plays on through the redraw
+  if (t) MLFilePreview.setOwner(t.id);
   view.innerHTML = "";
   renderBanner(t, g);
   if (!S.enabled) { toolbar.classList.add("hidden"); if (S.enabled === false && focused) showSetup(); return; }
@@ -301,8 +326,8 @@ function renderGroup(g, { keepEditor = false } = {}) {
   const k = t.kind;
   const ed = g.editor;
   if ((k === "md" || k === "text") && t.doc) {
-    if (k === "text" && t.mode !== "source") t.mode = "source";
-    if (t.mode === "live") view.append(livePane(t));
+    if (k === "text" && t.mode !== "source" && !isTableTab(t)) t.mode = "source";
+    if (t.mode === "live") view.append(k === "md" ? livePane(t) : tablePane(t));
     else if (t.mode === "source") view.append(ed.attach(t));
     else view.append(ed.attach(t), el("div", "split-divider"), readerPane(t));
     if (t.mode !== "live") ed.refresh(t);
@@ -314,6 +339,18 @@ function renderGroup(g, { keepEditor = false } = {}) {
   } else if (k === "pdf") {
     const f = el("iframe", "pdf-view"); f.src = rawURL(t.path); f.title = t.path;
     const p = el("div", "vpane"); p.style.overflow = "hidden"; p.append(f); view.append(p);
+  } else if (k === "video" || k === "audio") {
+    const p = el("div", "vpane media-view");
+    p.append(MLFilePreview.media(rawURL(t.path) + "&v=" + (t.hash || t.meta.mtime), k)); view.append(p);
+  } else if (k === "model" && MLModelPreview.isModel(t.path)) {
+    const p = el("div", "vpane model-view");
+    const head = el("div", "model-head");
+    head.append(el("span", "name", basename(t.path)), el("span", "meta", fmtSize(t.meta.size)));
+    const a = el("a", "mini-btn", "Download"); a.href = rawURL(t.path, "&download=1"); a.download = basename(t.path);
+    head.append(a);
+    const box = el("div");
+    p.append(head, box); view.append(p);
+    MLModelPreview.render(rawURL(t.path), box, false, { info: `/api/notes/file-info?path=${q(t.path)}` });
   } else {
     const p = el("div", "vpane");
     const card = el("div", "file-card");
@@ -345,20 +382,27 @@ function renderCrumbs(t) {
   if (t.meta && t.meta.protected) { const b = el("span", "lockbadge", "🔒"); b.title = "Protected: an original. By convention, files here are added and not changed."; c.append(b); }
 }
 function renderModeSeg(t) {
-  // Live, Source and Split are ways to read a note.  Other files are simply
-  // themselves: text/code in the editor, images and PDFs in place.
-  const note = t.kind === "md" && !!t.doc;
+  // Live, Source and Split are ways to read a note, and a CSV or TSV file
+  // reads the same way with a table for Live.  Other files are simply
+  // themselves: text/code in the editor, images, PDFs and media in place.
+  const table = isTableTab(t);
+  const note = (t.kind === "md" || table) && !!t.doc;
   const seg = groupOf(t).modeSeg;
   seg.querySelectorAll("button").forEach(b => {
     b.classList.toggle("on", b.dataset.mode === t.mode);
     b.disabled = false;
+    if (b.dataset.mode === "live") {
+      b.dataset.title ??= b.title;
+      b.textContent = table ? "Table" : "Live";
+      b.title = table ? "The file as a table; click a column heading to sort (E toggles with Source)" : b.dataset.title;
+    }
   });
   seg.style.display = note ? "" : "none";
 }
 function setMode(mode) {
   const t = activeTab();
   if (!t || t.type !== "file" || !t.doc) return;
-  if (t.kind === "text" && mode !== "source") return;
+  if (t.kind === "text" && mode !== "source" && !isTableTab(t)) return;
   stashScroll(t);
   t.mode = mode;
   renderActive(); saveTabs();
@@ -599,7 +643,7 @@ function countFigures(text) {
   for (const line of text.split("\n")) {
     if (fence) {
       if (line.trim().startsWith(fence) && line.trim().replace(/[`~]/g, "") === "") {
-        if (/^mlsweep-(chart|table|code|diff)$/.test(lang) && hasCaption) {
+        if (/^mlsweep-(chart|table|code|diff|trace)$/.test(lang) && hasCaption) {
           if (lang === "mlsweep-table") table++; else fig++;
         }
         fence = null; lang = ""; hasCaption = false;
@@ -673,6 +717,7 @@ function renderMarkdown(text, srcPath, container, opts = {}) {
   } finally {
     FN = prev;
   }
+  MLFilePreview.keepMedia(container);
   container.innerHTML = html;
   if (fm) {
     const props = propsEl(fm.split("\n"));
@@ -834,6 +879,15 @@ function postProcess(root, srcPath, depth, opts = {}) {
       sp.replaceWith(img);
     } else if (k === "pdf") {
       const f = el("iframe", "embed-pdf"); f.src = rawURL(hit); f.title = hit; sp.replaceWith(f);
+    } else if (k === "video" || k === "audio") {
+      const m = MLFilePreview.media(rawURL(hit), k); m.title = hit; m.classList.add("embed-media"); sp.replaceWith(m);
+    } else if (k === "text" && isTablePath(hit) && depth < 2) {
+      const box = el("div", "embed-note embed-table");
+      const tt = el("div", "embed-title", "↳ " + basename(hit)); tt.onclick = () => openFile(hit); box.append(tt);
+      const inner = el("div", "embed-body"); box.append(inner); sp.replaceWith(box);
+      api(`/api/notes/file?path=${q(hit)}&history=0`).then(m => {
+        inner.append(MLFilePreview.table(m.content || "", hit, { maxRows: 50 }));
+      }).catch(() => { inner.textContent = "(could not load)"; });
     } else if (k === "md" && depth < 2) {
       const box = el("div", "embed-note");
       const tt = el("div", "embed-title", "↳ " + titleFor(hit)); tt.onclick = () => openFile(hit); box.append(tt);
@@ -974,10 +1028,11 @@ function linkExperiments(root) {
 // The rendered side of split mode.
 function readerPane(t) {
   const pane = el("div", "vpane reader");
-  const doc = el("article", "doc");
+  const doc = el("article", isTableTab(t) ? "doc doc-table" : "doc");
   pane.append(doc);
   const text = t.doc ? t.doc.getValue() : (t.meta.content || "");
   if (t.kind === "md") renderMarkdown(text, t.path, doc);
+  else if (isTableTab(t)) doc.append(MLFilePreview.table(text, t.path));
   else { const pre = el("pre"); const code = el("code"); code.textContent = text; pre.append(code); doc.append(pre); }
   doc.addEventListener("click", e => onDocClick(e, t));
   doc.addEventListener("change", e => onTaskToggle(e, t));
@@ -986,10 +1041,22 @@ function readerPane(t) {
   });
   t.rerender = debounce(() => {
     const st = pane.scrollTop;
-    renderMarkdown(t.doc.getValue(), t.path, doc);
+    if (isTableTab(t)) doc.replaceChildren(MLFilePreview.table(t.doc.getValue(), t.path));
+    else renderMarkdown(t.doc.getValue(), t.path, doc);
     pane.scrollTop = st;
     refreshOutline(t);
   }, 220);
+  return pane;
+}
+// A CSV or TSV file's Live mode: the file (as edited, if it is) as a table.
+const isTablePath = path => MLFilePreview.isTable(path);
+const isTableTab = t => t.kind === "text" && isTablePath(t.path || "");
+function tablePane(t) {
+  const pane = el("div", "vpane reader table-view");
+  const draw = () => pane.replaceChildren(MLFilePreview.table(t.doc.getValue(), t.path));
+  draw();
+  t.live = null;
+  t.rerender = debounce(() => { const st = pane.scrollTop, sl = pane.scrollLeft; draw(); pane.scrollTop = st; pane.scrollLeft = sl; }, 220);
   return pane;
 }
 function scrollToHeading(pane, heading) {

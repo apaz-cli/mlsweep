@@ -417,13 +417,13 @@ def test_bad_sweep_file(manager_server, tmp_path):
 
 def test_artifact_sweep_end_to_end(manager_with_worker, tmp_path):
     """Artifact sweep: jobs download a project tarball, write output files, and
-    those files are synced back to the manager's experiment output directory.
+    the worker pushes those files to the manager's experiment output directory.
 
     This exercises:
     - Artifact upload to the manager via the HTTP API (run_sweep.py)
     - MsgRun dispatched via a worker thread (worker.py threading change)
     - Artifact download from the manager's HTTP server (localhost tunnel path)
-    - Output file rsync from worker scratch to manager output dir
+    - Output push from worker scratch to the manager (mlsweep._outputs), after the result
     """
     server, url = manager_with_worker
     token = server.token
@@ -443,7 +443,14 @@ def test_artifact_sweep_end_to_end(manager_with_worker, tmp_path):
     done = [j for j in jobs if j["status"] == "done"]
     assert len(done) == 9, f"Expected 9 done jobs, got {len(done)}: {[j['status'] for j in jobs]}"
 
-    # Verify artifact files were synced back for every completed run.
+    # Outputs are pushed after each result, so they can trail the job's status.
+    deadline = time.time() + 60
+    while time.time() < deadline and any(
+            j.get("outputs_status") != "synced" for j in _experiment_jobs(url, token, EXP)):
+        time.sleep(0.5)
+    assert {j.get("outputs_status") for j in _experiment_jobs(url, token, EXP)} == {"synced"}
+
+    # Verify artifact files were pushed back for every completed run.
     # Output path: {mlsweep_dir}/experiments/{experiment_id}/{run_id}/artifacts/
     exp_output = server.mlsweep_dir / "experiments" / EXP
     for job in done:

@@ -139,7 +139,7 @@ def _build_help(include_banner: bool = False) -> str:
             ("unpause EXP", "undo pause"),
         ]),
         ("Cluster", [
-            ("workers [ls|add|rm|forget|set|update]", "list, connect, disconnect and tune workers"),
+            ("workers [ls|add|rm|forget|set|update|auto-update]", "list, connect, disconnect, tune and update workers"),
             ("scheduler [--placement P]", "show or set GPU placement (pack | spread)"),
             ("scheduler --pause [W|all]", "start no new jobs on a worker or anywhere (--unpause)"),
         ]),

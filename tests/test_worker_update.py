@@ -87,9 +87,10 @@ def test_worker_modules_are_what_the_worker_imports():
     assert set(WORKER_MODULES) - loaded == {"logger.py"}  # imported by runs, not the worker
 
 
-def test_a_local_worker_is_never_flagged(tmp_path):
-    """It runs the manager's own install; updating it could not change anything."""
-    assert not _outdated_after_hello(tmp_path, "localhost", "")
+def test_a_local_worker_with_other_code_is_flagged(tmp_path):
+    """It loaded the code when it started; a switch reloads it from disk."""
+    assert _outdated_after_hello(tmp_path, "localhost", "0123456789abcdef")
+    assert not _outdated_after_hello(tmp_path, "localhost", code_fingerprint())
 
 
 def test_retiring_a_worker_closes_its_tunnel(tmp_path):
@@ -128,7 +129,7 @@ def test_a_worker_that_fails_to_launch_is_listed_and_not_flagged(tmp_path):
     One that cannot start must still be listed, with the reason, and a failed
     ssh or install is not a sign of old code."""
     async def failing_launch(**kwargs):
-        raise mw.BootstrapError("copying the wheel failed on user@gpu1: Connection refused")
+        raise RuntimeError("worker failed to start on user@gpu1: ssh: connect to host gpu1 port 22: Connection refused")
 
     async def body():
         db = await aiosqlite.connect(tmp_path / "manager.db")
@@ -223,3 +224,35 @@ def test_a_hello_that_arrives_after_the_worker_was_removed_is_ignored(tmp_path):
             await db.close()
 
     asyncio.run(body())
+
+
+def test_rows_of_earlier_workers_on_a_configured_host_are_disconnected(tmp_path):
+    """A host's worker from an older config (another port) stays in the database.
+    Once the workers file has a live worker on that host, the old row is
+    disconnected, not left dead with its old error looking like a failure."""
+    async def body():
+        db = await aiosqlite.connect(tmp_path / "manager.db")
+        await init_db(db)
+        writer = DbWriter(db)
+        writer_task = asyncio.create_task(writer.run())
+        try:
+            await upsert_worker(db, worker_id="gpu1:ephemeral:0", host="gpu1", remote_dir="", status="dead")
+            await upsert_worker(db, worker_id="gpu1:7890", host="gpu1", remote_dir="", status="connected")
+            await upsert_worker(db, worker_id="localhost:ephemeral:0", host="localhost", remote_dir="",
+                                status="connected")
+            await upsert_worker(db, worker_id="localhost:7890", host="localhost", remote_dir="",
+                                status="connected")
+            state = ManagerState()
+            state.db_writer = writer
+            state.workers["gpu1:7890"] = WorkerConn(worker_id="gpu1:7890", host="gpu1", port=7890)
+            state.workers["localhost:7890"] = WorkerConn(worker_id="localhost:7890", host="localhost", port=7890)
+            assert await mw.reconnect_known_workers(db, state) == 0
+            await writer.drain(timeout=5)
+            return {w: (await mw.get_worker(db, w, include_removed=True)).status
+                    for w in ("gpu1:ephemeral:0", "gpu1:7890", "localhost:ephemeral:0", "localhost:7890")}
+        finally:
+            writer_task.cancel()
+            await db.close()
+
+    assert asyncio.run(body()) == {"gpu1:ephemeral:0": "disconnected", "gpu1:7890": "connected",
+                                   "localhost:ephemeral:0": "disconnected", "localhost:7890": "connected"}

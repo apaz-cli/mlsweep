@@ -11,7 +11,7 @@ The database is the source of truth for job status.  The in-memory state
 tracks which runs occupy which worker GPUs.  Every change to either (job
 status transitions, in-flight tracking, worker membership) happens inside one
 ``async with state.lock`` block, so no coroutine ever observes the two out of
-step.  Slow I/O (rsync, SSH, launching workers) never runs under the lock.
+step.  Slow I/O (file writes, SSH, launching workers) never runs under the lock.
 
 Jobs are dispatched only by the scheduler task (``scheduler_loop``), which also
 adds the next trials of Bayesian sweeps (``_manager_optimizer``).  Anything
@@ -26,13 +26,15 @@ manager restart.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import functools
 import time
 import weakref
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from mlsweep._manager_db import DbWriter, JobRecord, JobStatus
-from mlsweep._shared import DEFAULT_SCRATCH_DIR
+from mlsweep._shared import _RED, _RESET, DEFAULT_SCRATCH_DIR
 
 # A run is identified by (experiment_id, run_id); run names repeat across experiments.
 RunKey = tuple[str, str]
@@ -56,8 +58,8 @@ class InFlightRun:
     multinode: bool = False  # nodes are also recorded in the job_nodes table
     nodes: dict[str, list[int]] = field(default_factory=dict)  # worker_id → GPU ids
     log_end: int = 0  # training.log is stored up to this byte offset
+    metric_seq: int = 0  # metric messages are stored up to this seq (MsgMetric.seq)
     replay_requested: bool = False
-    syncs_pending: set[str] = field(default_factory=set)  # workers whose mid-run sync is running
     # Workers whose result for this run is being handled.  A worker re-sends an
     # unacknowledged result in its next hello, which can arrive mid-handling.
     results_pending: set[str] = field(default_factory=set)
@@ -69,11 +71,6 @@ class InFlightRun:
     first_step: int | None = None  # first metric step this session, and when it arrived
     first_step_time: float = 0.0
     metric_seen: bool = False  # it logged its sweep's METRIC_CHECK metric this session
-    # (step, json) rows of the primary's metrics.jsonl, read after its result's sync
-    # succeeded; they fill in steps the live stream missed when the run is packed.
-    synced_metrics: list[tuple[int, str]] = field(default_factory=list)
-    # Workers whose outputs for this run could not be copied, even after retries.
-    sync_failed: list[str] = field(default_factory=list)
     # Set when the manager is stopping the run (pruned, timed out): the status and
     # reason its job gets once the worker's result arrives, and when the stop began.
     ending: tuple[JobStatus, str] | None = None
@@ -131,10 +128,10 @@ class InFlightRun:
         return (self.experiment_id, self.run_id)
 
 
-# How the scheduler places jobs on GPUs.  "pack" fills the busiest GPUs and
-# workers that still have room, keeping idle GPUs and whole machines free for
-# multi-GPU and multi-node jobs.  "spread" puts each job on the least busy
-# GPU, so every GPU gets one job before any gets a second.
+# How the scheduler places jobs on GPUs.  Both give a job an idle GPU while
+# any worker has one.  "pack" takes it on the busiest worker, filling one
+# machine before the next and keeping whole machines free for multi-GPU and
+# multi-node jobs.  "spread" takes it on the least busy worker.
 Placement = Literal["pack", "spread"]
 PLACEMENTS: tuple[Placement, ...] = ("pack", "spread")
 DEFAULT_PLACEMENT: Placement = "pack"
@@ -142,6 +139,9 @@ DEFAULT_PLACEMENT: Placement = "pack"
 
 # ── Worker connection ─────────────────────────────────────────────────────────
 
+
+# The parts of an update during which the worker switches code in place.
+SWITCHING = ("staging", "switching")
 
 @dataclass
 class WorkerConn:
@@ -155,10 +155,19 @@ class WorkerConn:
     host: str
     port: int
     writer: asyncio.StreamWriter | None = None  # the current connection's stream
-    # The pool: GPUs the scheduler may use on this worker, editable through the API.
+    # The pool: GPUs the scheduler may use on this worker.  It is always the GPUs
+    # the worker's latest hello offered (``reported_gpus``) minus those taken out
+    # by hand (``removed_gpus``, kept in the database), so a worker that comes
+    # back with other GPUs gets a pool to match, and a removal outlasts it.
     # Health is kept apart from it, so a GPU that recovers needs no pool edit and
     # a health report never undoes one; placement uses ``usable_gpus``.
     gpus: list[int] = field(default_factory=list)
+    reported_gpus: list[int] = field(default_factory=list)
+    removed_gpus: set[int] = field(default_factory=set)
+    # Its pool from before removals were kept apart (WorkerRecord.legacy_pool):
+    # its next hello takes the GPUs outside it out of the pool, once.
+    legacy_pool: set[int] | None = None
+    devices: list[int] | None = None  # the configured narrowing, passed as the worker's --devices
     unhealthy_gpus: list[int] = field(default_factory=list)  # failed the worker's CUDA probe
     unhealthy_reasons: dict[str, str] = field(default_factory=dict)  # str(gpu) -> why
     pending_gpus: list[int] = field(default_factory=list)  # probe not finished yet
@@ -173,6 +182,20 @@ class WorkerConn:
     hello_seen: bool = False  # later hellos keep GPU/concurrency settings changed via the API
     scratch_dir: str = DEFAULT_SCRATCH_DIR
     code: str = ""  # fingerprint of the worker's mlsweep code, from its hello
+    can_switch: bool = False  # it switches code in place, keeping its runs (MsgUpgrade)
+    bundle: str = ""  # the bundle it runs from, from its hello
+    # An update under way (see mlsweep._manager_fleet): "staging" (it unpacks and
+    # checks the new code, and still takes runs), "switching" (it takes no runs and
+    # is about to exec the new code), "draining" (a worker that cannot switch, left
+    # to finish its runs before it is restarted) or "restarting".
+    update: str = ""
+    update_since: float = 0.0  # time.monotonic() when it began
+    update_target: str = ""  # the code fingerprint being installed
+    update_error: str = ""  # why the last update failed
+    update_failed_at: float = 0.0  # time.monotonic() of that failure
+    # time.monotonic() by which the switch under way must be done; the worker
+    # names it, since only it knows how long it may wait.  0: _manager_fleet's default.
+    update_deadline: float = 0.0
     remote_dir: str = ""
     password: str | None = None
     ssh_key: str | None = None
@@ -180,6 +203,31 @@ class WorkerConn:
     tunnel_proc: Any = None  # asyncio.subprocess.Process keeping the reverse tunnel alive
     forward: Any = None  # PortForward the manager reaches the worker through, for a --tunnel worker
     tunnel_task: Any = None  # asyncio.Task of _tunnel_monitor_task, cancelled on retirement
+
+    def update_pool(self) -> None:
+        """Recompute ``gpus`` from the reported and removed GPUs."""
+        self.gpus = [g for g in self.reported_gpus if g not in self.removed_gpus]
+
+    @property
+    def schedulable(self) -> bool:
+        """Whether new runs may start here (scheduling pauses aside)."""
+        return self.status == "connected" and self.update not in ("switching", "draining", "restarting")
+
+    @property
+    def switch_under_way(self) -> bool:
+        return self.update in SWITCHING
+
+    @property
+    def updating(self) -> bool:
+        """An update is under way that a new one must not start over (draining is not one)."""
+        return self.update in SWITCHING or self.update == "restarting"
+
+    def update_failed(self, why: str) -> None:
+        """Record that the update under way failed; the worker takes runs again."""
+        self.update, self.update_since, self.update_deadline = "", 0.0, 0.0
+        self.update_error = why
+        self.update_failed_at = time.monotonic()
+        print(f"  {_RED}FAIL{_RESET}  Updating {self.host}: {why}", flush=True)
 
     @property
     def usable_gpus(self) -> list[int]:
@@ -234,11 +282,21 @@ class ManagerState:
         self.runs: dict[RunKey, InFlightRun] = {}
         self.pins: dict[RunKey, Pin] = {}  # hand-chosen placements for pending jobs
         self.placement: Placement = DEFAULT_PLACEMENT
+        # Workers are switched to the manager's worker code when it changes (see _manager_fleet).
+        self.auto_update: bool = True
         # Scheduling pauses, saved in the settings table.  While ``paused`` is
         # set nothing starts anywhere; a worker in ``paused_workers`` starts
         # nothing new, pinned jobs included.  Running jobs carry on either way.
-        # Seconds to wait before each retry of a failed copy of a run's outputs.
-        self.sync_retry_delays: tuple[float, ...] = (10.0, 30.0, 60.0, 120.0, 300.0)
+        # Blocking file work of pushed outputs (and the object store) runs here,
+        # never in the event loop's default executor, so a burst of pushes cannot
+        # hold up anything else the manager does off the loop.
+        self.io_pool: concurrent.futures.ThreadPoolExecutor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4, thread_name_prefix="mlsweep-io")
+        # Files over this size are not pushed by workers (0 = no limit).
+        self.push_max_file_bytes: int = 0
+        # How long a result waits for the log and metrics the worker says it sent
+        # (a replay is asked for at once) before it is recorded without them.
+        self.result_stream_wait: float = 60.0
         self.paused: bool = False
         self.paused_workers: set[str] = set()
         # Metric values of finished Bayesian runs, keyed by
@@ -251,8 +309,8 @@ class ManagerState:
         self.prune: dict[str, Any] = {}  # experiment id → PruneTracker
         self.subscribers: dict[str, list[asyncio.Queue[dict[str, Any]]]] = {}
         self.lock: asyncio.Lock = asyncio.Lock()
-        # One lock per run output dir, held around each sync into it and the reads
-        # after it.  See ``sync_lock``.
+        # One lock per run output dir, held while pushed outputs are written into
+        # it.  See ``sync_lock``.
         self._sync_locks: weakref.WeakValueDictionary[RunKey, asyncio.Lock] = (
             weakref.WeakValueDictionary())
         self.schedule_event: asyncio.Event = asyncio.Event()
@@ -263,12 +321,12 @@ class ManagerState:
         self.schedule_event.set()
 
     def sync_lock(self, key: RunKey) -> asyncio.Lock:
-        """The lock for syncs into run *key*'s output dir.
+        """The lock for writing pushed outputs into run *key*'s output dir.
 
-        A sync first deletes the run's metrics.jsonl and training.log there, so
-        two at once could delete what the other just copied.  It is keyed by run,
-        not by attempt, because every attempt syncs into the same dir.  It lasts
-        while anyone holds it.
+        A commit mirrors the run's files there (removing ones the run no longer
+        has), so two at once could undo each other.  It is keyed by run, not by
+        attempt, because every attempt writes into the same dir.  It lasts while
+        anyone holds it.
         """
         lock = self._sync_locks.get(key)
         if lock is None:
@@ -331,6 +389,10 @@ class ManagerState:
                 pass
             if not queues:
                 del self.subscribers[experiment_id]
+
+    def run_io(self, fn: Any, /, *args: Any, **kwargs: Any) -> "asyncio.Future[Any]":
+        """Run blocking file or object-store work in ``io_pool``."""
+        return asyncio.get_running_loop().run_in_executor(self.io_pool, functools.partial(fn, *args, **kwargs))
 
     def broadcast(self, experiment_id: str, event: dict[str, Any]) -> None:
         queues = self.subscribers.get(experiment_id)

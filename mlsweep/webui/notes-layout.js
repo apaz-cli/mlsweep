@@ -37,8 +37,16 @@ function makeGroup() {
   g.editor = makeEditor(g);
   root.addEventListener("mousedown", () => focusGroup(g.id), true);
   root.addEventListener("focusin", () => focusGroup(g.id));
-  q(".btn-back").onclick = () => navigate(-1);
-  q(".btn-fwd").onclick = () => navigate(1);
+  // The arrows step through this pane's tabs, round from the last to the first.
+  const step = d => { if (g.tabs.length < 2) return; const i = Math.max(0, g.tabs.indexOf(g.active)); activate(g.tabs[(i + d + g.tabs.length) % g.tabs.length]); };
+  q(".btn-back").onclick = () => step(-1);
+  q(".btn-fwd").onclick = () => step(1);
+  // A mouse wheel scrolls the tab strip sideways, so tabs past its edge can be reached.
+  g.strip.addEventListener("wheel", e => {
+    if (Math.abs(e.deltaY) <= Math.abs(e.deltaX)) return;   // a trackpad's own sideways scroll
+    g.strip.scrollLeft += e.deltaY;
+    e.preventDefault();
+  }, { passive: false });
   g.modeSeg.querySelectorAll("button").forEach(b => b.onclick = () => setMode(b.dataset.mode));
   q(".btn-more").onclick = e => moreMenu(e);
   q(".btn-right").onclick = () => toggleRight();

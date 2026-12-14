@@ -111,7 +111,7 @@ function toast(msg, kind = "") {
 }
 
 const ICONS = {
-  ...FILE_ICONS,   // chrome.js: md, image, pdf, text, binary, dir
+  ...FILE_ICONS,   // chrome.js: md, image, pdf, video, audio, model, text, binary, dir
   graph: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="4" cy="4" r="2"/><circle cx="12" cy="5" r="2"/><circle cx="7" cy="12.5" r="2"/><path d="M5.8 4.3 10 4.8M5 5.8l1.4 4.9M10.8 6.6 8.3 11"/></svg>',
   diff: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M4 2v8M1 6h6M9 12h6"/><circle cx="12" cy="4" r="2"/></svg>',
   term: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="m4.5 6 2 2-2 2M8.5 10.5h3"/></svg>',
@@ -340,6 +340,30 @@ function buildTree() {
   return root;
 }
 
+// The tree's order: "name" (A to Z) or "modified" (newest first).  Folders
+// stay above files either way; by modified, a folder goes by the newest file
+// anywhere under it, so recent work rises to the top.
+const TREE_SORTS = {
+  name: { next: "modified", title: "Sorted by name. Click to sort by last modified",
+          icon: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.5 4.5 2l2 4.5M3.2 5h2.6M2.5 9.5h4L2.5 14h4"/><path d="M11.5 2.5v11M9 11l2.5 2.5L14 11"/></svg>` },
+  modified: { next: "name", title: "Sorted by last modified, newest first. Click to sort by name",
+              icon: `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="8" r="4"/><path d="M5.5 5.8V8l1.5 1"/><path d="M12.5 2.5v11M10 11l2.5 2.5L15 11"/></svg>` },
+};
+let treeSort = TREE_SORTS[store.get("tree_sort", "name")] ? store.get("tree_sort", "name") : "name";
+function showTreeSort() {
+  const b = $("btn-sort"), s = TREE_SORTS[treeSort];
+  b.innerHTML = s.icon;
+  b.title = s.title;
+  b.dataset.sort = treeSort;
+}
+showTreeSort();
+$("btn-sort").onclick = () => {
+  treeSort = TREE_SORTS[treeSort].next;
+  store.set("tree_sort", treeSort);
+  showTreeSort();
+  renderTree();
+};
+
 function renderTree() {
   const tree = $("tree");
   const scroll = tree.parentElement.scrollTop;
@@ -350,9 +374,17 @@ function renderTree() {
   }
   const activePath = activeTab() && activeTab().path;
   const fresh = Date.now() / 1000 - 15 * 60;
+  // The newest mtime under each folder, for sorting by last modified.
+  const newest = new Map();
+  const newestIn = node => {
+    if (!newest.has(node)) newest.set(node, Math.max(0, ...node.files.map(f => f.mtime || 0), ...[...node.dirs.values()].map(newestIn)));
+    return newest.get(node);
+  };
+  const byName = (a, b) => TREE_ORDER.compare(a, b);
+  const recent = treeSort === "modified";
   const walk = (node, depth, container) => {
-    const dirs = [...node.dirs.values()].sort((a, b) => TREE_ORDER.compare(a.name, b.name));
-    const files = node.files.sort((a, b) => TREE_ORDER.compare(basename(a.path), basename(b.path)));
+    const dirs = [...node.dirs.values()].sort((a, b) => (recent && newestIn(b) - newestIn(a)) || byName(a.name, b.name));
+    const files = node.files.sort((a, b) => (recent && (b.mtime || 0) - (a.mtime || 0)) || byName(basename(a.path), basename(b.path)));
     for (const d of dirs) {
       const open = S.openDirs.has(d.path);
       const row = el("div", "tnode dir" + (open ? " open" : ""));

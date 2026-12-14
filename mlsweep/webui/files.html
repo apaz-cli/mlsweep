@@ -6,6 +6,7 @@
 <title>mlsweep — Artifacts</title>
 <link rel="stylesheet" href="common.css">
 <link rel="stylesheet" href="model-preview.css">
+<link rel="stylesheet" href="file-preview.css">
 <style>
 
 body { display: flex; flex-direction: column; height: 100vh;   }
@@ -75,6 +76,9 @@ select:focus { outline: none; border-color: var(--accent); }
 .card-body img { max-width: 100%; max-height: 280px; border-radius: 3px; object-fit: contain; cursor: zoom-in; }
 .card-body pre { font-size: 10px; font-family: monospace; white-space: pre; overflow: auto; max-height: 180px; width: 100%; color: var(--text); background: var(--plot-bg); border-radius: 3px; padding: 6px; border: 1px solid var(--border); }
 .card-body .no-file { color: var(--text-muted); font-size: 11px; font-style: italic; }
+.card-body .fp-video { max-height: 280px; }
+.card-body .fp-pdf.compact { height: 280px; }
+.card-body .fp-table-scroll { max-height: 240px; }
 .card-footer { padding: 5px 10px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
 
 /* ── Browse pane ──────────────────────────────────────────────────────────────── */
@@ -143,10 +147,10 @@ select:focus { outline: none; border-color: var(--accent); }
       <div class="sb-section">
         <div class="sb-title">Runs</div>
         <div class="quick-btns">
-          <button class="quick-btn" id="sel-all">all</button>
-          <button class="quick-btn" id="sel-none">none</button>
-          <button class="quick-btn" id="sel-done">done</button>
-          <button class="quick-btn" id="sel-failed">failed</button>
+          <button class="quick-btn" id="sel-all" title="Tick every run">all</button>
+          <button class="quick-btn" id="sel-none" title="Untick every run">none</button>
+          <button class="quick-btn" id="sel-done" title="Tick only the runs that finished successfully">done</button>
+          <button class="quick-btn" id="sel-failed" title="Tick only the runs that failed or were cancelled">failed</button>
         </div>
       </div>
     </div>
@@ -156,8 +160,8 @@ select:focus { outline: none; border-color: var(--accent); }
   <!-- ── Main ─────────────────────────────────────────────────────────────────── -->
   <div id="main">
     <div id="tabbar">
-      <button class="tab active" data-tab="browse">Browse</button>
-      <button class="tab" data-tab="compare">Compare</button>
+      <button class="tab active" data-tab="browse" title="Browse one run's files">Browse</button>
+      <button class="tab" data-tab="compare" title="The same file from every ticked run, side by side">Compare</button>
     </div>
 
     <!-- Compare pane -->
@@ -197,6 +201,7 @@ select:focus { outline: none; border-color: var(--accent); }
 <div id="lightbox" class="hidden"><img id="lightbox-img" src="" alt=""></div>
 
 <script src="model-preview.js"></script>
+<script src="file-preview.js"></script>
 <script src="page-files.js"></script>
 </body>
 </html>

@@ -203,6 +203,7 @@ async function loadFeed(reset = false) {
     feedSkip = skip + r.commits.length;
     if (r.commits.length === 40) {
       const more = el("button", "mini-btn load-more", "Load older changes");
+      more.title = "Show the 40 changes before these";
       more.onclick = () => loadFeed(false);
       feed.append(more);
     }
@@ -336,6 +337,7 @@ function rsec(id, title, count) {
   head.append(document.createTextNode(title));
   if (count != null) head.append(el("span", "n", String(count)));
   head.append(el("span", "chev", "▼"));
+  head.title = "Click to fold or unfold this section";
   head.onclick = () => { sec.classList.toggle("closed"); sec.classList.contains("closed") ? closedSecs.add(id) : closedSecs.delete(id); store.set("closedSecs", [...closedSecs]); };
   const body = el("div", "rsec-body");
   sec.append(head, body);
@@ -366,7 +368,12 @@ async function refreshRight() {
     const info = el("div", "file-info");
     info.append(el("span", "k", "Notes"), el("span", "", mdCount), el("span", "k", "Files"), el("span", "", S.files.length),
       el("span", "k", "Experiments cited"), el("span", "", exps));
-    if (S.status && S.status.remote) info.append(el("span", "k", "Remote"), el("span", "", S.status.remote));
+    if (S.status && S.status.remote) {
+      // Break the URL after a slash ("…:7891/" then "notes.git"), not mid-word.
+      const url = el("span", "");
+      S.status.remote.split(/(?<=\/)/).forEach((part, i) => { if (i) url.append(document.createElement("wbr")); url.append(part); });
+      info.append(el("span", "k", "Remote"), url);
+    }
     b.append(info); body.append(sec);
     const cited = Object.entries(idx.mentions).sort((a, b) => b[1].length - a[1].length).slice(0, 25);
     const [s2, b2] = rsec("cited", "Most cited experiments", cited.length);

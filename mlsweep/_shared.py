@@ -240,6 +240,16 @@ def dist_master_port(experiment: str, run_id: str) -> int:
 LOG_CHUNK_BYTES = 64 * 1024
 
 
+def opt_float(value: Any) -> float | None:
+    """*value* as a float if it is a number (not a bool), else None."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def opt_int(value: Any) -> int | None:
+    """*value* if it is an int (not a bool), else None."""
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+
 def line_chunks(data: bytes) -> list[bytes]:
     """Split *data* into pieces of at most LOG_CHUNK_BYTES, at line ends where possible."""
     view = memoryview(data)
@@ -258,8 +268,8 @@ def line_chunks(data: bytes) -> list[bytes]:
 # to reach it.  tests/test_worker_update.py checks this against what importing
 # the worker loads.  Edits to other modules (manager, notes, CLI) leave the
 # fingerprint alone, so they do not mark workers outdated.
-WORKER_MODULES = ("__init__.py", "_colors.py", "_env.py", "_scratch.py", "_shared.py", "_snapshot.py", "_topology.py",
-                  "logger.py", "worker.py")
+WORKER_MODULES = ("__init__.py", "_colors.py", "_env.py", "_outputs.py", "_scratch.py", "_shared.py", "_snapshot.py",
+                  "_topology.py", "_worker_bundle.py", "logger.py", "worker.py")
 
 
 def code_fingerprint(package_dir: Path | None = None) -> str:
@@ -299,16 +309,22 @@ _fingerprint_cache: dict[tuple[str, tuple[Any, ...]], str] = {}
 # ── Protocol messages ──────────────────────────────────────────────────────────
 # Each message is a length-prefixed JSON object with a "t" field.  A worker
 # whose PROTOCOL_VERSION differs from the manager's is refused at hello.
-PROTOCOL_VERSION = 4  # 3: code arrives as a snapshot (manifest + objects), see mlsweep._snapshot
+PROTOCOL_VERSION = 5  # 3: code arrives as a snapshot (manifest + objects), see mlsweep._snapshot
 #                      4: GPU health arrives after the hello too (MsgGpuHealth, pending_gpus)
+#                      5: workers push run outputs over HTTP (mlsweep._outputs); the hello
+#                         names the manager's URL; metrics are numbered and a result says
+#                         how much log and metrics there were; MsgSyncReq is gone
+# The control connection carries control, logs and metrics only.  Files move over
+# HTTP to and from the manager (code snapshots down, run outputs up), so whichever
+# way a worker's control connection is set up, its files take the same path.
 # A run is identified by (experiment, run_id).  Run names are derived from the
 # sweep, so two experiments of the same sweep use the same run_ids.
 # Each dispatch of a run is a new attempt, numbered from 1.  MsgRun carries it
 # and the worker's messages about the run echo it, so a late message from an
 # attempt the manager has taken back (an evicted run's result) is not mistaken
 # for the current attempt's.  0 means unknown, from a peer predating the field.
-# Controller → Worker messages use t in {"hello","run","cancel","cleanup","replay","shutdown","ping"}.
-# Worker → Controller messages use t in {"whello","started","log","metric","syncreq","result","cleaned","pong","gpu_stats","gpu_health"}.
+# Controller → Worker messages use t in {"hello","run","cancel","cleanup","replay","shutdown","ping","upgrade","switch_ack"}.
+# Worker → Controller messages use t in {"whello","started","log","metric","metrics","heartbeat","outputs","result","cleaned","pong","gpu_stats","gpu_health","upgrade_status"}.
 
 # ── Controller → Worker ────────────────────────────────────────────────────────
 
@@ -316,6 +332,15 @@ PROTOCOL_VERSION = 4  # 3: code arrives as a snapshot (manifest + objects), see 
 class MsgHello:
     token: str
     controller_id: str
+    # The manager's base URL as this worker reaches it ("http://localhost:7891"
+    # through an SSH -R tunnel).  Outputs are pushed there, with the token as a
+    # bearer credential.  A worker that dialled the manager itself may prefer the
+    # URL it dialled.
+    http_base: str = ""
+    worker_id: str = ""            # the manager's name for this worker, sent back with pushes
+    push_max_file_bytes: int = 0   # files larger than this are not pushed (0 = no limit)
+    metric_batches: bool = False   # it takes MsgMetrics; an older manager does not
+    object_batches: bool = False   # it has /api/objects/fetch and /api/objects/upload
     t: str = "hello"
 
 
@@ -338,7 +363,7 @@ class MsgRun:
     # Sets MLSWEEP_WORKSPACE; cwd becomes workspace instead of remote_dir.
     return_files: list[str] = field(default_factory=list)
     # Workspace-relative paths copied into artifacts/ after the run,
-    # before the normal artifact rsync.
+    # before the run's final outputs push.
     artifact_id: str = ""
     # The run's code: a snapshot ("snap:...") or a legacy tarball ("sha256:...").
     artifact_url: str = ""
@@ -367,16 +392,22 @@ class MsgCancel:
 
 @dataclass
 class MsgCleanup:
+    """The manager has recorded the attempt's result (or given the attempt up).
+
+    ``final`` means nothing will want the attempt's outputs (cancelled,
+    requeued, deleted): delete them now.  Otherwise the worker deletes them
+    once its final push of them is committed.
+    """
     run_id: str
     experiment: str
-    final: bool = False     # True = run finished and artifacts synced; safe to delete scratch
+    final: bool = False
     attempt: int = 0
     t: str = "cleanup"
 
 
 @dataclass
 class MsgReplay:
-    """Re-send the run's log from byte *log_seq* on, and all of its metrics."""
+    """Re-send the run's log from byte *log_seq* on, and all of its metrics (with their seq)."""
     run_id: str
     experiment: str
     log_seq: int
@@ -391,6 +422,27 @@ class MsgShutdown:
 @dataclass
 class MsgPing:
     t: str = "ping"
+
+
+@dataclass
+class MsgUpgrade:
+    """Switch to other worker code in place, keeping the runs (see ``worker._switch_thread``).
+
+    *bundle* names the code (see ``mlsweep._worker_bundle``) and *data* is the
+    bundle's zip, base64.  With neither, the worker restarts its own command
+    line, which picks up the code on disk: that is how a worker on the
+    manager's own machine is updated.  A worker that cannot switch (an older
+    one, whose hello says ``can_switch`` false) ignores the message.
+    """
+    bundle: str = ""
+    data: str = ""
+    t: str = "upgrade"
+
+
+@dataclass
+class MsgSwitchAck:
+    """The manager has stopped placing runs on the worker, which may now switch."""
+    t: str = "switch_ack"
 
 
 # ── Worker → Controller ────────────────────────────────────────────────────────
@@ -418,6 +470,8 @@ class MsgWorkerHello:
     pending_gpus: list[int] = field(default_factory=list)
     protocol: int = 0             # PROTOCOL_VERSION of the worker
     code: str = ""                # the worker's CODE_FINGERPRINT; "" from older workers
+    can_switch: bool = False      # it handles MsgUpgrade; older workers lack this
+    bundle: str = ""              # the bundle it runs from, "" when not run from one
     t: str = "whello"
 
 
@@ -450,7 +504,26 @@ class MsgMetric:
     attempt: int = 0
     step_seconds: float | None = None  # the logger's wall seconds per step, if known
     total_steps: int | None = None  # the step the run ends at, if the logger was told
+    # 1-based number of this metric message in the attempt (its line in
+    # metrics.jsonl), so the manager can tell a gap from a duplicate.
+    seq: int = 0
     t: str = "metric"
+
+
+@dataclass
+class MsgMetrics:
+    """Consecutive metric messages of one run in one frame.
+
+    Each item is ``[step, data, seq, step_seconds, total_steps]``, the fields
+    of a MsgMetric.  A run logging thousands of steps a second sent as many
+    frames, and the manager's handling of each one saturated it.  Sent only
+    to a manager whose hello says ``metric_batches``.
+    """
+    run_id: str
+    experiment: str
+    attempt: int = 0
+    items: list[list[Any]] = field(default_factory=list)
+    t: str = "metrics"
 
 
 @dataclass
@@ -464,11 +537,14 @@ class MsgHeartbeat:
 
 
 @dataclass
-class MsgSyncReq:
+class MsgOutputs:
+    """The worker could not push a run's outputs (a final push that gave up)."""
     run_id: str
     experiment: str
     attempt: int = 0
-    t: str = "syncreq"
+    status: str = "failed"
+    reason: str = ""
+    t: str = "outputs"
 
 
 @dataclass
@@ -479,6 +555,11 @@ class MsgResult:
     exit_code: int
     experiment: str
     attempt: int = 0
+    # How much the run logged: training.log's length and the last metric's seq.
+    # The manager has the run's record once its copy reaches both (it asks for a
+    # replay if not), so recording the result never waits on copying files.
+    log_seq: int = 0
+    metric_seq: int = 0
     t: str = "result"
 
 
@@ -506,6 +587,24 @@ class MsgGpuStats:
 
 
 @dataclass
+class MsgUpgradeStatus:
+    """How a MsgUpgrade is going.
+
+    ``switching``: the code is unpacked and checked; the worker waits for
+    MsgSwitchAck, then for runs still setting up, and then switches.  The
+    connection closes for the switch and the new code says hello.
+    ``failed``: it gave up, saying why in *error*; it carries on as before.
+    """
+    state: str
+    error: str = ""
+    bundle: str = ""
+    # With "switching": seconds within which the switch is done or called off,
+    # the longest the worker may wait for runs setting up and threads to stop.
+    deadline: float = 0.0
+    t: str = "upgrade_status"
+
+
+@dataclass
 class MsgGpuHealth:
     """The worker's GPU health changed after its hello: a pending probe finished,
     or a GPU that had failed passed a later probe.  Same fields as the hello's."""
@@ -524,17 +623,21 @@ _MSG_TYPES: dict[str, type] = {
     "replay": MsgReplay,
     "shutdown": MsgShutdown,
     "ping": MsgPing,
+    "upgrade": MsgUpgrade,
+    "switch_ack": MsgSwitchAck,
     "whello": MsgWorkerHello,
     "started": MsgStarted,
     "log": MsgLog,
     "metric": MsgMetric,
-    "syncreq": MsgSyncReq,
+    "metrics": MsgMetrics,
+    "outputs": MsgOutputs,
     "heartbeat": MsgHeartbeat,
     "result": MsgResult,
     "cleaned": MsgCleaned,
     "pong": MsgPong,
     "gpu_stats": MsgGpuStats,
     "gpu_health": MsgGpuHealth,
+    "upgrade_status": MsgUpgradeStatus,
 }
 _MSG_FIELDS: dict[type, frozenset[str]] = {
     cls: frozenset(f.name for f in fields(cls)) for cls in _MSG_TYPES.values()

@@ -51,7 +51,7 @@
         </div>
         <button class="btn-forget" data-worker-id="${escHtml(w.worker_id)}"
           title="Remove from this list; its runs, if any, are re-queued">Forget</button>
-        <button class="btn-reconnect" data-worker-id="${escHtml(w.worker_id)}">Reconnect</button>
+        <button class="btn-reconnect" data-worker-id="${escHtml(w.worker_id)}" title="Connect to this worker again, with the settings it had">Reconnect</button>
       </div>`).join("");
     knownList.classList.toggle("hidden", !inactive.length);
     divider.classList.toggle("hidden", !inactive.length);
@@ -96,7 +96,10 @@
     btn.textContent = "Connecting…";
     errEl.classList.add("hidden");
 
-    const devices = w.gpus && w.gpus.length ? w.gpus : null;
+    // Its configured narrowing, not its pool: GPUs taken out by hand stay
+    // known to the worker, so they can be returned without a relaunch.
+    let devices = null;
+    try { devices = w.devices ? JSON.parse(w.devices) : null; } catch { devices = null; }
 
     try {
       const res = await apiFetch("/api/workers", {
@@ -202,21 +205,76 @@ async function disconnectWorker(workerId) {
   }
 }
 
-// ── Update an outdated worker ────────────────────────────────────────────────
-async function updateWorker(workerId, isLive) {
-  if (isLive && !await mlConfirm(`Update worker "${workerId}"?\nIt restarts, and its in-flight jobs will be re-queued.`, { confirmLabel: "Update" })) return;
-  this.disabled = true;
-  this.textContent = "Updating…";
+// ── Updating workers to the manager's code ──────────────────────────────────
+// A worker that can switch does so in place and its runs carry on.  An older
+// one restarts: once its runs are done, or at once ("now") with its runs requeued.
+async function updateWorker(workerId, now) {
+  const w = lastWorkers.find(x => x.worker_id === workerId);
+  const runs = w ? runCount(w) : 0;
+  if (now && runs && !await mlConfirm(`Restart worker "${workerId}" now?\nIts ${runs} run${runs === 1 ? "" : "s"} will be requeued and start over elsewhere.`, { confirmLabel: "Restart now" })) return;
   try {
-    const res = await apiFetch(`/api/workers/${encodeURIComponent(workerId)}/update`, { method: "POST" });
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      await mlAlert("Failed to update: " + (data.error || res.status));
-    }
+    await apiJSON(`/api/workers/${encodeURIComponent(workerId)}/update`, "POST", now ? { now: true } : {});
   } catch (e) {
-    await mlAlert("Network error: " + e.message);
+    await mlAlert("Failed to update: " + e.message);
   }
   refresh();
+}
+
+async function updateAllWorkers() {
+  try { await apiJSON("/api/workers/update", "POST", {}); }
+  catch (e) { await mlAlert("Failed to update: " + e.message); }
+  refresh();
+}
+
+function renderAutoUpdate(on) {
+  for (const btn of document.querySelectorAll("#autoupdate-toggle button")) {
+    btn.classList.toggle("active", (btn.dataset.auto === "on") === !!on);
+  }
+}
+
+async function setAutoUpdate(on) {
+  try { renderAutoUpdate((await apiJSON("/api/scheduler", "PATCH", { auto_update: on })).auto_update); }
+  catch (e) { await mlAlert("Failed: " + e.message); }
+}
+
+for (const btn of document.querySelectorAll("#autoupdate-toggle button")) {
+  btn.addEventListener("click", () => setAutoUpdate(btn.dataset.auto === "on"));
+}
+document.getElementById("btn-update-all").addEventListener("click", updateAllWorkers);
+
+// An update under way (as _manager_fleet has them); draining is waiting for one.
+const UPDATING = ["staging", "switching", "restarting"];
+
+// Whether "Update worker" applies: older code, live or dead, no update under way or waiting.
+function canUpdateWorker(w) {
+  const status = w.status || "offline";
+  return !!w.outdated && (status === "dead" || status === "connected")
+    && !UPDATING.includes(w.update) && w.update !== "draining";
+}
+
+function runCount(w) {
+  return new Set(Object.values(w.gpu_runs || {}).flat().map(r => r.experiment_id + "/" + r.run_id)).size;
+}
+
+// The card's line about the worker's code: an update under way, one that
+// failed, or code older than the manager's.
+function updateNote(w, isLive) {
+  const runs = runCount(w);
+  const kept = runs === 1 ? "; its run carries on" : runs ? `; its ${runs} runs carry on` : "";
+  switch (w.update) {
+    case "staging":
+    case "switching":
+      return `<div class="worker-warning">Switching to the manager's code${kept}.</div>`;
+    case "draining":
+      return `<div class="worker-warning">Too old to switch in place: it restarts with the manager's code once its ${runs} run${runs === 1 ? " is" : "s are"} done. No new runs start here meanwhile.</div>`;
+    case "restarting":
+      return `<div class="worker-warning">Restarting with the manager's code.</div>`;
+  }
+  const failed = w.update_error ? `<div class="worker-error">Last update failed: ${escHtml(w.update_error)}</div>` : "";
+  if (!w.outdated || !isLive) return failed;
+  return failed + (w.can_switch
+    ? `<div class="worker-warning">Runs older mlsweep code than the manager. Updating switches it in place; its runs carry on.</div>`
+    : `<div class="worker-warning">Runs mlsweep too old to switch in place. Updating restarts it once its runs are done.</div>`);
 }
 
 // ── Worker live controls ───────────────────────────────────────────────────────
@@ -321,7 +379,8 @@ const STATE_LABEL = { pool: "in pool", draining: "draining", out: "out of pool",
 const HELD = new Set(["unhealthy", "probing"]);
 
 function allGpusOf(w) {
-  const ids = new Set([...(w.gpus || []), ...(w.unhealthy_gpus || []), ...(w.pending_gpus || [])]);
+  const ids = new Set([...(w.gpus || []), ...(w.unhealthy_gpus || []), ...(w.pending_gpus || []),
+                       ...(w.removed_gpus || [])]);
   for (const k of Object.keys(w.gpu_stats || {})) ids.add(+k);
   for (const k of Object.keys(w.gpu_runs || {})) ids.add(+k);
   return [...ids].sort((a, b) => a - b);
@@ -368,6 +427,34 @@ function gpuFreeHtml(runs) {
   return `<div class="gt-free" title="When its last run ends, at each run's average pace so far">free in ~${fmtEta(Math.max(...etas))}</div>`;
 }
 
+// Experiments' readable names (the name it was submitted under, or its new
+// one if renamed), for the run chips.  Loaded once, again every 30 s, and
+// sooner when a chip names an experiment not seen yet; until then a chip shows
+// the ID.
+const expNames = new Map();
+let expNamesAt = 0, expNamesLoading = false;
+
+async function loadExpNames() {
+  if (expNamesLoading) return;
+  expNamesLoading = true;
+  try {
+    const r = await apiFetch("/api/experiments");
+    if (!r.ok) return;
+    for (const e of await r.json()) expNames.set(e.experiment_id, e.name || e.experiment_id);
+    expNamesAt = Date.now();
+    renderWorkers(lastWorkers);
+  } catch { /* the chips keep the IDs */ } finally {
+    expNamesLoading = false;
+  }
+}
+
+function expNameOf(expId) {
+  const age = Date.now() - expNamesAt;
+  // An ID the list lacks (a deleted experiment) asks again at most every 5 s.
+  if (age > 30000 || (!expNames.has(expId) && age > 5000)) loadExpNames();
+  return expNames.get(expId) || expId;
+}
+
 function runChip(w, r) {
   const j = jobOf(r.experiment_id, r.run_id);
   const name = j ? runNameHtml(j) : escHtml(r.run_id);
@@ -379,9 +466,12 @@ function runChip(w, r) {
   return `<div class="run-chip${j?.status === "dispatched" ? " starting" : ""}" data-act="" ${live ? 'draggable="true"' : ""}
       data-exp="${escHtml(r.experiment_id)}" data-run="${escHtml(r.run_id)}"
       title="${escHtml(r.run_id)} · ${escHtml(r.experiment_id)}${progress}${live ? "\nDrag onto another GPU to restart it there" : ""}">
-    <span class="rc-name">${name}</span>
-    <span class="rc-meta">${escHtml(r.experiment_id)}${j?.start_time ? " · " + elapsedSince(j.start_time) : j?.status === "dispatched" ? " · starting" : ""}${eta ? ` · <span class="rc-eta">${eta}</span>` : ""}</span>
+    <span class="rc-name">${j?.label ? name : breakableHtml(r.run_id)}</span>
     <button class="rc-menu btn-menu" aria-haspopup="true" title="Its pages, requeue or cancel (drag the chip to move it)" ${act("toggleChipMenu", w.worker_id, r.experiment_id, r.run_id)}>⋯</button>
+    <span class="rc-meta">
+      <span class="rc-exp">${breakableHtml(expNameOf(r.experiment_id))}</span>
+      <span class="rc-time">${j?.start_time ? elapsedSince(j.start_time) : j?.status === "dispatched" ? "starting" : ""}${eta ? ` · <span class="rc-eta">${eta}</span>` : ""}</span>
+    </span>
     ${pct != null ? `<span class="rc-prog"><i style="width:${pct.toFixed(1)}%"></i></span>` : ""}
   </div>`;
 }
@@ -474,6 +564,12 @@ function poolSummary(w) {
 function renderWorkers(workers) {
   // A disconnected worker is out of the pool; the Connect dialog lists it.
   lastWorkers = workers = workers.filter(w => w.status !== "disconnected");
+  const stale = workers.filter(w => w.outdated && w.status === "connected" && !w.update).length;
+  const updateAll = document.getElementById("btn-update-all");
+  updateAll.classList.toggle("hidden", !stale);
+  updateAll.textContent = `Update ${stale} worker${stale === 1 ? "" : "s"}`;
+  updateAll.title = "Bring every worker that runs older mlsweep code onto the manager's. Workers that can switch do so in place and their runs carry on; older ones restart once their runs are done.";
+  document.getElementById("workers-count").textContent = `(${workers.length})`;
   const grid = document.getElementById("workers-grid");
   // Don't redraw under a drag, an open menu or an input being edited.
   const active = document.activeElement;
@@ -491,7 +587,7 @@ function renderWorkers(workers) {
   grid.innerHTML = workers.map(w => {
     const status   = w.status || "offline";
     const isLive   = status === "connected";
-    const canUpdate     = w.outdated && (status === "dead" || isLive);
+    const canUpdate     = canUpdateWorker(w);
     const maxJobs  = w.max_jobs_per_gpu || 0;
     const gpus = allGpusOf(w);
 
@@ -507,7 +603,7 @@ function renderWorkers(workers) {
       </div>
       ${w.last_error ? `<div class="worker-error">${escHtml(w.last_error)}</div>` : ""}
       ${w.paused ? `<div class="worker-warning">Scheduling is paused on this worker. No new jobs start here until you unpause; running jobs carry on.</div>` : ""}
-      ${w.outdated && isLive ? `<div class="worker-warning">Runs older mlsweep code than the manager.</div>` : ""}
+      ${updateNote(w, isLive)}
       ${isLive && scratchLow(w.scratch_disk) ? `<div class="worker-warning">The scratch disk is nearly full: ${escHtml(fmtSize(w.scratch_disk.free))} free. Runs that write there may fail.</div>` : ""}
       ${gpus.length ? `<div class="gpu-grid">${gpus.map(g => gpuTile(w, g)).join("")}</div>` : `<div class="no-data">No GPUs reported.</div>`}
       ${isLive ? selectionBar(w) : ""}
@@ -521,7 +617,7 @@ function renderWorkers(workers) {
         </div>
         <span class="worker-actions-buttons">
           <span class="worker-last-seen">${w.last_seen ? relTime(w.last_seen) : ""}</span>
-          ${canUpdate ? `<button class="btn-update" title="Install this manager's mlsweep on ${escHtml(w.host)} and restart the worker" ${act("updateWorker", w.worker_id, isLive)}>Update worker</button>` : ""}
+          ${canUpdate ? `<button class="btn-update" title="${w.can_switch || !isLive ? `Bring ${escHtml(w.host)} onto this manager's mlsweep code` : "Restart it with this manager's code once its runs are done"}" ${act("updateWorker", w.worker_id, false)}>Update worker</button>` : ""}
           <button class="btn-disconnect" title="Remove this worker from the pool" ${act("disconnectWorker", w.worker_id)}>Disconnect</button>
         </span>
       </div>
@@ -588,9 +684,9 @@ function workerItems(workerId, withLifecycle = false) {
   }
   if (items.length > 1) items[1].divider = true;
   if (withLifecycle && w) {
-    const status = w.status || "offline";
     const more = [];
-    if (w.outdated && (status === "dead" || live)) more.push({ label: "Update worker", act: act("updateWorker", workerId, live) });
+    if (canUpdateWorker(w)) more.push({ label: "Update worker", act: act("updateWorker", workerId, false) });
+    if (live && w.outdated && !w.can_switch && !UPDATING.includes(w.update)) more.push({ label: `Restart now with the new code${runCount(w) ? ` (requeue ${runCount(w)})` : ""}`, danger: true, act: act("updateWorker", workerId, true) });
     more.push({ label: "Disconnect", act: act("disconnectWorker", workerId), danger: true });
     more.push({ label: "Copy worker ID", act: act("copyText", workerId, "Copied the worker ID") });
     return joinMenus(items, more);
@@ -733,8 +829,56 @@ document.addEventListener("click", releaseChips);
 document.addEventListener("keydown", e => { if (e.key === "Escape") releaseChips(); });
 document.addEventListener("contextmenu", releaseChips);
 
+// ── Sortable job tables ────────────────────────────────────────────────────────
+// A click on a column header sorts by it, ascending; a second click, descending;
+// a third, back to the table's own order (the queue's is the scheduler's).  Each
+// table remembers its choice.  Blank values (no ETA, a held run's place) go last
+// either way, and ties keep the table's own order (see sortByKey).
+
+function sortState(table) {
+  const st = MLPrefs.get(`system_sort_${table}`);
+  return st && typeof st.key === "string" && (st.dir === 1 || st.dir === -1) ? st : { key: null, dir: 1 };
+}
+
+function sortRows(rows, keyFns, st) {
+  const key = keyFns[st.key];
+  return key ? sortByKey(rows, key, st.dir) : rows;
+}
+
+function markSortHeaders(table, st) {
+  for (const th of document.querySelectorAll(`#${table}-head th[data-sort]`)) {
+    if (th.dataset.sort === st.key) th.setAttribute("aria-sort", st.dir === 1 ? "ascending" : "descending");
+    else th.removeAttribute("aria-sort");
+  }
+}
+
+function bindSortHeaders(table, rerender) {
+  document.getElementById(`${table}-head`).addEventListener("click", e => {
+    const th = e.target.closest("th[data-sort]");
+    if (!th) return;
+    const st = sortState(table), key = th.dataset.sort;
+    const next = st.key !== key ? { key, dir: 1 } : st.dir === 1 ? { key, dir: -1 } : { key: null, dir: 1 };
+    if (next.key) MLPrefs.set(`system_sort_${table}`, next); else MLPrefs.remove(`system_sort_${table}`);
+    rerender();
+  });
+}
+
+function secondsSince(iso) {
+  return iso ? Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000) : null;
+}
+
 // ── Render in-flight jobs ──────────────────────────────────────────────────────
 let inFlight = [];
+
+const INFLIGHT_SORT = {
+  run: j => j.label || j.run_id,
+  exp: j => j.experiment_id,
+  status: j => j.status,
+  worker: j => j.worker_id,
+  gpus: j => { const ids = JSON.parse(j.dispatched_gpu_ids || "[]"); return ids.length ? Math.min(...ids) : null; },
+  eta: j => j.eta_seconds,
+  elapsed: j => j.elapsed ?? secondsSince(j.start_time),
+};
 
 // A running run's time left, with its step progress in the tooltip; a dash
 // without an estimate.
@@ -766,11 +910,14 @@ function workerHostHtml(workerId) {
 function renderInFlight(jobs) {
   inFlight = jobs;
   const tbody = document.getElementById("inflight-tbody");
+  document.getElementById("inflight-count").textContent = `(${jobs.length})`;
+  const st = sortState("inflight");
+  markSortHeaders("inflight", st);
   if (!jobs.length) {
     tbody.innerHTML = `<tr><td colspan="9" class="no-data">No jobs currently running.</td></tr>`;
     return;
   }
-  tbody.innerHTML = jobs.map(j => `<tr data-exp-id="${escHtml(j.experiment_id)}" data-run-id="${escHtml(j.run_id)}">
+  tbody.innerHTML = sortRows(jobs, INFLIGHT_SORT, st).map(j => `<tr data-exp-id="${escHtml(j.experiment_id)}" data-run-id="${escHtml(j.run_id)}">
     <td></td>
     <td class="mono id-cell">${runNameBreakableHtml(j)}</td>
     <td class="mono id-cell">${breakableHtml(j.experiment_id || "—")}</td>
@@ -875,10 +1022,27 @@ function startsInHtml(s, held) {
   return `<span title="${escHtml(tip)}">${s <= 0 ? "next" : "~" + fmtEta(s)}</span>`;
 }
 
+// The queue's rows carry what render works out from their order: the place in
+// line and the start estimate.
+const QUEUE_SORT = {
+  pos: r => r.pos,
+  run: r => r.j.label || r.j.run_id,
+  exp: r => r.j.experiment_id,
+  status: r => r.held ? "held" : r.j.retry_count ? "retry" : "pending",
+  priority: r => r.j.priority,
+  gpus: r => r.j.gpus_per_run * Math.max(1, r.j.nodes_per_run || 1),
+  starts: r => r.held ? null : r.start,
+  queued: r => secondsSince(r.j.submit_time),
+};
+let lastQueue = null;   // renderQueue's arguments, to sort again on a header click
+
 function renderQueue(jobs, total, pausedExps) {
   queued = jobs;
+  lastQueue = [jobs, total, pausedExps];
   const tbody = document.getElementById("queue-tbody");
-  document.getElementById("queue-count").textContent = total ? `(${total})` : "";
+  document.getElementById("queue-count").textContent = `(${total})`;
+  const st = sortState("queue");
+  markSortHeaders("queue", st);
   const more = document.getElementById("queue-more");
   more.classList.toggle("hidden", total <= jobs.length);
   more.textContent = total > jobs.length ? `Showing the first ${jobs.length} of ${total}.` : "";
@@ -887,21 +1051,24 @@ function renderQueue(jobs, total, pausedExps) {
     return;
   }
   const starts = startEstimates(lastWorkers, jobs, pausedExps, schedulerPaused);
-  let pos = 0;
-  tbody.innerHTML = jobs.map(j => {
+  // Places in line come from the scheduler's order, before any sort.
+  let n = 0;
+  const rows = jobs.map(j => {
     const held = pausedExps.has(j.experiment_id);
-    if (!held) pos++;
+    return { j, held, pos: held ? null : ++n, start: starts.get(j) };
+  });
+  tbody.innerHTML = sortRows(rows, QUEUE_SORT, st).map(({ j, held, pos, start }) => {
     const gpus = j.gpus_per_run === 0 ? "CPU" : j.nodes_per_run > 1 ? `${j.gpus_per_run} × ${j.nodes_per_run} nodes` : String(j.gpus_per_run);
     const status = held ? badge("paused", "held")
       : j.retry_count ? badge("pending", `retry ${j.retry_count}`) : badge("pending");
     return `<tr class="${held ? "held" : ""}" data-exp-id="${escHtml(j.experiment_id)}" data-run-id="${escHtml(j.run_id)}"${held ? ' title="Its experiment is paused; resume it to schedule this run"' : ""}>
-    <td class="mono">${held ? "—" : pos}</td>
+    <td class="mono">${pos ?? "—"}</td>
     <td class="mono id-cell">${runNameBreakableHtml(j)}</td>
     <td class="mono id-cell">${breakableHtml(j.experiment_id || "—")}</td>
     <td>${status}</td>
     <td class="mono">${j.priority}</td>
     <td class="mono">${escHtml(gpus)}</td>
-    <td>${startsInHtml(starts.get(j), held)}</td>
+    <td>${startsInHtml(start, held)}</td>
     <td>${elapsedSince(j.submit_time) || "—"}</td>
     <td class="actions-cell"><div class="actions">
       <button class="btn-link btn-menu" aria-haspopup="true" title="Results, Artifacts, Logs, Notes" ${act("toggleRunView", j.experiment_id, j.run_id, j.code_files ?? null)}>View ▾</button>
@@ -910,6 +1077,9 @@ function renderQueue(jobs, total, pausedExps) {
   </tr>`;
   }).join("");
 }
+
+bindSortHeaders("inflight", () => renderInFlight(inFlight));
+bindSortHeaders("queue", () => { if (lastQueue) renderQueue(...lastQueue); });
 
 function queuedItems(expId, runId) {
   return [
@@ -976,6 +1146,7 @@ async function refresh() {
 
     setConnStatus("connected");
     renderPlacement(scheduler.placement);
+    renderAutoUpdate(scheduler.auto_update);
     renderPause(scheduler);
     schedulerPaused = !!scheduler.paused;
     renderInFlight([...byRun.values()]);   // first: the worker cards name runs from it

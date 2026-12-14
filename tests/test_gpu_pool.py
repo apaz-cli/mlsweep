@@ -120,3 +120,14 @@ def test_a_pin_that_no_longer_fits_is_dropped():
     wc.status = "reconnecting"
     assert _pinned_placement(job, Pin("w", [0]), state) is None
     assert _pinned_placement(job, Pin("gone", [0]), state) is None
+
+
+def test_a_gpu_taken_out_of_the_pool_comes_back(cluster):
+    c = cluster([{"devices": [0], "jobs": 1}])
+    wid = c.worker_ids[0]
+    c.patch(f"/api/workers/{wid}/devices", {"drain": [0]})
+    worker = next(w for w in c.get("/api/workers") if w["worker_id"] == wid)
+    assert worker["gpus"] == [] and worker["removed_gpus"] == [0]
+    assert c.patch(f"/api/workers/{wid}/devices", {"add": [0]})["gpus"] == [0]
+    worker = next(w for w in c.get("/api/workers") if w["worker_id"] == wid)
+    assert worker["removed_gpus"] == []

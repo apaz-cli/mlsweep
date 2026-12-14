@@ -186,6 +186,19 @@ Every [mlsweep command it ran](mlsweep:trace/9f6c0e22?kind=mlsweep).
 **Copy note link** button gives a link to the selected event, and the `⋮`
 menu's reference keeps the kind the ledger is showing.
 
+To show the events themselves, a `mlsweep-trace` block draws one event or a range in
+the note, live from the manager:
+
+````markdown
+```mlsweep-trace
+trace: 9f6c0e22
+events: E410-E415
+```
+````
+
+The inspector's Copy as embed button writes it for the selected event. Shift+click a
+second row first to copy the range between them. `mlsweep docs notes` has the keys.
+
 `mlsweep notes lint` checks that the trace exists on the manager, like every
 other `mlsweep:` link, and that the event a link names is in it. (Yes, a trace shows the very session writing the link
 that points at itself.)

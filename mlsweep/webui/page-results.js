@@ -841,6 +841,7 @@ function buildFilters() {
     ["all", "none"].forEach(action => {
       const b = document.createElement("button");
       b.textContent = action;
+      b.title = action === "all" ? `Show runs with every value of ${dim}` : `Hide runs with any value of ${dim}`;
       b.onclick = () => {
         filters[dim] = action === "all" ? new Set(values) : new Set();
         group.querySelectorAll(`input[data-dim="${CSS.escape(dim)}"]`)
@@ -920,6 +921,7 @@ function buildColorBySelect() {
     lbl.htmlFor = id;
     const info = subDimInfo[dim];
     lbl.textContent = info ? `${dim} (${info.parentValue})` : dim;
+    lbl.title = `Color the curves by ${dim}`;
     if (dim === colorBy) lbl.classList.add("checked");
 
     input.addEventListener("change", () => {

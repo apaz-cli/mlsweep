@@ -58,10 +58,14 @@ from mlsweep._inspect_model import InspectError, inspect_file
 from mlsweep._manager_state import ManagerState
 from mlsweep._snapshot import (
     SNAP_PREFIX,
+    FrameReader,
     HashMismatch,
     Manifest,
     ObjectStore,
+    TooLarge,
+    frame_blocks,
     is_snapshot_id,
+    object_frames,
     parse_manifest,
     snapshot_id_of,
     store_root,
@@ -76,8 +80,26 @@ _MAX_HASHES_PER_QUERY = 200_000
 
 _TOO_LARGE = f"object is larger than {MAX_NEW_BYTES // (1024 * 1024)} MB"
 
+def _io(request: web.Request, fn: Any, *args: Any) -> "asyncio.Future[Any]":
+    """Run blocking store work in the manager's I/O pool, not the default executor
+    (see ``ManagerState.io_pool``)."""
+    state: ManagerState = request.config_dict[STATE_KEY]
+    return state.run_io(fn, *args)
+
+
 def _store(request: web.Request) -> ObjectStore:
     return ObjectStore(store_root(request.config_dict[DIR_KEY]))
+
+
+def _hash_list(body: Any, limit: int) -> "list[str] | web.Response":
+    """The checked hashes of ``{"hashes": [...]}`` (at most *limit*), or the error to answer."""
+    hashes = body.get("hashes") if isinstance(body, dict) else None
+    if not isinstance(hashes, list) or len(hashes) > limit:
+        return _error_response(f"'hashes' must be a list of at most {limit}")
+    try:
+        return [validate_object_hash(h) for h in hashes]
+    except ValueError as exc:
+        return _error_response(str(exc))
 
 
 def _hash_param(request: web.Request) -> str:
@@ -94,7 +116,7 @@ _IMMUTABLE = {"Cache-Control": "private, max-age=31536000, immutable"}
 
 
 async def _stream_object(request: web.Request, store: ObjectStore, h: str) -> web.StreamResponse:
-    if not await asyncio.to_thread(store.has, h):
+    if not await _io(request, store.has, h):
         return _not_found("object")
     if request.headers.get("If-None-Match") == f'"{h}"':
         return web.Response(status=304, headers={**_IMMUTABLE, "ETag": f'"{h}"'})
@@ -103,7 +125,7 @@ async def _stream_object(request: web.Request, store: ObjectStore, h: str) -> we
     await response.prepare(request)
     chunks = store.iter_chunks(h)
     while True:
-        chunk = await asyncio.to_thread(next, chunks, None)
+        chunk = await _io(request, next, chunks, None)
         if chunk is None:
             break
         await response.write(chunk)
@@ -121,17 +143,14 @@ async def handle_missing_objects(request: web.Request) -> web.Response:
     Each one it has is marked used, so garbage collection leaves it alone
     while the client goes on to register a snapshot that needs it.
     """
-    body = await _json_body(request)
-    hashes = body.get("hashes")
-    if not isinstance(hashes, list) or len(hashes) > _MAX_HASHES_PER_QUERY:
-        return _error_response(f"'hashes' must be a list of at most {_MAX_HASHES_PER_QUERY}")
-    try:
-        wanted = sorted({validate_object_hash(h) for h in hashes})
-    except ValueError as exc:
-        return _error_response(str(exc))
+    hashes = _hash_list(await _json_body(request), _MAX_HASHES_PER_QUERY)
+    if isinstance(hashes, web.Response):
+        return hashes
+    wanted = sorted(set(hashes))
     store = _store(request)
-    missing = await asyncio.to_thread(lambda: [h for h in wanted if not store.touch(h)])
-    return _json_response({"missing": missing, "max_new_bytes": MAX_NEW_BYTES})
+    missing = await _io(request, lambda: [h for h in wanted if not store.touch(h)])
+    # object_batches: the client may send many objects to a request (/api/objects/upload).
+    return _json_response({"missing": missing, "max_new_bytes": MAX_NEW_BYTES, "object_batches": True})
 
 
 @code_routes.put("/api/objects/{object_hash}")
@@ -141,21 +160,77 @@ async def handle_put_object(request: web.Request) -> web.Response:
     if request.content_length is not None and request.content_length > MAX_NEW_BYTES:
         return _error_response(_TOO_LARGE, status=413)
     store = _store(request)
-    if await asyncio.to_thread(store.touch, h):
+    if await _io(request, store.touch, h):
         return _json_response({"hash": h, "stored": False})
     writer = store.writer(h)
     try:
         async for chunk in request.content.iter_chunked(1 << 20):
             if writer.size + len(chunk) > MAX_NEW_BYTES:
                 return _error_response(_TOO_LARGE, status=413)
-            await asyncio.to_thread(writer.write, chunk)
-        await asyncio.to_thread(writer.commit)
+            await _io(request, writer.write, chunk)
+        await _io(request, writer.commit)
+    except ConnectionResetError:
+        return _error_response("the upload was cut off")  # the sender went away; it sends again
     except HashMismatch as exc:
         return _error_response(f"upload does not match its hash ({exc}); the file may have "
                                "changed while it was being sent")
     finally:
-        await asyncio.to_thread(writer.abort)
+        await _io(request, writer.abort)
     return _json_response({"hash": h, "stored": True, "size_bytes": writer.size}, status=201)
+
+
+# Most objects one fetch may ask for; a worker asks in batches of a few thousand.
+_MAX_HASHES_PER_FETCH = 20_000
+
+
+@code_routes.post("/api/objects/fetch")
+async def handle_fetch_objects(request: web.Request) -> web.StreamResponse:
+    """Many objects in one response: ``{"hashes": [...]}`` in, a frame stream out
+    (see ``mlsweep._snapshot.object_frames``), each object as it is stored.
+
+    Fetching them one request each costs a round trip apiece, which over a slow
+    link (a worker behind an SSH jump host) is most of the time a snapshot takes.
+    """
+    wanted = _hash_list(await _json_body(request), _MAX_HASHES_PER_FETCH)
+    if isinstance(wanted, web.Response):
+        return wanted
+    blocks = frame_blocks(object_frames(_store(request), wanted))
+    response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+    await response.prepare(request)
+    while (block := await _io(request, next, blocks, None)) is not None:
+        await response.write(block)
+    await response.write_eof()
+    return response
+
+
+@code_routes.post("/api/objects/upload")
+async def handle_upload_objects(request: web.Request) -> web.Response:
+    """Store many objects sent in one request body as a frame stream (see
+    ``mlsweep._snapshot.raw_frames``), each checked against its hash.
+
+    Answers ``{"stored": n, "bytes": raw bytes}``.  An object that does not
+    match its hash, or is larger than an upload may be, fails the request;
+    those stored before it stay.
+    """
+    reader = FrameReader(_store(request), max_object_bytes=MAX_NEW_BYTES)
+    try:
+        async for chunk in request.content.iter_chunked(1 << 20):
+            await _io(request, reader.feed, chunk)
+        reader.close()
+    except ConnectionResetError:
+        # The sender went away mid-upload, as a worker does when it switches code;
+        # it sends again.  The objects it finished are kept.
+        return _error_response("the upload was cut off")
+    except HashMismatch as exc:
+        return _error_response(f"an object does not match its hash ({exc}); the file may have "
+                               "changed while it was being sent")
+    except TooLarge as exc:
+        return _error_response(f"bad upload: {exc}", status=413)
+    except ValueError as exc:
+        return _error_response(f"bad upload: {exc}")
+    finally:
+        await _io(request, reader.abort)
+    return _json_response({"stored": len(reader.stored), "bytes": reader.bytes}, status=201)
 
 
 @code_routes.get("/api/objects/{object_hash}")
@@ -431,7 +506,12 @@ def _referenced_hashes(manifests: list[str]) -> set[str]:
 def unreferenced_objects(
     mlsweep_dir: Path, manifests: list[str], *, min_age: float, now: float,
 ) -> list[tuple[str, int]]:
-    """Objects no manifest lists, last used more than *min_age* seconds ago."""
+    """Objects no snapshot manifest lists, last used more than *min_age* seconds ago.
+
+    Chunks of runs' pushed outputs count as unreferenced: they are transfer
+    units, and the run's output dir is the copy of record.  (The outputs
+    manifests themselves stay in the database, per attempt.)
+    """
     store = ObjectStore(store_root(mlsweep_dir))
     live = _referenced_hashes(manifests)
     out: list[tuple[str, int]] = []

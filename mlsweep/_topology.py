@@ -8,22 +8,56 @@ import itertools
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
+# A GPU tool can hang in the kernel when a GPU or its driver is stuck: nvidia-smi
+# sits in uninterruptible sleep, and SIGKILL cannot end it.  Waiting for one, as
+# subprocess.run does after its timeout kills it, then hangs the caller for good;
+# a worker hung like that in its hello was unreachable.  So a call that runs out
+# of time is left behind, unwaited, and no second call of that tool starts while
+# it hangs.
+_TOOL_TIMEOUT = 10.0
+_hung: dict[str, "subprocess.Popen[str]"] = {}
+_hung_lock = threading.Lock()
+
+
+def run_tool(cmd: list[str], timeout: float = _TOOL_TIMEOUT) -> str | None:
+    """The stdout of *cmd*, or None if it is missing, fails or hangs (see above)."""
+    with _hung_lock:
+        stuck = _hung.get(cmd[0])
+        if stuck is not None:
+            if stuck.poll() is None:
+                return None
+            del _hung[cmd[0]]
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    except OSError:
+        return None
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        with _hung_lock:
+            _hung[cmd[0]] = proc
+        print(f"mlsweep: {cmd[0]} did not answer within {timeout:g}s; a GPU or its driver may be "
+              f"stuck.  Not starting it again until it ends.", file=sys.stderr, flush=True)
+        return None
+    return out if proc.returncode == 0 else None
+
 
 def _nvidia_uuid_indices() -> dict[str, int]:
     """``{uuid: index}`` of the GPUs nvidia-smi lists; empty without nvidia-smi."""
-    try:
-        r = subprocess.run(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
-                           capture_output=True, text=True, check=True)
-    except (FileNotFoundError, subprocess.CalledProcessError):
+    stdout = run_tool(["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"])
+    if stdout is None:
         return {}
     out: dict[str, int] = {}
-    for line in r.stdout.splitlines():
+    for line in stdout.splitlines():
         index, _, uuid = (x.strip() for x in line.partition(","))
         if index.isdigit() and uuid:
             out[uuid] = int(index)
@@ -66,23 +100,30 @@ def visible_devices() -> list[int]:
     A set but empty ``CUDA_VISIBLE_DEVICES`` (or ``HIP_VISIBLE_DEVICES``)
     hides every GPU, as it does for CUDA itself.
     """
+    global _last_nvidia
     for var in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES"):
         if var in os.environ:
             return _parse_visible(os.environ[var])
+    if shutil.which("nvidia-smi"):
+        stdout = run_tool(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"])
+        if stdout is not None:
+            try:
+                _last_nvidia = [int(x) for x in stdout.strip().splitlines() if x.strip()]
+                return list(_last_nvidia)
+            except ValueError:
+                pass
+        elif "nvidia-smi" in _hung and _last_nvidia is not None:
+            # Hung: the GPUs it listed last are still there (their probe says
+            # whether they work), so the worker keeps offering them.
+            return list(_last_nvidia)
+    stdout = run_tool(["amd-smi", "topology", "--json"])
     try:
-        r = subprocess.run(["nvidia-smi", "--query-gpu=index", "--format=csv,noheader"],
-                           capture_output=True, text=True, check=True)
-        return [int(x) for x in r.stdout.strip().splitlines() if x.strip()]
-    except (FileNotFoundError, subprocess.CalledProcessError, ValueError):
-        pass
-    try:
-        r = subprocess.run(["amd-smi", "topology", "--json"],
-                           capture_output=True, text=True, check=True)
-        data = json.loads(r.stdout)
-        return [entry["gpu"] for entry in data if "gpu" in entry]
-    except (FileNotFoundError, subprocess.CalledProcessError, ValueError, json.JSONDecodeError):
-        pass
-    return []
+        return [entry["gpu"] for entry in json.loads(stdout or "[]") if "gpu" in entry]
+    except (ValueError, TypeError, KeyError):
+        return []
+
+
+_last_nvidia: list[int] | None = None
 
 
 # Create and release a CUDA primary context on the single device exposed via
@@ -129,6 +170,10 @@ sys.exit(0)
 PROBE_TIMEOUT = 60.0
 
 
+# Probes that ran out of time and may still hang, by device.
+_stuck_probes: dict[int, Any] = {}
+
+
 def probe_devices(
     devices: list[int],
     timeout: float = PROBE_TIMEOUT,
@@ -156,6 +201,12 @@ def probe_devices(
     base = dict(os.environ if env is None else env)
     procs: dict[int, Any] = {}
     for d in devices:
+        stuck = _stuck_probes.get(d)
+        if stuck is not None:
+            if stuck.poll() is None:
+                procs[d] = f"an earlier CUDA probe still has not returned after {timeout:g}s"
+                continue
+            del _stuck_probes[d]
         probe_env = dict(base)
         probe_env["CUDA_VISIBLE_DEVICES"] = str(d)
         probe_env.pop("HIP_VISIBLE_DEVICES", None)
@@ -175,8 +226,9 @@ def probe_devices(
         try:
             stdout, stderr = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
+            # Not waited for: a probe stuck in the driver cannot be killed (see run_tool).
             proc.kill()
-            proc.communicate()
+            _stuck_probes[d] = proc
             out[d] = f"CUDA probe timed out after {timeout:g}s"
             continue
         if proc.returncode == 0:
@@ -269,24 +321,12 @@ def _gpu_topology() -> dict[tuple[int, int], int]:
     (NVLink/XGMI >> PCIe switch >> PCIe host bridge >> NUMA >> cross-NUMA).
     Falls back to {} if all queries fail.
     """
-    # Try nvidia-smi first
-    cmd = ["nvidia-smi", "topo", "-m"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if r.returncode == 0:
-            return _parse_topo_output(r.stdout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass
-
-    # Fall back to amd-smi (AMD GPUs)
-    cmd = ["amd-smi", "topology", "--json"]
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
-        if r.returncode == 0:
-            return _parse_amd_topo_output(r.stdout)
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        pass
-
+    stdout = run_tool(["nvidia-smi", "topo", "-m"], timeout=15)
+    if stdout is not None:
+        return _parse_topo_output(stdout)
+    stdout = run_tool(["amd-smi", "topology", "--json"], timeout=15)  # AMD GPUs
+    if stdout is not None:
+        return _parse_amd_topo_output(stdout)
     return {}
 
 

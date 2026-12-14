@@ -72,10 +72,65 @@ def test_two_dims_setting_one_flag_is_a_warning(tmp_path):
     warnings = _messages(path, "warning")
     assert any(m.startswith("--lr is passed more than once") for m in warnings)
     assert any(m.startswith("--seed is passed more than once") for m in warnings)
+    # It says which value the run ends up with.
+    assert any("--seed" in m and "gets 1, then 7" in m and "keeps the last (7)" in m for m in warnings)
     # A negative number is a value, not a flag.
     path = _sweep(tmp_path, 'DESCRIPTION = "d"\nCOMMAND = "x"\nOPTIONS = {".a": {"values": [-1, -2], "flags": "--a"}}\n',
                   "n.py")
     assert lint_file(path) == []
+
+
+def test_exclude_as_a_list_of_partial_combos(tmp_path):
+    from mlsweep._sweep import generate_variations, load_sweep_file, validate_options
+    path = _sweep(tmp_path, """
+        DESCRIPTION = "d"
+        COMMAND = "python train.py"
+        OPTIONS = {
+            ".lr": {"values": [1, 2], "flags": "--lr"},
+            ".opt": {".adam": {"flags": ["--adam"]}, ".sgd": {"flags": ["--sgd"]}},
+        }
+        EXCLUDE = [{"lr": 2, ".opt": "sgd"}, {"lr": 3}]
+    """)
+    info = load_sweep_file(path)
+    validate_options(info["options"])
+    names = [v["name"] for v in generate_variations(info["name"], info["options"], info["exclude"])]
+    assert names == ["s_lr1_optadam", "s_lr1_optsgd", "s_lr2_optadam"]
+    # The entry that matches nothing (lr 3 is not a value) is named.
+    warnings = _messages(path, "warning")
+    assert [m for m in warnings if "EXCLUDE entry" in m] == [
+        "EXCLUDE entry {'lr': 3} matches no run; check its dim names and values against the combos"]
+    # An entry that is not a dict is an error.
+    bad = _sweep(tmp_path, GOOD + 'EXCLUDE = ["lr"]\n', "b.py")
+    assert any("EXCLUDE[0]" in m for m in _messages(bad, "error"))
+
+
+def test_an_empty_command_is_fine_when_the_dims_supply_it(tmp_path):
+    path = _sweep(tmp_path, """
+        DESCRIPTION = "d"
+        COMMAND = []
+        OPTIONS = {".arm": {".a": {"flags": ["python", "a.py"]}, ".b": {"flags": ["python", "b.py"]}}}
+    """)
+    assert lint_file(path) == []
+    # A run with no command at all is an error.
+    path = _sweep(tmp_path, """
+        DESCRIPTION = "d"
+        COMMAND = []
+        OPTIONS = {".arm": {".a": {"flags": ["python", "a.py"]}, ".b": {}}}
+    """, "t.py")
+    assert any("no command" in m for m in _messages(path, "error"))
+    # Flags go out in OPTIONS order, so the dim with the command must come first.
+    path = _sweep(tmp_path, """
+        DESCRIPTION = "d"
+        COMMAND = []
+        OPTIONS = {
+            ".lr": {"values": [1], "flags": "--lr"},
+            ".arm": {".a": {"flags": ["python", "a.py"]}},
+        }
+    """, "o.py")
+    assert any("would start with '--lr'" in m for m in _messages(path, "error"))
+    # With no OPTIONS there is nothing to supply it.
+    path = _sweep(tmp_path, 'DESCRIPTION = "d"\nCOMMAND = []\nOPTIONS = {}\n', "u.py")
+    assert any("COMMAND is empty" in m for m in _messages(path, "error"))
 
 
 def test_flags_for_values_no_run_uses_and_repeated_values(tmp_path):

@@ -451,7 +451,7 @@ def test_an_outdated_worker_is_flagged_and_the_update_relaunches_it(tmp_path):
         assert not old.is_alive()          # told to shut down, so the port is free
 
         resp = _api(url, f"/api/workers/{refused['worker_id']}/update", {})
-        assert resp["status"] == "updating"
+        assert resp["status"] == "restarting"
         updated = _wait(lambda: (w := worker()) and w["status"] == "connected" and w, 30,
                         "the updated worker to connect")
         assert not updated["outdated"] and updated["last_error"] is None

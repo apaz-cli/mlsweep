@@ -1010,12 +1010,16 @@ def build_leaderboard(
         jobs = manager_list_experiment_jobs(manager, token, experiment_id, campaign=campaign) or []
 
     # Metrics are per-run requests; fetch them concurrently.
-    done_ids = [j.get("run_id") or "" for j in jobs if j.get("status") == "done"]
+    done_ids = [j.get("run_id") or "" for j in jobs if j.get("status") in _RANKED_STATUSES]
     with ThreadPoolExecutor(max_workers=8) as pool:
         all_metrics = dict(zip(done_ids, pool.map(
             lambda rid: manager_get_job_metrics(manager, token, experiment_id, rid, campaign=campaign),
             done_ids)))
     return rank_leaderboard(jobs, all_metrics, metric, goal)
+
+
+# The statuses whose runs have a result to rank.
+_RANKED_STATUSES = ("done", "pruned")
 
 
 def rank_leaderboard(
@@ -1024,13 +1028,18 @@ def rank_leaderboard(
     metric: str = "loss",
     goal: str = "minimize",
 ) -> list[dict[str, Any]]:
-    """Rank *jobs* best-first by *metric*, given each run's metric rows by run_id."""
+    """Rank *jobs* best-first by *metric*, given each run's metric rows by run_id.
+
+    Finished and pruned runs are ranked.  A pruned run (stopped early by the
+    sweep's PRUNE rule) is ranked by its values up to where it was stopped,
+    as the Bayesian optimizer counts it, and keeps its status to show it.
+    """
     rows: list[dict[str, Any]] = []
     for j in jobs:
         st = j.get("status") or "?"
         run_id = j.get("run_id") or ""
         value = final = None
-        if st == "done":
+        if st in _RANKED_STATUSES:
             vals = metric_values(all_metrics.get(run_id), metric)
             if vals:
                 value = min(vals) if goal == "minimize" else max(vals)
@@ -1066,19 +1075,22 @@ def _leaderboard_header(metric: str, goal: str, summary: str) -> None:
 def _leaderboard_summary(rows: list[dict[str, Any]], ranked: int) -> str:
     """``N completed runs, best step shown``, plus every run the ranking leaves out."""
     counts = collections.Counter(r["status"] for r in rows if r["value"] is None)
-    missing = counts.pop("done", 0)
+    missing = sum(counts.pop(s, 0) for s in _RANKED_STATUSES)
     left_out = [f"{n} {status}" for status, n in sorted(counts.items())]
     if missing:
         left_out.append(f"{missing} without this metric")
-    summary = f"{_GREEN}{ranked}{_RESET} completed runs, best step shown"
+    pruned = sum(1 for r in rows if r["value"] is not None and r["status"] == "pruned")
+    summary = (f"{_GREEN}{ranked}{_RESET} ranked runs"
+               + (f" ({pruned} pruned early)" if pruned else "") + ", best step shown")
     return f"{summary}; not ranked: {_YELLOW}{', '.join(left_out)}{_RESET}" if left_out else summary
 
 
 def _leaderboard_row(i: int, r: dict[str, Any], prefix: str = "") -> None:
     """Print one ranked run; *prefix* goes just before the run name."""
     final = f"  final={r['final']:.6f}" if isinstance(r["final"], (int, float)) else ""
+    pruned = f"  {_YELLOW}(pruned){_RESET}" if r["status"] == "pruned" else ""
     sweep_print(f"  {i:>3}. {_MAGENTA}{r['value']:>12.6f}{_RESET}{final}  {prefix}"
-                f"{_run_str(r['run_id'], r['label'])}  {_combo_str(r['combo'])}")
+                f"{_run_str(r['run_id'], r['label'])}  {_combo_str(r['combo'])}{pruned}")
 
 
 def print_leaderboard(
@@ -1318,6 +1330,45 @@ def _put_object(manager: str, token: str, h: str, path: Path) -> bool:
     return False
 
 
+# Files go many to a request, in batches of about this size, a few at once (see
+# mlsweep._snapshot.raw_frames): one request per file cost a round trip apiece,
+# which over a slow link is most of the upload.
+_UPLOAD_BATCH_BYTES = 64 << 20
+_UPLOAD_BATCH_FILES = 2000
+_UPLOAD_PARALLEL = 4
+
+
+def _upload_objects(manager: str, token: str, tree: ScannedTree, missing: list[str], sizes: dict[str, int],
+                    batched: bool) -> bool:
+    """Send the *missing* files of *tree*: many to a request when the manager takes
+    that (*batched*), else one request each."""
+    if not batched:
+        return all(_put_object(manager, token, h, tree.sources[h]) for h in missing)
+    from concurrent.futures import ThreadPoolExecutor
+    from mlsweep._snapshot import batches, frame_blocks, raw_frames
+
+    def frames(batch: list[str]) -> Iterator[bytes | memoryview]:
+        for h in batch:
+            with open(tree.sources[h], "rb") as f:
+                yield from raw_frames(h, iter(lambda: f.read(1 << 20), b""))
+
+    def send(batch: list[str]) -> bool:
+        try:
+            status, resp = _http_request("POST", _manager_url(manager, "/api/objects/upload"), token,
+                                         data=frame_blocks(frames(batch)), timeout=600, quiet=True)
+        except OSError as e:
+            sweep_print(f"  {_RED}FAIL{_RESET}  Cannot read the files to upload: {e}")
+            return False
+        if status != 201:
+            _report_failure("Upload code", status, resp)
+            return False
+        return True
+
+    wanted = {h: sizes[h] for h in missing}
+    with ThreadPoolExecutor(_UPLOAD_PARALLEL) as pool:
+        return all(pool.map(send, batches(wanted, _UPLOAD_BATCH_BYTES, _UPLOAD_BATCH_FILES)))
+
+
 def upload_snapshot(
     manager: str,
     token: str,
@@ -1353,11 +1404,10 @@ def upload_snapshot(
                     "or --exclude. Files the manager already has don't count.")
         return None
     for h in missing:
-        src = tree.sources[h]
         if sizes[h] >= 16 << 20:
-            sweep_print(f"  Uploading {src.relative_to(tree.root)} ({_fmt_bytes(sizes[h])})")
-        if not _put_object(manager, token, h, src):
-            return None
+            sweep_print(f"  Uploading {tree.sources[h].relative_to(tree.root)} ({_fmt_bytes(sizes[h])})")
+    if not _upload_objects(manager, token, tree, missing, sizes, batched=bool(resp.get("object_batches"))):
+        return None
     status, resp = _http_request("POST", _manager_url(manager, "/api/snapshots"), token,
                                  json_data={"manifest": manifest.to_json()},
                                  timeout=120)

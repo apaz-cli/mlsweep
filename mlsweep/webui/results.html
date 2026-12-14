@@ -17,7 +17,7 @@ body { display: flex;
 
 #sidebar { flex: 0 0 clamp(200px, 28vw, 270px); min-width: 0; background: var(--surface);
            border-right: 1px solid var(--border); overflow-y: auto;
-           padding: 14px 12px; display: flex; flex-direction: column; gap: 16px; }
+           padding: 10px 12px; display: flex; flex-direction: column; gap: 12px; }
 
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; padding: 12px; gap: 8px; }
 
@@ -214,9 +214,9 @@ select:focus { outline: none; border-color: var(--accent); }
 <div id="main">
   <div id="tabbar">
     <div id="tabs">
-      <button class="tab active" data-tab="curves">Curves</button>
-      <button class="tab" data-tab="sensitivity">Sensitivity</button>
-      <button class="tab" data-tab="optimization">Optimization</button>
+      <button class="tab active" data-tab="curves" title="Each run's metric over training steps">Curves</button>
+      <button class="tab" data-tab="sensitivity" title="How the final metric changes with each swept setting">Sensitivity</button>
+      <button class="tab" data-tab="optimization" title="The optimizer's trials and the best result so far">Optimization</button>
     </div>
     <div id="statusbar">
       <label id="opt-minimize-label">

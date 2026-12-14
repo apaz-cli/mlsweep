@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from mlsweep._sweep import (
+    ExcludeCombos,
     OPTIMIZE_KEYS,
     PRUNE_KEYS,
     SWEEP_SETTINGS,
@@ -133,15 +134,37 @@ def _variation_findings(variations: list[dict[str, Any]]) -> list[Finding]:
     if dups:
         out.append(Finding("error", f"{len(dups)} run name(s) collide, e.g. {dups[0]}. Give each dim a "
                                     "'name' (or distinct values) so every run name is unique."))
-    repeated: dict[str, str] = {}
+    repeated: dict[str, tuple[str, list[str]]] = {}  # flag -> (example run, the values it gets)
+    runs_with: collections.Counter[str] = collections.Counter()
     for var in variations:
         counts = collections.Counter(_flag_tokens(var["overrides"]))
         for flag, n in counts.items():
-            if n > 1 and flag not in repeated:
-                repeated[flag] = var["name"]
-    for flag, run in sorted(repeated.items()):
-        out.append(Finding("warning", f"{flag} is passed more than once (e.g. run {run}); two dims, or a dim "
-                                      "and EXTRA_FLAGS, set it, and usually only the last one counts"))
+            if n > 1:
+                runs_with[flag] += 1
+                if flag not in repeated:
+                    repeated[flag] = (var["name"], _flag_values(var["overrides"], flag))
+    for flag, (run, values) in sorted(repeated.items()):
+        given = ", then ".join(values)
+        out.append(Finding("warning", f"{flag} is passed more than once in {runs_with[flag]} run(s), e.g. {run} "
+                                      f"gets {given}. Two dims, or a dim and EXTRA_FLAGS, set it, and the "
+                                      f"script usually keeps the last ({values[-1]}). Fine for an arm that "
+                                      "overrides the base on purpose."))
+    return out
+
+
+def _flag_values(overrides: list[str], flag: str) -> list[str]:
+    """What *flag* is given each time it appears in *overrides*, in order."""
+    out = []
+    for i, tok in enumerate(overrides):
+        name, eq, value = tok.partition("=")
+        if name != flag or not tok.startswith("-"):
+            continue
+        if eq:
+            out.append(value)
+        elif i + 1 < len(overrides) and not (overrides[i + 1].startswith("-") and not _is_number(overrides[i + 1])):
+            out.append(overrides[i + 1])
+        else:
+            out.append("(no value)")
     return out
 
 
@@ -196,6 +219,24 @@ def lint_module(mod: types.ModuleType, path: str | Path, *, check_description: b
             if not variations:
                 findings.append(Finding("error", "the sweep has no runs (EXCLUDE removes every combo)"))
             findings += _variation_findings(variations)
+            if not info["command"]:
+                empty = [v["name"] for v in variations if not v["overrides"]]
+                if empty:
+                    findings.append(Finding("error", f"COMMAND is empty and {len(empty)} run(s) get no flags "
+                                                     f"from their dims, so they have no command (e.g. {empty[0]})"))
+                flagged = [v for v in variations if v["overrides"] and v["overrides"][0].startswith("-")]
+                if flagged:
+                    findings.append(Finding("error", f"COMMAND is empty, so run {flagged[0]['name']} would start "
+                                                     f"with {flagged[0]['overrides'][0]!r}. EXTRA_FLAGS go out "
+                                                     "first, then each dim's flags in OPTIONS order, so put "
+                                                     "the dim that supplies the command first in OPTIONS "
+                                                     "and leave EXTRA_FLAGS empty."))
+            exclude = info["exclude"]
+            if isinstance(exclude, ExcludeCombos):
+                for entry, hits in zip(exclude.entries, exclude.hits):
+                    if not hits:
+                        findings.append(Finding("warning", f"EXCLUDE entry {entry!r} matches no run; check "
+                                                           "its dim names and values against the combos"))
     return _sorted(findings)
 
 

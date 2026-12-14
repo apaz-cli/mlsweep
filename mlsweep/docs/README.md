@@ -37,8 +37,8 @@ with MLSweepLogger() as logger:
         loss = train_step()
         logger.log({"loss": loss}, step=step)
 
-        # Write checkpoints to MLSWEEP_RUN_DIR, they get rsynced back automatically.
-        # Call logger.sync() to trigger an immediate rsync mid-run (fire-and-forget).
+        # Write checkpoints to MLSWEEP_RUN_DIR; the worker pushes them to the manager.
+        # Call logger.sync() to push them mid-run (fire-and-forget).
         if step % 1000 == 0:
             save_checkpoint(os.environ["MLSWEEP_RUN_DIR"], step)
             logger.sync()
@@ -48,7 +48,7 @@ with MLSweepLogger() as logger:
 
 If your script doesn't use the logger at all that's fine too, mlsweep still dispatches the job and captures stdout/stderr to `training.log`. You just won't get metrics plots.
 
-Metrics land in `<mlsweep-dir>/experiments/<experiment>/<run>/metrics.jsonl` on the manager (default `~/.mlsweep/experiments/...`). Anything written to `MLSWEEP_RUN_DIR` is rsynced to that run's `artifacts/` at the end of every run, and immediately on `logger.sync()`.
+Metrics land in `<mlsweep-dir>/experiments/<experiment>/<run>/metrics.jsonl` on the manager (default `~/.mlsweep/experiments/...`). Anything written to `MLSWEEP_RUN_DIR` is pushed to that run's `artifacts/` at the end of every run, and on `logger.sync()`.
 
 ## Write a sweep configuration file
 
@@ -213,7 +213,7 @@ The dashboard has a campaign selector on every page that lists experiments. See
 
 ### Remote workers
 
-The manager installs mlsweep on remote machines automatically over SSH, with no manual setup needed. It builds wheels from the local source at startup, SCPs them to the remote, and installs them into `/tmp/mlsweep_venv/`.
+The manager starts mlsweep on remote machines over SSH, with nothing to install there. A machine needs Python 3.10 or newer. The manager sends its worker code, a zip of mlsweep's Python files, and the machine runs it with `python3`. When the manager's code changes, the workers switch to it in place and their runs carry on.
 
 Your code is uploaded with each sweep. Its dependencies are installed on the remote from `pyproject.toml` / `requirements.txt` and cached per machine, unless the run directory or `remote_dir` already has a `.venv` (see Run environment in `mlsweep --help sweep_configuration`).
 
@@ -234,7 +234,7 @@ jobs = 2
 | `remote_dir` | yes      | Project root on the remote |
 | `ssh_key`    | no       | Path to identity file (`-i`) |
 | `pass`       | no       | SSH password (needs `sshpass`); or set `MLSWEEP_SSH_PASS` env var |
-| `venv`       | no       | Existing venv to prefer over the auto-bootstrapped one. Accepts a project root, venv root, `bin/` dir, activate script, or python binary. |
+| `venv`       | no       | The Python that runs the worker, tried before `python3`. Accepts a project root, venv root, `bin/` dir, activate script, or python binary. |
 | `devices`    | no       | Specific GPU IDs to use (worker CLI: `-g`). Default: all visible. |
 | `jobs`       | no       | Max concurrent jobs per GPU on this worker (worker CLI: `-j`). Default 1; set to 0 for unlimited. |
 | `port`       | no       | Worker TCP port (default: 7890; `0` = ephemeral). |
@@ -300,7 +300,7 @@ mlsweep rename EXP --description TEXT   # or --clear-description
 
 # cluster (the System page)
 mlsweep workers [ls|add|rm|set]      mlsweep scheduler [--placement pack|spread]
-mlsweep workers forget W             mlsweep workers update W
+mlsweep workers forget W             mlsweep workers update W|--all
 mlsweep scheduler --pause [W|all]    mlsweep scheduler --unpause [W|all]
 mlsweep reschedule EXP RUN [--to W]  mlsweep history EXP [RUN]
 

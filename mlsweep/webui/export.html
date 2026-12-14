@@ -29,24 +29,24 @@ select, .text-input { padding: 5px 8px; border: 1px solid var(--border-input); b
 select { width: 240px; }   /* fixed, so it does not resize as its options load */
 select:focus, .text-input:focus { outline: none; border-color: var(--radio-checked-border); }
 .toggle { display: flex; align-self: flex-start; border: 1px solid var(--border-input); border-radius: 4px; overflow: hidden; }
-.toggle button { font-size: 12px; padding: 4px 10px; border: none; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; }
+.toggle button { font-size: 12px; line-height: 16px; padding: 5px 10px; border: none; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; }
 .toggle button + button { border-left: 1px solid var(--border-input); }
 .toggle button:hover { background: var(--btn-hover); }
 .toggle button.active { background: var(--radio-checked-bg); color: var(--radio-checked-color); text-shadow: .35px 0 0 currentColor, -.35px 0 0 currentColor; }
-.toggle-lg button { font-size: 13px; padding: 6px 16px; }
+.toggle-lg button { font-size: 13px; line-height: normal; padding: 6px 16px; }
 .scope-panel { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
 #scope-summary { font-size: 13px; color: var(--text-strong); border-left: 3px solid var(--radio-checked-border); padding: 4px 10px; background: var(--radio-checked-bg); border-radius: 0 4px 4px 0; }
 #scope-summary b { color: var(--radio-checked-color); }
 .raw-note { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
 
 /* Cards */
-.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(360px, 100%), 1fr)); gap: 14px; align-items: start; }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(360px, 100%), 1fr)); gap: 14px; align-items: start; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; display: flex; flex-direction: column; gap: 12px; }
 .card-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 .card-note { font-size: 11px; color: var(--text-muted); }
 .card p { font-size: 12px; color: var(--text-label); line-height: 1.5; }
 code, .cmd { font-family: ui-monospace, Consolas, Monaco, monospace; font-size: 11px; }
-.cmd { display: block; background: var(--code-bg); border: 1px solid var(--border); border-radius: 4px; padding: 7px 9px; color: var(--text-strong); white-space: pre-wrap; word-break: break-all; }
+.cmd { display: block; background: var(--code-bg); border: 1px solid var(--border); border-radius: 4px; padding: 7px 9px; color: var(--text-strong); white-space: pre-wrap; overflow-wrap: anywhere; }
 .form-row { display: flex; flex-direction: column; gap: 4px; }
 .form-row label { font-size: 11px; font-weight: 600; color: var(--text-label); }
 .form-hint { font-size: 10px; color: var(--text-muted); }
@@ -94,9 +94,9 @@ details summary { font-size: 11px; color: var(--text-dim); cursor: pointer; }
     <div class="field">
       <span class="field-label">What to export</span>
       <div class="toggle toggle-lg" id="scope-toggle">
-        <button data-scope="experiment">One experiment</button>
-        <button data-scope="campaign">One campaign</button>
-        <button data-scope="all">Everything</button>
+        <button data-scope="experiment" title="Export the runs of one experiment">One experiment</button>
+        <button data-scope="campaign" title="Export every experiment in one campaign">One campaign</button>
+        <button data-scope="all" title="Export every experiment">Everything</button>
       </div>
     </div>
     <div class="picker">
@@ -111,7 +111,7 @@ details summary { font-size: 11px; color: var(--text-dim); cursor: pointer; }
       <div class="field">
         <span class="field-label">Runs</span>
         <div class="toggle" id="runs-toggle">
-          <button data-only-done="0" class="active">All</button>
+          <button data-only-done="0" class="active" title="Every run, finished or not">All</button>
           <button data-only-done="1" title="Only runs that finished successfully">Succeeded only</button>
         </div>
       </div>
@@ -125,7 +125,7 @@ details summary { font-size: 11px; color: var(--text-dim); cursor: pointer; }
       <div class="card-head"><h3>TensorBoard</h3><span class="card-note">no extra packages needed</span></div>
       <p>Downloads a zip with one event file per run, in a folder per experiment. Scalars go to the Scalars tab. Each run's sweep parameters go to the HParams tab, which shows the sweep as a table.</p>
       <div class="actions">
-        <a class="btn-primary disabled" id="tb-download" href="#">Download event files</a>
+        <a class="btn-primary disabled" id="tb-download" href="#" title="A zip of TensorBoard event files, one per run">Download event files</a>
       </div>
       <code class="cmd" id="tb-cmd"></code>
     </div>
@@ -150,7 +150,7 @@ details summary { font-size: 11px; color: var(--text-dim); cursor: pointer; }
       </div>
       <div class="error hidden" id="wandb-error"></div>
       <div class="actions">
-        <button class="btn-primary" id="wb-submit" disabled>Upload to W&amp;B</button>
+        <button class="btn-primary" id="wb-submit" disabled title="The manager uploads each run to the W&amp;B project above">Upload to W&amp;B</button>
       </div>
       <h3 id="export-list-title" class="hidden">Recent uploads</h3>
       <div class="export-list" id="export-list"></div>
@@ -160,10 +160,10 @@ details summary { font-size: 11px; color: var(--text-dim); cursor: pointer; }
     <div class="card">
       <div class="card-head"><h3>Raw data</h3><span class="card-note">per experiment</span></div>
       <div class="dl-list" id="raw-list">
-        <div class="dl-row"><span>Metrics, one JSONL file per run</span><a class="btn-sm" id="dl-metrics" href="#">metrics.zip</a></div>
-        <div class="dl-row"><span>Training logs</span><a class="btn-sm" id="dl-logs" href="#">logs.zip</a></div>
-        <div class="dl-row"><span>Artifacts</span><a class="btn-sm" id="dl-artifacts" href="#">artifacts.zip</a></div>
-        <div class="dl-row"><span>Everything on disk for the experiment</span><a class="btn-sm" id="dl-all" href="#">.tar.gz</a></div>
+        <div class="dl-row"><span>Metrics, one JSONL file per run</span><a class="btn-sm" id="dl-metrics" href="#" title="Download every run's logged metrics as JSONL, one file per run">metrics.zip</a></div>
+        <div class="dl-row"><span>Training logs</span><a class="btn-sm" id="dl-logs" href="#" title="Download every run's training log">logs.zip</a></div>
+        <div class="dl-row"><span>Artifacts</span><a class="btn-sm" id="dl-artifacts" href="#" title="Download the files every run saved">artifacts.zip</a></div>
+        <div class="dl-row"><span>Everything on disk for the experiment</span><a class="btn-sm" id="dl-all" href="#" title="Download everything on disk for the experiment as one .tar.gz">.tar.gz</a></div>
       </div>
       <div class="raw-note hidden" id="raw-note">Raw downloads cover one experiment at a time. Choose <b>One experiment</b> above to get them.</div>
     </div>

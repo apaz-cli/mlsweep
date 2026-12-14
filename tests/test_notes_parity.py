@@ -15,7 +15,7 @@ import pytest
 from browser import Browser, find_chromium
 from campaign_helpers import shared_manager, static_url
 
-from mlsweep import _notes
+from mlsweep import _file_kinds, _notes
 
 CASES = json.loads((Path(__file__).parent / "notes_links.json").read_text())
 CHROME = find_chromium()
@@ -76,10 +76,41 @@ def test_js_relative(page) -> None:  # type: ignore[no-untyped-def]
 
 
 def test_js_file_kinds_match_server(page) -> None:  # type: ignore[no-untyped-def]
-    names = [f"x{ext}" for ext in sorted(_notes.MD_EXT | _notes.IMAGE_EXT | _notes.PDF_EXT | _notes.TEXT_EXT)]
-    names += sorted(_notes.TEXT_NAMES) + ["x.unknownext", "noext", "dir/UPPER.PNG"]
+    exts = (_file_kinds.MD_EXT | _file_kinds.IMAGE_EXT | _file_kinds.PDF_EXT | _file_kinds.VIDEO_EXT
+            | _file_kinds.AUDIO_EXT | _file_kinds.MODEL_EXT | _file_kinds.TEXT_EXT)
+    names = [f"x{ext}" for ext in sorted(exts)]
+    names += sorted(_file_kinds.TEXT_NAMES) + ["x.unknownext", "noext", "dir/UPPER.PNG", "a/b.Mp4"]
     got = _js(page, "return data.map(kindOf);", names)
-    assert dict(zip(names, got)) == {n: _notes.kind_of(n) for n in names}
+    assert dict(zip(names, got)) == {n: _file_kinds.kind_of(n) for n in names}
+    tables = _js(page, "return data.map(p => MLFilePreview.isTable(p));", names)
+    assert {n for n, t in zip(names, tables) if t} == {f"x{e}" for e in _file_kinds.TABLE_EXT}
+
+
+def test_csv_parse(page) -> None:  # type: ignore[no-untyped-def]
+    cases = {
+        "a,b\r\n1,2\r\n": [["a", "b"], ["1", "2"]],
+        '\ufeffname,note\n"x, y","say ""hi""\nthere"\n': [["name", "note"], ["x, y", 'say "hi"\nthere']],
+        "a,b\n1": [["a", "b"], ["1"]],
+        "a,,c\n": [["a", "", "c"]],
+    }
+    got = _js(page, "return data.map(t => MLFilePreview.parse(t, ','));", list(cases))
+    assert got == list(cases.values())
+    assert _js(page, "return MLFilePreview.parse(data, '\\t');", 'a\t"b\n1\t2\n') == [["a", '"b'], ["1", "2"]]
+
+
+def test_csv_table_sorts_numbers_as_numbers(page) -> None:  # type: ignore[no-untyped-def]
+    text = "run,loss\nb,10\na,9\nc,\nd,100\n"
+    got = _js(page, """
+      const root = MLFilePreview.table(data, "r.csv");
+      const col = () => [...root.querySelectorAll("tbody tr")].map(tr => tr.children[1].textContent);
+      const th = root.querySelectorAll("th")[2];
+      const out = [col(), root.querySelector(".fp-note").textContent];
+      th.click(); out.push(col(), th.dataset.sort);
+      th.click(); out.push(col());
+      th.click(); out.push(col());
+      return out;""", text)
+    assert got == [["b", "a", "c", "d"], "4 rows × 2 columns",
+                   ["a", "b", "d", "c"], "asc", ["d", "b", "a", "c"], ["b", "a", "c", "d"]]
 
 
 def _moved() -> dict[str, str]:

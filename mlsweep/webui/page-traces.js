@@ -44,6 +44,7 @@ const inspectorText = document.getElementById("inspector-text");
 const inspectorOverview = document.getElementById("inspector-overview");
 const inspectorCopy = document.getElementById("inspector-copy");
 const inspectorLink = document.getElementById("inspector-link");
+const inspectorEmbed = document.getElementById("inspector-embed");
 const inspectorClose = document.getElementById("inspector-close");
 
 // ── State ─────────────────────────────────────────────────────────────────────
@@ -68,6 +69,7 @@ let cmdSet = new Set();       // the same seqs, to test one
 let kindFilter = params.get("kind") || "";  // "" | user | assistant | thinking | tools | mlsweep
 let linksExpanded = false;    // the header lists every linked experiment, not the first few
 let selectedSeq = null;
+let rangeSeq = null;          // the other end of a range shift-clicked from selectedSeq
 let pollTimer = null;
 let openToken = 0;            // bumped by each openSession: a late answer for another trace is dropped
 let desiredSession = null;    // the trace the reader asked for, even while its load is in flight
@@ -456,10 +458,6 @@ function resultStatus(result) {
   return { ok, text: (ok ? "ok" : "error") + (result.duration_ms != null ? ` · ${fmtMs(result.duration_ms)}` : "") };
 }
 
-function fmtMs(ms) {
-  return ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : fmtElapsed(ms / 1000);
-}
-
 function matchesEventFilter(e, needle) {
   return `${e.text || ""} ${e.name || ""} ${e.kind || ""}`.toLowerCase().includes(needle);
 }
@@ -490,6 +488,7 @@ function makeRow(e) {
   tr.dataset.seq = e.seq;
   tr.dataset.turn = String(turn);
   if (e.seq === selectedSeq) tr.classList.add("selected");
+  if (inRange(e.seq)) tr.classList.add("in-range");
 
   const time = document.createElement("td");
   time.className = "time-col";
@@ -524,7 +523,15 @@ function makeRow(e) {
   content.append(line);
 
   tr.append(time, tag, content);
-  tr.addEventListener("click", () => selectEvent(e.seq, { open: true }));
+  tr.addEventListener("click", ev => {
+    // Shift+click picks a range, from the selected event to this one, to embed in a note.
+    if (ev.shiftKey && selectedSeq != null && selectedSeq !== e.seq) {
+      window.getSelection()?.removeAllRanges();
+      setRange(e.seq);
+      return;
+    }
+    selectEvent(e.seq, { open: true });
+  });
   return tr;
 }
 
@@ -648,16 +655,24 @@ function currentTurn(seq = readingSeq()) {
   return seq == null ? 1 : Math.max(1, turnOfSeq.get(seq) || 0);
 }
 
+// Below this width the bar puts its right half (jumps, filter) on a second
+// line.  The width alone decides, not how wide this trace's counts are, so
+// every trace gets the same bar at a given window size.
+const BAR_ONE_LINE = 1100;   // the filters and pagers need ~1090px side by side
+new ResizeObserver(() => {
+  ledgerBar.classList.toggle("stacked", ledgerBar.clientWidth > 0 && ledgerBar.clientWidth < BAR_ONE_LINE);
+}).observe(ledgerBar);
+
 function updateTurnNav() {
   const at = current ? readingSeq() : null;
   const total = turnStarts.length;
-  const show = Boolean(current) && total > 0;
-  turnNav.style.display = show ? "" : "none";
-  if (show) {
+  // Shown, if disabled, even with nothing to jump to, so the bar keeps its shape.
+  turnNav.style.display = current ? "" : "none";
+  if (current) {
     const turn = Math.min(total, Math.max(1, currentTurn(at)));
-    turnPos.textContent = `${turn} / ${total}`;
-    turnPrev.disabled = turn <= 1;
-    turnNext.disabled = turn >= total;
+    turnPos.textContent = total ? `${turn} / ${total}` : "0 / 0";
+    turnPrev.disabled = !total || turn <= 1;
+    turnNext.disabled = !total || turn >= total;
   }
   updateCmdNav(at);
 }
@@ -665,12 +680,16 @@ function updateTurnNav() {
 // The mlsweep stepper: which command the reader is at or past, of how many.
 function updateCmdNav(at) {
   const total = cmdSeqs.length;
-  const show = Boolean(current) && total > 0;
-  cmdNav.style.display = show ? "" : "none";
-  if (!show) return;
+  cmdNav.style.display = current ? "" : "none";
+  if (!current) return;
+  if (!total) {
+    cmdPos.textContent = "0 / 0";
+    cmdPrev.disabled = cmdNext.disabled = true;
+    return;
+  }
   const passed = at == null ? 0 : cmdSeqs.filter(seq => seq <= at).length;
   const on = at != null && cmdSet.has(at);
-  cmdPos.textContent = `${on ? passed : passed ? `${passed}+` : "–"} / ${total}`;
+  cmdPos.textContent = `${on ? passed : passed ? `${passed}+` : "0"} / ${total}`;
   cmdPrev.disabled = at == null || !cmdSeqs.some(seq => seq < at);
   cmdNext.disabled = at != null && !cmdSeqs.some(seq => seq > at);
 }
@@ -707,6 +726,7 @@ function gotoPrompt(delta) {
 // ── Selection and inspector ──────────────────────────────────────────────────
 
 function selectEvent(seq, { open = false } = {}) {
+  if (rangeSeq != null) setRange(null);
   rowsBySeq.get(selectedSeq)?.classList.remove("selected");
   selectedSeq = seq;
   rowsBySeq.get(seq)?.classList.add("selected");
@@ -784,10 +804,47 @@ function inspect(e) {
   }));
 }
 
+// ── Ranges, for a note's mlsweep-trace block ─────────────────────────────────
+
+function rangeBounds() {
+  if (selectedSeq == null) return null;
+  const end = rangeSeq ?? selectedSeq;
+  return [Math.min(selectedSeq, end), Math.max(selectedSeq, end)];
+}
+
+function inRange(seq) {
+  if (rangeSeq == null) return false;
+  const [a, b] = rangeBounds();
+  return seq >= a && seq <= b;
+}
+
+function setRange(seq) {
+  rangeSeq = seq;
+  for (const [s, tr] of rowsBySeq) tr.classList.toggle("in-range", inRange(s));
+  const bounds = rangeBounds();
+  const span = bounds && bounds[0] !== bounds[1] ? `E${bounds[0]}–E${bounds[1]}` : null;
+  inspectorEmbed.title = span
+    ? `Copy a block that shows ${span} in a note`
+    : "Copy a block that shows this event in a note; shift+click another row for a range";
+  inspectorEmbed.textContent = span ? `Copy as embed (${span})` : "Copy as embed";
+}
+
+// A mlsweep-trace block for events *a* to *b*, with the kind the ledger shows.
+function embedBlock(a, b = a) {
+  return "```mlsweep-trace\n" + `trace: ${current.session_id}\n`
+    + `events: E${a}${b !== a ? `-E${b}` : ""}\n` + (kindFilter ? `kind: ${kindFilter}\n` : "") + "```\n";
+}
+
+function copyEmbed() {
+  const bounds = rangeBounds();
+  if (current && bounds) copyText(embedBlock(...bounds), "Copied trace block");
+}
+
 function closeInspector() {
   inspector.classList.remove("open");
   rowsBySeq.get(selectedSeq)?.classList.remove("selected");
   selectedSeq = null;
+  setRange(null);
   syncURL();
   updateTurnNav();
 }
@@ -799,6 +856,7 @@ function renderLinks(s) {
   const all = s.experiments || [];
   const shown = linksExpanded ? all : all.slice(0, LINKS_SHOWN);
   traceLinks.classList.toggle("expanded", linksExpanded && all.length > LINKS_SHOWN);
+  traceLinks.parentElement.classList.toggle("expanded", linksExpanded && all.length > LINKS_SHOWN);
   for (const eid of shown) {
     const wrap = document.createElement("span");
     wrap.className = "chip-wrap";
@@ -862,6 +920,7 @@ function renderHeader(s, { notes = true } = {}) {
     sep.textContent = "·";
     return [sep, span];
   }));
+  traceMeta.title = parts.map(([text]) => text).join(" · ");   // the row cuts it short when narrow
   renderLinks(s);
   traceLinks.style.display = (s.experiments || []).length ? "" : "none";
   dlBtn.style.display = "";
@@ -955,12 +1014,16 @@ ledger.addEventListener("contextmenu", ev => {
   if (!tr || !current || mlNativeMenuWanted(ev, tr)) return;
   const e = eventsBySeq.get(Number(tr.dataset.seq));
   if (!e) return;
-  selectEvent(e.seq);
+  // Inside a picked range, the menu offers the range; elsewhere, this event.
+  const range = rangeSeq != null && inRange(e.seq) ? rangeBounds() : null;
+  if (!range) selectEvent(e.seq);
   mlContextMenu(ev, [
     { label: "Inspect", hint: "Enter", run: () => selectEvent(e.seq, { open: true }) },
     { label: "Copy text", run: () => copyText(e.text || "", "Copied event") },
     { label: "Copy note link", hint: `#E${e.seq}`, run: () => copyText(eventNoteLink(e), "Copied note link") },
     { label: "Copy note reference", run: () => copyText(traceRef("", e.seq), "Copied trace reference") },
+    { label: "Copy as embed", hint: range ? `E${range[0]}–E${range[1]}` : `E${e.seq}`,
+      run: () => copyText(range ? embedBlock(...range) : embedBlock(e.seq), "Copied trace block") },
   ]);
 });
 
@@ -1185,6 +1248,7 @@ inspectorLink.addEventListener("click", () => {
   const e = eventsBySeq.get(selectedSeq);
   if (current && e) copyText(eventNoteLink(e), "Copied note link");
 });
+inspectorEmbed.addEventListener("click", copyEmbed);
 inspectorClose.addEventListener("click", closeInspector);
 
 let scrollQueued = false;

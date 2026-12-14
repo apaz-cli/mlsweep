@@ -156,8 +156,11 @@ class WorkerRecord:
     port: int = 7890
     ssh_key: str | None = None
     venv: str | None = None
-    devices: str | None = None  # JSON list of ints
+    devices: str | None = None  # JSON list of ints: the configured --devices narrowing, if any
     unhealthy_devices: str | None = None  # JSON list of ints excluded by the CUDA probe
+    reported_devices: str | None = None  # JSON list of ints: the GPUs its last hello offered
+    removed_devices: str | None = None  # JSON list of ints taken out of its pool by hand
+    legacy_pool: str | None = None  # JSON list: its pool before the pool kept removals apart (see init_db)
     last_error: str | None = None  # human-readable reason for the last failure
     tunnel: bool = False  # reached through an SSH local forward, not by dialing its port
 
@@ -200,6 +203,11 @@ class JobRecord:
     attempt: int = 0  # number of times the job has been dispatched
     reason: str | None = None  # why the manager ended or flagged the run (timeout, pruned, missing metric)
     move_to: str | None = None  # experiment to move the run to once it finishes (``mlsweep move``)
+    # The latest attempt's pushed outputs: None (nothing pushed yet, or the run
+    # never finished), "pending" (finished; its worker is still pushing),
+    # "synced", "partial" (some files stayed on the worker) or "failed".
+    outputs_status: str | None = None
+    outputs_reason: str | None = None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -268,6 +276,8 @@ def _row_to_job(row: sqlite3.Row) -> JobRecord:
         attempt=row["attempt"],
         reason=row["reason"],
         move_to=row["move_to"],
+        outputs_status=row["outputs_status"],
+        outputs_reason=row["outputs_reason"],
     )
 
 
@@ -306,6 +316,9 @@ def _row_to_worker(row: sqlite3.Row) -> WorkerRecord:
         venv=row["venv"],
         devices=row["devices"],
         unhealthy_devices=row["unhealthy_devices"],
+        reported_devices=row["reported_devices"],
+        removed_devices=row["removed_devices"],
+        legacy_pool=row["legacy_pool"] if "legacy_pool" in row.keys() else None,
         last_error=row["last_error"],
         tunnel=bool(row["tunnel"]),
     )
@@ -425,6 +438,8 @@ _JOBS_TABLE = """
         attempt            INTEGER NOT NULL DEFAULT 0,
         reason             TEXT,
         move_to            TEXT,
+        outputs_status     TEXT,
+        outputs_reason     TEXT,
         UNIQUE (experiment_id, run_id)
     )
 """
@@ -440,6 +455,24 @@ _METRICS_TABLE = """
         data     NOT NULL,
         PRIMARY KEY (job_key, attempt, step)
     ) WITHOUT ROWID
+"""
+
+# The outputs a worker pushed for each attempt (and node) of a job: the manifest
+# last committed (mlsweep._outputs), whether it was the run's final push, and its
+# size.  Kept per attempt, so an attempt's outputs can be found (and restored)
+# after a later attempt replaced them in the output dir.  Its chunk hashes keep
+# their objects in the store (see object GC).
+_RUN_OUTPUTS_TABLE = """
+    CREATE TABLE IF NOT EXISTS run_outputs (
+        job_key  INTEGER NOT NULL,
+        attempt  INTEGER NOT NULL,
+        node     INTEGER NOT NULL DEFAULT 0,
+        manifest TEXT NOT NULL,
+        final    INTEGER NOT NULL DEFAULT 0,
+        bytes    INTEGER NOT NULL DEFAULT 0,
+        updated  REAL NOT NULL,
+        PRIMARY KEY (job_key, attempt, node)
+    )
 """
 
 # A log row is a span of the run's training.log; seq is the byte offset just
@@ -571,8 +604,9 @@ async def pack_metrics(
 
 async def _add_missing_columns(
     db: aiosqlite.Connection, table: str, columns: dict[str, str],
-) -> None:
-    """Add any of *columns* that *table* is missing (idempotent migration).
+) -> set[str]:
+    """Add any of *columns* that *table* is missing (idempotent migration);
+    returns the names it added.
 
     SQLite has no ``ADD COLUMN IF NOT EXISTS``, so the current column names are
     read from ``PRAGMA table_info`` first.  The table/column names come from
@@ -580,9 +614,10 @@ async def _add_missing_columns(
     """
     async with db.execute(f"PRAGMA table_info({table})") as cursor:
         existing = {row["name"] for row in await cursor.fetchall()}
-    for name, decl in columns.items():
-        if name not in existing:
-            await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    added = {name for name in columns if name not in existing}
+    for name in added:
+        await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {columns[name]}")
+    return added
 
 
 async def _drop_columns(db: aiosqlite.Connection, table: str, columns: Sequence[str]) -> None:
@@ -725,10 +760,23 @@ async def init_db(db: aiosqlite.Connection) -> None:
     """)
     # Idempotent migration for databases created before the device-health probe
     # and SSH-tunnelled workers.
-    await _add_missing_columns(db, "workers", {
+    added = await _add_missing_columns(db, "workers", {
+        "reported_devices": "TEXT",
+        "removed_devices": "TEXT",
         "unhealthy_devices": "TEXT",
         "tunnel": "INTEGER NOT NULL DEFAULT 0",
+        "legacy_pool": "TEXT",
     })
+    if "reported_devices" in added:
+        # Before reported_devices, devices held each worker's pool, which a
+        # relaunch passed as --devices: a configured narrowing and GPUs taken
+        # out by hand alike.  It is no longer a limit, so a GPU taken out can
+        # always come back.  But the worker would then offer every GPU, also
+        # ones its narrowing kept it off (other people's, on a shared box).  So
+        # the old pool is kept as legacy_pool, and at the worker's next hello
+        # every GPU outside it is taken out of the pool (see
+        # _manager_workers._handle_worker_hello), from where it can be added back.
+        await db.execute("UPDATE workers SET reported_devices = devices, legacy_pool = devices, devices = NULL")
 
     # ── artifacts ───────────────────────────────────────────────────
     await db.execute("""
@@ -767,7 +815,9 @@ async def init_db(db: aiosqlite.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_code_submissions_experiment ON code_submissions(experiment_id)")
 
     await db.execute(_JOBS_TABLE)
-    await _add_missing_columns(db, "jobs", {"reason": "TEXT", "move_to": "TEXT"})
+    await _add_missing_columns(db, "jobs", {"reason": "TEXT", "move_to": "TEXT",
+                                            "outputs_status": "TEXT", "outputs_reason": "TEXT"})
+    await db.execute(_RUN_OUTPUTS_TABLE)
     await db.execute(_METRICS_TABLE)
     await db.commit()
     # The rebuild leaves the old table's pages free; VACUUM returns them.
@@ -1538,16 +1588,20 @@ async def upsert_worker(
     status: WorkerStatus = "connected",
     last_error: str | None = None,
     tunnel: bool = False,
+    reported_devices: str | None = None,
 ) -> WorkerRecord:
-    """Insert or update a worker row; set last_seen = now."""
+    """Insert or update a worker row; set last_seen = now.
+
+    *reported_devices* None keeps the GPUs last reported; only a hello sets them.
+    """
     now = _now_epoch()
     row = await _exec_one(
         db,
         """
         INSERT INTO workers (worker_id, host, remote_dir, status, last_seen,
                              scratch_dir, port, ssh_key, venv, devices,
-                             unhealthy_devices, last_error, tunnel)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                             unhealthy_devices, last_error, tunnel, reported_devices)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT (worker_id) DO UPDATE SET
             host = EXCLUDED.host,
             remote_dir = EXCLUDED.remote_dir,
@@ -1560,26 +1614,35 @@ async def upsert_worker(
             devices = EXCLUDED.devices,
             unhealthy_devices = EXCLUDED.unhealthy_devices,
             last_error = EXCLUDED.last_error,
-            tunnel = EXCLUDED.tunnel
+            tunnel = EXCLUDED.tunnel,
+            reported_devices = COALESCE(EXCLUDED.reported_devices, workers.reported_devices)
         RETURNING *;
         """,
         (worker_id, host, remote_dir, status, now,
-         scratch_dir, port, ssh_key, venv, devices, unhealthy_devices, last_error, int(tunnel)),
+         scratch_dir, port, ssh_key, venv, devices, unhealthy_devices, last_error, int(tunnel),
+         reported_devices),
     )
     await db.commit()
     assert row is not None
     return _row_to_worker(row)
 
 
-async def update_worker_devices(
+async def settle_legacy_pool(db: aiosqlite.Connection, worker_id: str, removed: str) -> None:
+    """The worker's old pool has become its removed GPUs (a JSON list); forget the old pool."""
+    await db.execute("UPDATE workers SET removed_devices = ?, legacy_pool = NULL WHERE worker_id = ?",
+                     (removed, worker_id))
+    await db.commit()
+
+
+async def update_worker_removed_devices(
     db: aiosqlite.Connection,
     worker_id: str,
-    devices: str,
+    removed: str,
 ) -> None:
-    """Persist an updated GPU device list for a worker."""
+    """Persist the GPUs taken out of a worker's pool by hand (a JSON list)."""
     await db.execute(
-        "UPDATE workers SET devices = ? WHERE worker_id = ?",
-        (devices, worker_id),
+        "UPDATE workers SET removed_devices = ? WHERE worker_id = ?",
+        (removed, worker_id),
     )
     await db.commit()
 
@@ -1917,6 +1980,8 @@ class SchedulableJob(NamedTuple):
     nodes_per_run: int
     priority: int = 0
     controls: str | None = None  # its experiment's controls JSON, for WORKERS, GPU_TYPE and EXCLUSIVE
+    submit_time: float = 0.0     # with priority and job_key, where it is in scheduling order
+    job_key: int = 0
 
 
 async def list_schedulable_jobs(
@@ -1924,32 +1989,66 @@ async def list_schedulable_jobs(
     *,
     cpu_only: bool = False,
 ) -> list[SchedulableJob]:
-    """Return pending jobs eligible for dispatch, in scheduling order.
+    """Every schedulable job, in scheduling order (see ``schedulable_page``, which
+    the scheduler reads a page at a time)."""
+    return await schedulable_page(db, cpu_only=cpu_only, limit=-1)
+
+
+async def schedulable_page(
+    db: aiosqlite.Connection,
+    *,
+    after: tuple[int, float, int] | None = None,
+    exclude: Sequence[str] = (),
+    cpu_only: bool = False,
+    limit: int = 256,
+) -> list[SchedulableJob]:
+    """The next *limit* (-1: all) schedulable jobs in scheduling order, after the job
+    whose ``(priority, submit_time, job_key)`` is *after*.
 
     A job is schedulable iff its status is ``pending`` and its experiment is
-    not paused or aborted (see ``NON_SCHEDULABLE_EXPERIMENT_STATUSES``).  This
-    is the scheduler's sole input — the in-memory pending mirror is gone, so a
-    paused/aborted experiment simply stops producing schedulable jobs.
-
-    With *cpu_only*, only jobs that need no GPU (the scheduler asks for just
-    these when every GPU is full).
-
-    Ordered by priority DESC, submit_time ASC to match ``idx_jobs_dispatch``.
+    not paused or aborted (see ``NON_SCHEDULABLE_EXPERIMENT_STATUSES``), so a
+    paused or aborted experiment simply stops producing schedulable work.
+    *exclude* leaves out the jobs of those experiments (ones at their
+    concurrency cap) and *cpu_only* the jobs that need a GPU.  The order
+    matches ``idx_jobs_dispatch``.  The scheduler reads a page at a time, so a
+    long queue costs it only as much of the queue as it gets through.
     """
-    placeholders = _marks(NON_SCHEDULABLE_EXPERIMENT_STATUSES)
+    marks = _marks(NON_SCHEDULABLE_EXPERIMENT_STATUSES)
+    where = ["j.status = 'pending'", f"e.status NOT IN ({marks})"]
+    params: list[Any] = list(NON_SCHEDULABLE_EXPERIMENT_STATUSES)
+    if exclude:
+        where.append(f"j.experiment_id NOT IN ({_marks(exclude)})")
+        params += list(exclude)
+    if cpu_only:
+        where.append("j.gpus_per_run = 0")
+    if after is not None:
+        prio, submitted, key = after
+        where.append("(j.priority < ? OR (j.priority = ? AND (j.submit_time > ? "
+                     "OR (j.submit_time = ? AND j.job_key > ?))))")
+        params += [prio, prio, submitted, submitted, key]
     cursor = await db.execute(
         f"""
-        SELECT j.experiment_id, j.run_id, j.gpus_per_run, j.nodes_per_run, j.priority, e.controls
+        SELECT j.experiment_id, j.run_id, j.gpus_per_run, j.nodes_per_run, j.priority, e.controls,
+               j.submit_time, j.job_key
         FROM jobs j
         JOIN experiments e ON j.experiment_id = e.experiment_id
-        WHERE j.status = 'pending'
-          AND e.status NOT IN ({placeholders})
-          {"AND j.gpus_per_run = 0" if cpu_only else ""}
-        ORDER BY j.priority DESC, j.submit_time ASC
+        WHERE {" AND ".join(where)}
+        ORDER BY j.priority DESC, j.submit_time ASC, j.job_key ASC
+        LIMIT ?
         """,
-        NON_SCHEDULABLE_EXPERIMENT_STATUSES,
+        [*params, limit],
     )
     return [SchedulableJob(*r) for r in await cursor.fetchall()]
+
+
+async def experiment_controls(db: aiosqlite.Connection, experiment_ids: Sequence[str]) -> dict[str, str | None]:
+    """``{experiment_id: controls JSON}`` for *experiment_ids* (a short list)."""
+    if not experiment_ids:
+        return {}
+    cursor = await db.execute(
+        f"SELECT experiment_id, controls FROM experiments WHERE experiment_id IN ({_marks(experiment_ids)})",
+        list(experiment_ids))
+    return {r[0]: r[1] for r in await cursor.fetchall()}
 
 
 async def experiment_concurrency_caps(
@@ -2250,7 +2349,9 @@ async def dispatch_job(
             dispatch_time = ?,
             worker_id = ?,
             dispatched_gpu_ids = ?,
-            attempt = attempt + 1
+            attempt = attempt + 1,
+            outputs_status = NULL,
+            outputs_reason = NULL
         WHERE run_id = ? AND experiment_id = ? AND status = 'pending'
         RETURNING *;
         """,
@@ -2301,7 +2402,9 @@ async def finish_job(
         db,
         f"""
         UPDATE jobs
-        SET status = ?, finish_time = ?, exit_code = ?, elapsed = ?, reason = COALESCE(?, reason)
+        SET status = ?, finish_time = ?, exit_code = ?, elapsed = ?, reason = COALESCE(?, reason),
+            -- The worker pushes after its result, but the push can land first.
+            outputs_status = COALESCE(outputs_status, 'pending')
         WHERE run_id = ? AND experiment_id = ? AND {_ACTIVE_IN}
         RETURNING *;
         """,
@@ -2891,6 +2994,7 @@ async def delete_experiment(
     keys = "SELECT job_key FROM jobs WHERE experiment_id = ?"
     await db.execute(f"DELETE FROM metrics WHERE job_key IN ({keys})", (experiment_id,))
     await db.execute(f"DELETE FROM logs WHERE job_key IN ({keys})", (experiment_id,))
+    await db.execute(f"DELETE FROM run_outputs WHERE job_key IN ({keys})", (experiment_id,))
     await db.execute("DELETE FROM jobs WHERE experiment_id = ?", (experiment_id,))
     await db.execute("DELETE FROM job_nodes WHERE experiment_id = ?", (experiment_id,))
     await db.execute("DELETE FROM code_submissions WHERE experiment_id = ?", (experiment_id,))
@@ -2993,6 +3097,7 @@ async def purge_jobs(
             f"AND {_FINISHED_IN}")
     await db.execute(f"DELETE FROM metrics WHERE job_key IN ({keys})", params)
     await db.execute(f"DELETE FROM logs WHERE job_key IN ({keys})", params)
+    await db.execute(f"DELETE FROM run_outputs WHERE job_key IN ({keys})", params)
     await db.execute(
         f"DELETE FROM job_nodes WHERE experiment_id = ? AND {in_ids} "
         f"AND run_id IN (SELECT run_id FROM jobs WHERE experiment_id = ? AND {in_ids} "
@@ -3090,21 +3195,61 @@ async def insert_metric(
     A second ``log()`` at the same step is merged (not dropped): keys already
     stored are preserved, and keys in *data* are added or overwrite them.
     """
-    await db.execute(
-        """
-        INSERT INTO metrics (job_key, attempt, step, data)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT (job_key, attempt, step) DO UPDATE SET
-            -- A BLOB is the attempt's packed metrics (see pack_metrics): a late
-            -- row for an attempt already packed is dropped, never written over it.
-            data = CASE WHEN typeof(data) = 'text'
-                        THEN json_patch(data, excluded.data)
-                        ELSE data
-                   END
-        """,
-        (job_key, attempt, step, json.dumps(data, separators=(",", ":"))),
-    )
+    await db.execute(_METRIC_UPSERT, _metric_row(job_key, attempt, step, data))
     await db.commit()
+
+
+_METRIC_UPSERT = """
+    INSERT INTO metrics (job_key, attempt, step, data)
+    VALUES (?, ?, ?, ?)
+    ON CONFLICT (job_key, attempt, step) DO UPDATE SET
+        -- A BLOB is the attempt's packed metrics (see pack_metrics): a late
+        -- row for an attempt already packed is dropped, never written over it.
+        data = CASE WHEN typeof(data) = 'text'
+                    THEN json_patch(data, excluded.data)
+                    ELSE data
+               END
+"""
+_LOG_INSERT = "INSERT OR IGNORE INTO logs (job_key, attempt, seq, data) VALUES (?, ?, ?, ?)"
+
+
+def _metric_row(job_key: int, attempt: int, step: int, data: dict[str, Any]) -> tuple[Any, ...]:
+    return (job_key, attempt, step, json.dumps(data, separators=(",", ":")))
+
+
+async def write_stream_rows(db: aiosqlite.Connection, rows: list[tuple[str, tuple[Any, ...]]]) -> None:
+    """Write queued metric and log rows (``("metric" | "log", params)``) in order, in one commit.
+
+    The manager counts these rows as stored once queued, so losing them would
+    leave gaps nothing asks to replay.  If the batch fails, each row is written
+    on its own, and only a row that fails by itself is lost (and printed).
+    """
+    sql = {"metric": _METRIC_UPSERT, "log": _LOG_INSERT}
+    try:
+        # One statement per table: the order between the two tables does not
+        # matter, and within each it is kept.
+        for kind, statement in sql.items():
+            params = [p for k, p in rows if k == kind]
+            if params:
+                await db.executemany(statement, params)
+        await db.commit()
+        return
+    except sqlite3.Error as exc:
+        await db.rollback()
+        print(f"WARN: writing {len(rows)} log/metric rows at once failed ({exc!r}); writing them one by one",
+              file=sys.stderr)
+    lost = 0
+    for kind, row in rows:
+        try:
+            await db.execute(sql[kind], row)
+            await db.commit()
+        except sqlite3.Error as exc:
+            await db.rollback()
+            lost += 1
+            if lost == 1:
+                print(f"ERROR: a {kind} row could not be written: {exc!r}", file=sys.stderr)
+    if lost:
+        print(f"ERROR: {lost} of {len(rows)} log/metric rows were lost", file=sys.stderr)
 
 
 async def metric_rows_by_experiment(
@@ -3213,10 +3358,7 @@ async def insert_log(
     data: str,
 ) -> None:
     """Persist one log chunk.  A duplicate (job_key, attempt, seq) is ignored."""
-    await db.execute(
-        "INSERT OR IGNORE INTO logs (job_key, attempt, seq, data) VALUES (?, ?, ?, ?)",
-        (job_key, attempt, seq, _pack_log(data)),
-    )
+    await db.execute(_LOG_INSERT, (job_key, attempt, seq, _pack_log(data)))
     await db.commit()
 
 
@@ -3420,6 +3562,84 @@ async def log_compactor(db: aiosqlite.Connection, writer: DbWriter) -> None:
 # ===============================================================================
 
 
+# ── Run outputs ───────────────────────────────────────────────────────────────
+
+
+async def get_run_outputs(
+    db: aiosqlite.Connection, job_key: int, attempt: int, node: int = 0,
+) -> tuple[str, bool] | None:
+    """(manifest JSON, final) last committed for this attempt and node, or None."""
+    row = await _exec_one(db, "SELECT manifest, final FROM run_outputs WHERE job_key = ? AND attempt = ? AND node = ?",
+                          (job_key, attempt, node))
+    return (row[0], bool(row[1])) if row else None
+
+
+async def latest_earlier_run_outputs(
+    db: aiosqlite.Connection, job_key: int, attempt: int, node: int = 0,
+) -> str | None:
+    """The manifest of the latest attempt before *attempt* (same node), or None."""
+    row = await _exec_one(db, "SELECT manifest FROM run_outputs WHERE job_key = ? AND node = ? AND attempt < ? "
+                              "ORDER BY attempt DESC LIMIT 1", (job_key, node, attempt))
+    return row[0] if row else None
+
+
+async def put_run_outputs(
+    db: aiosqlite.Connection, job_key: int, attempt: int, node: int, manifest: str, *,
+    final: bool, size: int, run_id: str, experiment_id: str, nodes: int,
+    status_if_final: str, reason: str | None,
+) -> str | None:
+    """Store a committed manifest; once every node's final push is in, set the job's
+    outputs status (if *attempt* is still its latest).  Returns the status set, if any."""
+    await db.execute(
+        """
+        INSERT INTO run_outputs (job_key, attempt, node, manifest, final, bytes, updated)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (job_key, attempt, node) DO UPDATE SET
+            manifest = excluded.manifest, final = MAX(final, excluded.final),
+            bytes = excluded.bytes, updated = excluded.updated
+        """,
+        (job_key, attempt, node, manifest, int(final), size, _now_epoch()),
+    )
+    status = None
+    if final:
+        row = await _exec_one(db, "SELECT COUNT(*) FROM run_outputs WHERE job_key = ? AND attempt = ? AND final = 1",
+                              (job_key, attempt))
+        if row and row[0] >= max(1, nodes):
+            await db.execute(
+                "UPDATE jobs SET outputs_status = ?, outputs_reason = ? "
+                "WHERE run_id = ? AND experiment_id = ? AND attempt = ?",
+                (status_if_final, reason, run_id, experiment_id, attempt))
+            status = status_if_final
+    await db.commit()
+    return status
+
+
+async def set_outputs_status(
+    db: aiosqlite.Connection, run_id: str, experiment_id: str, attempt: int, status: str, reason: str | None,
+) -> bool:
+    """Set the outputs status of *attempt* (if it is still the job's latest) unless already synced."""
+    cur = await db.execute(
+        "UPDATE jobs SET outputs_status = ?, outputs_reason = ? WHERE run_id = ? AND experiment_id = ? "
+        "AND attempt = ? AND COALESCE(outputs_status, '') != 'synced'",
+        (status, reason, run_id, experiment_id, attempt))
+    await db.commit()
+    return cur.rowcount > 0
+
+
+async def fail_pending_outputs_of_worker(db: aiosqlite.Connection, worker_id: str, reason: str) -> int:
+    """Finished jobs of *worker_id* whose outputs never arrived: mark them failed."""
+    cur = await db.execute(
+        f"UPDATE jobs SET outputs_status = 'failed', outputs_reason = ? "
+        f"WHERE worker_id = ? AND outputs_status = 'pending' AND {_FINISHED_IN}",
+        (reason, worker_id))
+    await db.commit()
+    return cur.rowcount
+
+
+async def _nothing() -> None:
+    return None
+
+
 class DbWriter:
     """Serial write actor for the SQLite database.
 
@@ -3432,7 +3652,7 @@ class DbWriter:
 
         writer = DbWriter(write_db)
         asyncio.create_task(writer.run())   # start the actor loop
-        await writer.insert_metric(...)     # submit a write from any coroutine
+        await writer.finish_job(...)        # submit a write from any coroutine
     """
 
     def __init__(self, db: aiosqlite.Connection) -> None:
@@ -3444,6 +3664,7 @@ class DbWriter:
             tuple[int, int, Callable[[], Coroutine[Any, Any, Any]], asyncio.Future[Any]]
         ] = asyncio.PriorityQueue()
         self._seq = itertools.count()
+        self._stream: list[tuple[str, tuple[Any, ...]]] | None = None  # see _stream_row
 
     async def run(self) -> None:
         """Actor loop — run as a long-lived asyncio task."""
@@ -3478,24 +3699,53 @@ class DbWriter:
 
         For shutdown: cancelling the actor drops whatever is still queued.
         """
-        async def nothing() -> None:
-            return None
-
         fut: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        await self._q.put((2, next(self._seq), nothing, fut))  # after every other priority
+        await self._q.put((2, next(self._seq), _nothing, fut))  # after every other priority
         try:
             await asyncio.wait_for(asyncio.shield(fut), timeout)
         except asyncio.TimeoutError:
             return False
         return True
 
+    def _submit(
+        self, fn: Callable[[], Coroutine[Any, Any, _T]], *, background: bool = False,
+    ) -> "asyncio.Future[_T]":
+        fut: asyncio.Future[_T] = asyncio.get_running_loop().create_future()
+        self._q.put_nowait((int(background), next(self._seq), fn, fut))
+        return fut
+
     async def _enqueue(
         self, fn: Callable[[], Coroutine[Any, Any, _T]], *, background: bool = False,
     ) -> _T:
-        loop = asyncio.get_running_loop()
-        fut: asyncio.Future[_T] = loop.create_future()
-        await self._q.put((int(background), next(self._seq), fn, fut))
-        return await fut
+        return await self._submit(fn, background=background)
+
+    def _later(self, what: str, fn: Callable[[], Coroutine[Any, Any, Any]]) -> None:
+        """Queue a write without waiting for it; a failure is printed.
+
+        For the stream of a run's log, metrics and start, which arrive far faster
+        than one commit each could keep up with if every message waited for its
+        own.  Writes run in the order queued, so a later write that is waited for
+        (a result's) still sees these done.
+        """
+        def report(fut: "asyncio.Future[Any]") -> None:
+            if not fut.cancelled() and fut.exception() is not None:
+                print(f"ERROR: writing {what} failed: {fut.exception()!r}", file=sys.stderr)
+        self._submit(fn).add_done_callback(report)
+
+    # Writes queued but not done, and log and metric rows waiting for theirs,
+    # past which a worker's messages wait (see pace).
+    PACE_LIMIT = 5000
+    PACE_ROWS = 100_000
+
+    async def pace(self) -> None:
+        """Wait for the queued writes when too many are waiting.
+
+        The connection that called this reads no more until then, so a worker
+        sending faster than the database writes slows down instead of the
+        queue growing without bound.
+        """
+        if self._q.qsize() > self.PACE_LIMIT or len(self._stream or ()) > self.PACE_ROWS:
+            await self._enqueue(_nothing)
 
     # ── Experiments ───────────────────────────────────────────────────────────
 
@@ -3615,13 +3865,14 @@ class DbWriter:
         status: WorkerStatus = "connected",
         last_error: str | None = None,
         tunnel: bool = False,
+        reported_devices: str | None = None,
     ) -> WorkerRecord:
         db = self._db
         return await self._enqueue(lambda: upsert_worker(
             db, worker_id=worker_id, host=host, remote_dir=remote_dir,
             scratch_dir=scratch_dir, port=port, ssh_key=ssh_key,
             venv=venv, devices=devices, unhealthy_devices=unhealthy_devices,
-            status=status, last_error=last_error, tunnel=tunnel,
+            status=status, last_error=last_error, tunnel=tunnel, reported_devices=reported_devices,
         ))
 
     async def add_run_events(self, events: Sequence[RunEvent]) -> None:
@@ -3644,9 +3895,13 @@ class DbWriter:
         db = self._db
         await self._enqueue(lambda: touch_worker(db, worker_id))
 
-    async def update_worker_devices(self, worker_id: str, devices: str) -> None:
+    async def update_worker_removed_devices(self, worker_id: str, removed: str) -> None:
         db = self._db
-        await self._enqueue(lambda: update_worker_devices(db, worker_id, devices))
+        await self._enqueue(lambda: update_worker_removed_devices(db, worker_id, removed))
+
+    async def settle_legacy_pool(self, worker_id: str, removed: str) -> None:
+        db = self._db
+        await self._enqueue(lambda: settle_legacy_pool(db, worker_id, removed))
 
     async def update_worker_health(self, worker_id: str, unhealthy_devices: str) -> None:
         db = self._db
@@ -3742,6 +3997,10 @@ class DbWriter:
         db = self._db
         return await self._enqueue(lambda: mark_job_running(db, run_id, experiment_id))
 
+    def mark_job_running_later(self, run_id: str, experiment_id: str) -> None:
+        db = self._db
+        self._later(f"the start of {experiment_id}/{run_id}", lambda: mark_job_running(db, run_id, experiment_id))
+
     async def finish_job(
         self,
         run_id: str,
@@ -3766,6 +4025,25 @@ class DbWriter:
             await db.commit()
             return job
         return await self._enqueue(write)
+
+    async def put_run_outputs(
+        self, job_key: int, attempt: int, node: int, manifest: str, *, final: bool, size: int,
+        run_id: str, experiment_id: str, nodes: int, status_if_final: str, reason: str | None,
+    ) -> str | None:
+        db = self._db
+        return await self._enqueue(lambda: put_run_outputs(
+            db, job_key, attempt, node, manifest, final=final, size=size, run_id=run_id,
+            experiment_id=experiment_id, nodes=nodes, status_if_final=status_if_final, reason=reason))
+
+    async def set_outputs_status(
+        self, run_id: str, experiment_id: str, attempt: int, status: str, reason: str | None,
+    ) -> bool:
+        db = self._db
+        return await self._enqueue(lambda: set_outputs_status(db, run_id, experiment_id, attempt, status, reason))
+
+    async def fail_pending_outputs_of_worker(self, worker_id: str, reason: str) -> int:
+        db = self._db
+        return await self._enqueue(lambda: fail_pending_outputs_of_worker(db, worker_id, reason))
 
     async def apply_result_rules(
         self, experiment_id: str, run_id: str, success: bool,
@@ -3830,14 +4108,6 @@ class DbWriter:
         await self._enqueue(lambda: mark_job_node_result(
             db, run_id, experiment_id, worker_id, success, elapsed))
 
-    async def delete_job_nodes(
-        self, run_id: str, experiment_id: str
-    ) -> None:
-        db = self._db
-        await self._enqueue(lambda: delete_job_nodes(db, run_id, experiment_id))
-
-    # ── Artifacts ─────────────────────────────────────────────────────────────
-
     async def register_artifact(
         self,
         *,
@@ -3855,11 +4125,21 @@ class DbWriter:
 
     # ── Metrics and logs ──────────────────────────────────────────────────────
 
-    async def insert_metric(
-        self, job_key: int, attempt: int, step: int, data: dict[str, Any],
-    ) -> None:
-        db = self._db
-        await self._enqueue(lambda: insert_metric(db, job_key, attempt, step, data))
+    def insert_metric_later(self, job_key: int, attempt: int, step: int, data: dict[str, Any]) -> None:
+        self._stream_row("metric", _metric_row(job_key, attempt, step, data))
+
+    def _stream_row(self, kind: str, params: tuple[Any, ...]) -> None:
+        """Queue a metric or log row.  Rows queued while the writer is busy go out
+        together, in one transaction, at the place in the queue of the first of
+        them: a commit per row could not keep up with runs that log many steps."""
+        if self._stream is None:
+            self._stream = []
+            self._later("a run's log and metrics", self._write_stream)
+        self._stream.append((kind, params))
+
+    async def _write_stream(self) -> None:
+        rows, self._stream = self._stream or [], None
+        await write_stream_rows(self._db, rows)
 
     async def pack_metrics(
         self, job_key: int, attempt: int, extra: Sequence[tuple[int, str]] = (),
@@ -3867,9 +4147,8 @@ class DbWriter:
         db = self._db
         await self._enqueue(lambda: pack_metrics(db, job_key, attempt, extra))
 
-    async def insert_log(self, job_key: int, attempt: int, seq: int, data: str) -> None:
-        db = self._db
-        await self._enqueue(lambda: insert_log(db, job_key, attempt, seq, data))
+    def insert_log_later(self, job_key: int, attempt: int, seq: int, data: str) -> None:
+        self._stream_row("log", (job_key, attempt, seq, _pack_log(data)))
 
     async def release_free_pages(self) -> None:
         """Background writes, one batch at a time: each runs only when no other
@@ -4304,6 +4583,22 @@ async def get_capture_events_at(
         db, f"SELECT session_id, seq, data FROM capture_events WHERE {where}",
         tuple(v for pair in wanted for v in pair))
     return {(str(r[0]), int(r[1])): json.loads(r[2]) for r in rows}
+
+
+async def get_capture_tool_results(
+    db: aiosqlite.Connection, session_id: str, tool_ids: Sequence[str], *, after_seq: int = 0,
+) -> list[dict[str, Any]]:
+    """The results of the tool calls *tool_ids* in a session that come after *after_seq*."""
+    validate_capture_id(session_id)
+    ids = list(dict.fromkeys(tool_ids))[:500]
+    if not ids:
+        return []
+    rows = await _exec_all(
+        db, "SELECT data FROM capture_events WHERE session_id = ? AND seq > ? "
+            "AND json_extract(data, '$.kind') = 'tool_result' "
+            f"AND json_extract(data, '$.tool_id') IN ({_marks(ids)}) ORDER BY seq LIMIT ?",
+        (session_id, after_seq, *ids, len(ids)))
+    return [json.loads(r[0]) for r in rows]
 
 
 async def capture_transcript_lines(db: aiosqlite.Connection, session_id: str) -> list[str]:

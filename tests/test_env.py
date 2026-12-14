@@ -1,16 +1,32 @@
 """Tests for the default run environment (mlsweep._env) and the worker's use of it."""
 
+import asyncio
+import importlib.metadata
+import io
 import os
 import socket
 import subprocess
 import sys
 import threading
+import zipfile
 
+import aiosqlite
 import pytest
+from aiohttp.test_utils import TestClient, TestServer
 
-from mlsweep import _env
+import mlsweep._manager_http as http
+from mlsweep import _env, _worker_bundle
+from mlsweep._manager_db import init_db
+from mlsweep._manager_state import ManagerState
 from mlsweep._shared import (
-    MsgHello, MsgLog, MsgResult, MsgRun, MsgWorkerHello, decode, encode, read_msg,
+    MsgHello,
+    MsgLog,
+    MsgResult,
+    MsgRun,
+    MsgWorkerHello,
+    decode,
+    encode,
+    read_msg,
 )
 
 _TOKEN = "env-token"
@@ -138,6 +154,61 @@ def test_ensure_uncacheable_builds_in_run_dir(tmp_path):
     venv = _env.ensure(spec, str(tmp_path), str(run_dir), _run([]), lambda _: None, cache)
     assert venv == str(run_dir / "venv")
     assert not (tmp_path / "cache").exists()
+
+
+# ── no ensurepip (Debian/Ubuntu without python3-venv) ─────────────────────────
+
+
+def _pip_wheel_file(tmp_path):
+    wheel = _worker_bundle.pip_wheel()
+    path = tmp_path / wheel.name
+    path.write_bytes(wheel.data)
+    return str(path)
+
+
+def test_ensure_without_ensurepip_installs_the_given_pip_wheel(tmp_path):
+    _write(tmp_path, "pyproject.toml", _PYPROJECT)
+    spec = _env.detect(str(tmp_path))
+    wheel = _pip_wheel_file(tmp_path)
+    calls = []
+    venv = _env.ensure(spec, str(tmp_path), str(tmp_path), _run(calls), lambda _: None,
+                       str(tmp_path / "cache"), get_pip=lambda: wheel, ensurepip=False)
+    assert "--without-pip" in calls[0]
+    assert "--no-index" in calls[1]  # installed from the wheel alone, no index needed
+    out = subprocess.run([os.path.join(venv, "bin", "python"), "-m", "pip", "--version"],
+                         capture_output=True, text=True, check=True).stdout
+    assert out.startswith(f"pip {importlib.metadata.version('pip')} from {venv}")
+    assert os.access(os.path.join(venv, "bin", "pip"), os.X_OK)  # the console script too
+
+
+def test_ensure_without_ensurepip_or_a_pip_wheel_says_what_to_install(tmp_path):
+    _write(tmp_path, "pyproject.toml", _PYPROJECT)
+    spec = _env.detect(str(tmp_path))
+    with pytest.raises(RuntimeError, match="python3-venv"):
+        _env.ensure(spec, str(tmp_path), str(tmp_path), _run([]), lambda _: None,
+                    str(tmp_path / "cache"), ensurepip=False)
+
+
+def test_manager_serves_its_pip_as_a_wheel(tmp_path):
+    async def go():
+        db = await aiosqlite.connect(str(tmp_path / "m.db"))
+        db.row_factory = aiosqlite.Row
+        await init_db(db)
+        try:
+            state = ManagerState(output_dir=str(tmp_path / "out"), token=_TOKEN)
+            app = http.create_app(db, state, _TOKEN, mlsweep_dir=tmp_path / "mlsweep")
+            async with TestClient(TestServer(app)) as client:
+                assert (await client.get("/api/worker/pip.whl")).status == 401
+                r = await client.get("/api/worker/pip.whl", headers={"Authorization": f"Bearer {_TOKEN}"})
+                assert r.status == 200
+                return r.headers["X-Wheel-Name"], await r.read()
+        finally:
+            await db.close()
+
+    name, data = asyncio.run(go())
+    assert name == f"pip-{importlib.metadata.version('pip')}-py3-none-any.whl"
+    names = zipfile.ZipFile(io.BytesIO(data)).namelist()
+    assert "pip/__main__.py" in names and name.rsplit("-", 3)[0] + ".dist-info/RECORD" in names
 
 
 # ── worker ────────────────────────────────────────────────────────────────────

@@ -33,6 +33,7 @@ from mlsweep._jsonout import emit
 from mlsweep._shared import _BLUE, _BOLD, _BRIGHT_BLUE, _CYAN, _DIM, _GREEN, _MAGENTA, _RED, _RESET, _YELLOW
 from mlsweep._shared import NON_SCHEDULABLE_EXPERIMENT_STATUSES, validate_campaign
 from mlsweep.run_sweep import (
+    _RANKED_STATUSES,
     _add_manager_args,
     _fmt_bytes,
     _http_request,
@@ -447,6 +448,12 @@ def _run_bullet(
     lines = [text]
     if j.get("reason"):
         lines.append(f"  {_paint(j['reason'], _C_WARN if status != 'pruned' else _C_AUX)}")
+    outputs = j.get("outputs_status")
+    if outputs in ("pending", "partial", "failed") and status not in ("running", "dispatched", "pending"):
+        what = {"pending": "outputs: still being pushed by its worker",
+                "partial": "outputs: partly pushed", "failed": "outputs: not pushed"}[outputs]
+        why = j.get("outputs_reason")
+        lines.append(f"  {_paint(what + (f' ({why})' if why else ''), _C_AUX if outputs == 'pending' else _C_WARN)}")
     if status == "failed":
         lines.append(_logs_hint(run_id, experiment, campaign))
     return lines
@@ -1042,8 +1049,12 @@ def metrics_cmd(argv: list[str]) -> None:
         raw = {ref: rows or [] for ref, rows in zip(targets, fetched)}
     per_run = {ref: sel for ref, rows in raw.items() if (sel := select_metrics(rows, pattern))}
     if not per_run:
-        sweep_print(f"{_RED}No metrics{_RESET} in {', '.join(experiments)}"
-                    + (f" matching {args.keys!r}" if args.keys else ""))
+        # On stderr, so a script reading stdout never takes the message for data.
+        # --json still prints the usual shape, with no runs; the exit code says why.
+        print(f"{_RED}No metrics{_RESET} in {', '.join(experiments)}"
+              + (f" matching {args.keys!r}" if args.keys else ""), file=sys.stderr, flush=True)
+        if args.json:
+            emit_runs({})
         sys.exit(1)
 
     # ── one row per run: --last, --agg, --step, --x/--at ───────────────────
@@ -1205,6 +1216,15 @@ def _cancel_retry(argv: list[str], *, retry: bool) -> None:
 
     jobs = _jobs_or_exit(manager, token, args.experiment, campaign)
     statuses = [st for sel, sts in _SELECTOR_STATUSES.items() if getattr(args, sel) for st in sts]
+    if not (args.all or args.runs or statuses):
+        # Nothing named which runs.  Say what each selector would take rather
+        # than matching nothing ("retry EXP" on a failed run is the usual case).
+        counts = {sel: sum(1 for j in jobs if j.get("status") in sts)
+                  for sel, sts in _SELECTOR_STATUSES.items()}
+        offered = ("failed", "cancelled") if retry else ("active", "running", "pending")
+        choices = ", ".join(f"--{sel} ({counts[sel]})" for sel in offered)
+        sweep_print(f"Error: say which runs to {verb}: run IDs, or {choices}, or --all.")
+        sys.exit(2)
     targets = jobs if args.all else _select_jobs(jobs, args.runs, statuses)
 
     if not targets:
@@ -2155,7 +2175,7 @@ def best_cmd(argv: list[str]) -> None:
         _print_metric_table(rows, args.table, metric, goal)
     else:
         print_leaderboard(rows, metric, goal, args.top)
-    done = [r["run_id"] for r in rows if r["status"] == "done"]
+    done = [r["run_id"] for r in rows if r["status"] in _RANKED_STATUSES]
     if not args.json and done and all(r["value"] is None for r in rows):
         logged = metric_keys(manager, token, args.experiment, done[0], campaign=campaign)
         print(f"Error: no finished run logged {metric!r}. {done[0]} logged: "
@@ -2905,6 +2925,13 @@ def _report_added_worker(worker: dict[str, Any], waited: float) -> None:
         _report(True, f"added {wid}; connecting (`mlsweep workers` shows when it connects)")
 
 
+_UPDATE_WORDS = {
+    "switching": "switching to the manager's code in place; its runs carry on",
+    "draining": "too old to switch in place; it restarts with the new code once its runs are done",
+    "restarting": "restarting with the manager's code",
+}
+
+
 def workers_cmd(argv: list[str]) -> None:
     parser = argparse.ArgumentParser(
         prog="mlsweep workers",
@@ -2917,9 +2944,13 @@ def workers_cmd(argv: list[str]) -> None:
                                    "restart does not relaunch it; `workers add` brings it back)")
     fg = sub.add_parser("forget", help="Disconnect a worker and drop it from the list of known workers")
     st = sub.add_parser("set", help="Change a live worker's jobs per GPU or its GPUs")
-    up = sub.add_parser("update", help="Reinstall this manager's mlsweep on a worker and restart it "
-                                       "(its in-flight runs are requeued)")
-    for p in (ls, add, rm, fg, st, up):
+    up = sub.add_parser("update", help="Bring a worker onto this manager's mlsweep code.  It switches in "
+                                       "place and keeps its runs; a worker too old to switch restarts once "
+                                       "its runs are done (--now: requeue them and restart at once)")
+    au = sub.add_parser("auto-update", help="Show, or turn on or off, automatic updates: workers switch to "
+                                            "the manager's code when it changes, and idle workers too old "
+                                            "to switch restart with it")
+    for p in (ls, add, rm, fg, st, up, au):
         _add_manager_args(p)
         p.add_argument("--json", action="store_true", help="Print the result as JSON")
     add.add_argument("host", help="SSH destination, e.g. user@host")
@@ -2937,14 +2968,19 @@ def workers_cmd(argv: list[str]) -> None:
                           "(default: 300; 0 = return at once)")
     rm.add_argument("worker_id")
     fg.add_argument("worker_id")
-    up.add_argument("worker_id")
+    up.add_argument("worker_id", nargs="?", help="The worker (see --all)")
+    up.add_argument("--all", action="store_true", help="Every live worker that runs other code than the manager")
+    up.add_argument("--now", action="store_true",
+                    help="Restart a worker too old to switch now, requeueing its runs (no retries spent)")
+    au.add_argument("state", nargs="?", choices=("on", "off"))
     st.add_argument("worker_id")
     st.add_argument("--jobs", type=int, help="Max concurrent jobs per GPU (0 = unlimited)")
     st.add_argument("--add-devices", help="GPU indices to start using, e.g. 2,3")
     st.add_argument("--remove-devices", help="GPU indices to stop using; their runs are re-queued")
     st.add_argument("--drain-devices",
                     help="GPU indices to take out of the pool while their runs finish")
-    args = parser.parse_args(argv if argv and argv[0] in ("ls", "add", "rm", "forget", "set", "update", "-h", "--help")
+    args = parser.parse_args(argv if argv and argv[0] in ("ls", "add", "rm", "forget", "set", "update",
+                                                          "auto-update", "-h", "--help")
                              else ["ls", *argv])
     manager, token = _manager_token(args)
 
@@ -2976,14 +3012,35 @@ def workers_cmd(argv: list[str]) -> None:
             emit({"worker_id": args.worker_id, "status": "removed" if forget else "disconnected"})
         return
     if args.action == "update":
-        status, resp = _http_request("POST", _manager_url(manager, f"/api/workers/{args.worker_id}/update"),
-                                     token)
-        ok = status == 202
-        _report(ok, f"{args.worker_id}: updating (`mlsweep workers` shows when it reconnects)")
-        if not ok:
+        if bool(args.worker_id) == args.all:
+            parser.error("give a worker id or --all")
+        body = {"now": True} if args.now else {}
+        path = "/api/workers/update" if args.all else f"/api/workers/{args.worker_id}/update"
+        status, resp = _http_request("POST", _manager_url(manager, path), token, json_data=body)
+        if status != 202 or not isinstance(resp, dict):
+            _report(False, f"update {args.worker_id or 'workers'}")
             _fail("update worker", status, resp)
+        what = resp if args.all else {str(resp.get("worker_id")): str(resp.get("status"))}
+        for wid, st_ in what.items():
+            _report(not str(st_).startswith("refused"), f"{wid}: {_UPDATE_WORDS.get(str(st_), st_)}")
+        if not what:
+            _report(True, "every worker already runs the manager's code")
         if args.json:
-            emit(resp if isinstance(resp, dict) else {"worker_id": args.worker_id, "status": "updating"})
+            emit(resp)
+        return
+    if args.action == "auto-update":
+        if args.state:
+            status, resp = _http_request("PATCH", _manager_url(manager, "/api/scheduler"), token,
+                                         json_data={"auto_update": args.state == "on"})
+            if status != 200:
+                _fail("set auto-update", status, resp)
+        status, resp = _http_request("GET", _manager_url(manager, "/api/scheduler"), token)
+        if status != 200 or not isinstance(resp, dict):
+            _fail("scheduler", status, resp)
+        if args.json:
+            emit({"auto_update": resp.get("auto_update")})
+        else:
+            sweep_print(f"  automatic worker updates: {'on' if resp.get('auto_update') else 'off'}")
         return
     if args.action == "set":
         if args.jobs is None and not (args.add_devices or args.remove_devices or args.drain_devices):
@@ -3022,10 +3079,13 @@ def workers_cmd(argv: list[str]) -> None:
         st_ = w.get("status", "?")
         color = _GREEN if st_ == "connected" else _YELLOW if st_ in ("connecting", "launching") else _DIM
         devs = w.get("devices") or w.get("gpus") or ""
+        update = w.get("update") or ("outdated" if w.get("outdated") else "")
         sweep_print(f"  {color}{st_:<11}{_RESET} {w.get('worker_id')}  {_DIM}{w.get('host', '')}"
                     f"{'  gpus ' + str(devs) if devs else ''}"
                     f"{'  ' + _YELLOW + 'paused' + _RESET + _DIM if w.get('paused') else ''}"
-                    f"{'  ' + str(w.get('last_error')) if w.get('last_error') else ''}{_RESET}")
+                    f"{'  ' + _YELLOW + update + _RESET + _DIM if update else ''}"
+                    f"{'  ' + str(w.get('last_error')) if w.get('last_error') else ''}"
+                    f"{'  update failed: ' + str(w.get('update_error')) if w.get('update_error') else ''}{_RESET}")
 
 
 def scheduler_cmd(argv: list[str]) -> None:
@@ -3034,8 +3094,8 @@ def scheduler_cmd(argv: list[str]) -> None:
         "Show or change the scheduler.  --pause stops new jobs from starting on one worker, or on "
         "every worker (the default), so you can place runs by hand; running jobs carry on, and a "
         "job you pin with `reschedule --to` waits until you unpause.  --placement chooses where "
-        "jobs go: pack fills busy GPUs first (keeps whole GPUs and machines free for big jobs); "
-        "spread puts each job on the least busy GPU.",
+        "jobs go: pack fills one machine's idle GPUs before the next (keeps whole machines free "
+        "for big jobs); spread puts each job on the least busy GPU of the least busy machine.",
     )
     pause = parser.add_mutually_exclusive_group()
     pause.add_argument("--pause", nargs="?", const="all", metavar="WORKER|all",

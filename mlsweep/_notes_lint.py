@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from mlsweep import _notes, _notes_blocks, _notes_code
+from mlsweep import _notes, _notes_blocks, _notes_code, _notes_trace
 from mlsweep._notes_git import read_config
 from mlsweep._notes_rules import is_protected
 
@@ -136,6 +136,10 @@ def _check_blocks(
             if evidence is not None:
                 _check_code_block_extent(path, line_no, lang, body, evidence, findings)
             continue
+        if lang == "mlsweep-trace":
+            count += 1
+            _check_trace_block(path, line_no, body, evidence, findings)
+            continue
         kind = {"mlsweep-chart": "chart", "mlsweep-table": "table"}.get(lang)
         if kind is None:
             continue
@@ -241,6 +245,25 @@ def _check_blocks(
     return count
 
 
+def _check_trace_block(path: str, line: int, body: str, resolved: dict[str, dict[str, Any]] | None,
+                       findings: list[Finding]) -> None:
+    """A ``mlsweep-trace`` block's spec, and with the manager's answers, its trace and events."""
+    try:
+        _spec, warnings = _notes_trace.trace_block_spec(body)
+        refs = _notes_trace.trace_block_refs(body)
+    except _notes_blocks.SpecError as exc:
+        findings.append(Finding("report", "block-spec", path, line, f"mlsweep-trace: {exc}"))
+        return
+    for warning in warnings:
+        findings.append(Finding("report", "block-spec", path, line, f"mlsweep-trace: {warning}"))
+    for ref in refs:
+        hit = (resolved or {}).get(ref)
+        if hit is not None and not hit.get("ok"):
+            findings.append(Finding("report", "evidence-ref", path, line,
+                                    f"mlsweep-trace block: {hit.get('error', 'does not resolve')}", {"ref": ref}))
+            return   # the same trace missing would say so twice
+
+
 def _check_code_ref(path: str, line: int, raw: str, resolved: dict[str, dict[str, Any]] | None,
                     findings: list[Finding], what: str) -> None:
     try:
@@ -305,6 +328,12 @@ def evidence_refs(index: _notes.Index, root: str | Path) -> list[str]:
                 if ref not in refs:
                     refs.append(ref)
         for lang, body, _line in _fences(text):
+            if lang == "mlsweep-trace":
+                try:
+                    refs.extend(r for r in _notes_trace.trace_block_refs(body) if r not in refs)
+                except _notes_blocks.SpecError:
+                    pass
+                continue
             if lang not in ("mlsweep-code", "mlsweep-diff"):
                 continue
             try:

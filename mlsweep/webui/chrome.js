@@ -55,6 +55,19 @@ const MLPrefs = (() => {
   return { get, set, remove };
 })();
 
+// *items* sorted by key(item), ascending for *dir* 1 and descending for -1, as
+// a new array.  Numbers compare as numbers and text in natural order.  Blank
+// keys (null, undefined, "") go last either way; ties keep the items' order.
+const SORT_COLLATOR = new Intl.Collator(undefined, { sensitivity: "base", numeric: true });
+function sortByKey(items, key, dir) {
+  const blank = v => v == null || v === "";
+  return items.map((it, i) => [key(it), i, it]).sort(([a, ia], [b, ib]) => {
+    if (blank(a) || blank(b)) return blank(a) && blank(b) ? ia - ib : blank(a) ? 1 : -1;
+    const c = typeof a === "number" && typeof b === "number" ? a - b : SORT_COLLATOR.compare(String(a), String(b));
+    return c * dir || ia - ib;
+  }).map(x => x[2]);
+}
+
 // A new *tag* element with class *cls* and text *text*, both optional.
 function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -180,11 +193,15 @@ const FILE_ICONS = {
   image: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><circle cx="5.5" cy="6" r="1.3"/><path d="m2 12 4-4 3 3 2-2 3.5 3.5"/></svg>',
   pdf: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M5.3 11.5V8.2h1.1a1 1 0 0 1 0 2H5.3M8.6 11.5V8.2h.8c.9 0 1.3.7 1.3 1.65s-.4 1.65-1.3 1.65z"/></svg>',
   text: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="m6.5 7.5-1.5 1.5 1.5 1.5M9.5 7.5l1.5 1.5-1.5 1.5"/></svg>',
+  video: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><rect x="1.5" y="3.5" width="13" height="9" rx="1.5"/><path d="m6.5 6 3.5 2-3.5 2z"/></svg>',
+  audio: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" stroke-linecap="round"><path d="M6 12V3.5l7-1.5V10.5"/><circle cx="4.3" cy="12" r="1.8"/><circle cx="11.3" cy="10.5" r="1.8"/></svg>',
+  model: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 1.5 14 5v6l-6 3.5L2 11V5z"/><path d="M2 5l6 3.5L14 5M8 8.5v6"/></svg>',
   binary: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3"/></svg>',
   dir: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M1.5 4.5v8a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1v-6a1 1 0 0 0-1-1H8L6.5 3.5h-4a1 1 0 0 0-1 1z"/></svg>',
 };
 
-// "md", "image", "pdf", "text" or "binary", from *path*'s extension.
+// "md", "image", "pdf", "video", "audio", "model", "text" or "binary", from
+// *path*'s extension, as mlsweep/_file_kinds.py's kind_of decides.
 function fileKindOf(path) {
   const base = path.slice(path.lastIndexOf("/") + 1);
   const dot = base.lastIndexOf(".");
@@ -192,6 +209,9 @@ function fileKindOf(path) {
   if (e === "md" || e === "markdown") return "md";
   if (/^(png|jpe?g|gif|webp|avif|bmp|ico|svg)$/.test(e)) return "image";
   if (e === "pdf") return "pdf";
+  if (/^(mp4|m4v|webm|ogv|mov)$/.test(e)) return "video";
+  if (/^(mp3|wav|flac|ogg|oga|opus|m4a|aac)$/.test(e)) return "audio";
+  if (/^(safetensors|pt|pth|ckpt|bin|pkl|pickle|npy|npz|gguf|onnx)$/.test(e)) return "model";
   if (/^(txt|log|json|jsonl|ya?ml|toml|ini|cfg|conf|csv|tsv|py|sh|bash|zsh|js|ts|css|html?|xml|tex|bib|rst|c|h|cc|cpp|hpp|cu|rs|go|java|lua|sql|r|jl|ipynb|diff|patch|env|mk|cmake|gitignore|gitattributes)$/.test(e)) return "text";
   if (/^(Makefile|Dockerfile|LICENSE|README|TODO|\.gitignore|\.gitattributes)$/.test(base)) return "text";
   return "binary";

@@ -8,15 +8,17 @@ mlsweep has three components:
 
 **`mlsweep_manager`** is a persistent daemon you start once. It owns the job queue (SQLite), GPU scheduling, artifact storage, and the web dashboard (port 7891 by default). Workers connect to it over TCP; clients submit jobs to it over HTTP.
 
-**`mlsweep_worker`** is a long-lived daemon that runs on each machine with GPUs. Launched automatically by the manager (locally, or over SSH for remote machines). Executes training jobs, streams logs and metrics back to the manager, rsyncs artifacts on completion.
+**`mlsweep_worker`** is a long-lived daemon that runs on each machine with GPUs. Launched automatically by the manager (locally, or over SSH for remote machines). Executes training jobs, streams logs and metrics back to the manager, and pushes each run's outputs to it over HTTP.
 
 **`mlsweep_run`** is a thin HTTP client. Loads a sweep file, generates the run combinations, and POSTs them to the manager. It does not launch anything itself.
 
 All three are reachable through one command: `mlsweep manager` / `mlsweep run` / `mlsweep worker` (the individual binaries are aliases). `mlsweep` also adds `watch`, `fetch`, `best`, `status`/`doctor`, `ls`, `logs`, `docs`, `gen_makefile`, `campaign`, the control verbs `cancel` / `retry` / `resume` / `stop` / `pause` / `unpause`, `rename` for run display names, and `code` for the code an experiment ran.
 
-The manager bootstraps mlsweep on remote workers automatically over SSH (builds wheels locally, SCPs them, installs into `/tmp/mlsweep_venv/`). No manual install is needed on workers.
+The manager starts mlsweep on remote workers over SSH. A worker host needs Python 3.10 or newer and nothing else, because the worker uses the standard library only. One ssh command sends the manager's worker code (a zip of its Python files, about 500 KB) on stdin. The host unpacks it into `$TMPDIR/mlsweep-worker-<uid>/<version>-<hash>/` (`/tmp` when `TMPDIR` is unset) unless it already has that copy, and runs the worker from it with its `python3`. Nothing is pip-installed and no venv is made. Copies no worker has used for a day are deleted.
 
-That venv is reused only when its version and a fingerprint of its worker code both match the manager's, so a source checkout that changed worker code without a version bump gets reinstalled on the next launch. A worker that is already running keeps its code until it is relaunched. The System page flags a connected worker whose code differs, and a worker on a fixed port that the manager refused for speaking an older protocol. For those it offers an Update worker button, which shuts the worker down and relaunches it (`POST /api/workers/{id}/update`).
+When the worker code on the manager's disk changes (a new release, or an edit in a source checkout), each connected worker switches to it in place and its runs carry on. The manager sends the new code over the worker's connection. The worker unpacks it and checks that it starts. The manager then stops placing runs on that worker, which waits for runs still setting up and replaces its own code with `exec`. The process stays the same, so the training processes stay its children, and their output pipes, their loggers' sockets and the worker's port carry over. A switch takes about a second. No run is requeued, and no log line or metric is lost. If the new code cannot take over, it hands back to the old code, and the System page shows why. The manager switches workers by itself once the code on disk has stayed the same for 10 seconds (`MLSWEEP_UPDATE_SETTLE`). `mlsweep workers auto-update off`, or the System page's Auto-update toggle, turns that off. `mlsweep workers update W` (or `--all`) then updates by hand.
+
+A worker started by older mlsweep code cannot switch. Updating it means restarting it, which would requeue its runs, so the manager restarts one only while it is idle. `mlsweep workers update W` makes such a worker drain. It takes no new runs and restarts with the new code once its runs end. `--now` restarts it at once and requeues its runs without spending a retry. The System page flags these workers, and a worker on a fixed port that the manager refused for speaking an older protocol.
 
 Token auth: the manager generates a token on first startup and saves it to `~/.mlsweep/manager.token`. All client commands (`mlsweep run`, `watch`, `fetch`, `status`) resolve it the same way, in order: `--token`, `MLSWEEP_TOKEN`, then `~/.mlsweep/manager.token`.
 
@@ -57,6 +59,7 @@ mlsweep complain "TEXT"                    # report a problem with mlsweep (--im
 # 4. Control a running sweep
 mlsweep cancel EXP_ID --running            # cancel jobs (--pending / --all --yes)
 mlsweep retry  EXP_ID --failed             # re-queue failed jobs, with the code they were submitted with
+                                           # (with no selector it lists what --failed and --cancelled would take)
 mlsweep resume EXP_ID                      # re-queue failed and cancelled jobs (Bayesian: choose new trials)
 mlsweep optimize EXP_ID                    # show or adjust a Bayesian sweep (--budget N|+N, --finish, --max-concurrent K)
 mlsweep pause EXP_ID                       # stop dispatching new jobs
@@ -303,7 +306,7 @@ from mlsweep.logger import MLSweepLogger
 with MLSweepLogger(total_steps=num_steps) as logger:
     for step in range(1, num_steps + 1):
         logger.log({"loss": 0.42, "lr": 1e-3}, step=step)  # step auto-increments if omitted
-        logger.sync()  # fire-and-forget rsync of MLSWEEP_RUN_DIR artifacts mid-training
+        logger.sync()  # fire-and-forget push of MLSWEEP_RUN_DIR artifacts mid-training
 ```
 
 A run that logs no metric and prints nothing for `--stalled-after` seconds counts as stalled
@@ -324,7 +327,7 @@ Steps never go backwards and each metric is logged at most once per step: `log()
 
 If the script doesn't use the logger at all, mlsweep still dispatches the job and captures stdout/stderr to `training.log`. Metrics plots will be empty.
 
-Save checkpoints to `os.environ["MLSWEEP_RUN_DIR"]`. They're rsynced to the experiment output directory at run end and immediately on `logger.sync()`.
+Save checkpoints to `os.environ["MLSWEEP_RUN_DIR"]`. The worker pushes them to the experiment output directory when the run ends and on `logger.sync()`. See [Run outputs](#run-outputs).
 
 ## Reading metrics
 
@@ -357,11 +360,14 @@ with a `<column> step` column next to each value that has one. `--json` gives ea
 names its `experiment_id`. `--pivot` reshapes keys by their capture groups, as before, and
 `--step` with one step caps the steps it uses.
 
+When nothing matches, `metrics` exits 1 and says so on stderr, so stdout only ever holds
+data. With `--json` it prints the usual shape with an empty `runs` list.
+
 ## Environment variables injected into each run
 
 | Variable | When set | Value |
 |---|---|---|
-| `MLSWEEP_RUN_DIR` | always | Write checkpoints here; rsynced to output dir at run end |
+| `MLSWEEP_RUN_DIR` | always | Write checkpoints here; pushed to the output dir at run end and on `logger.sync()` |
 | `MLSWEEP_RUN_NAME` | always | Unique run name, e.g. `sweep_lr0.001_bs32` |
 | `MLSWEEP_WORKER_SOCKET` | always | Unix socket for `MLSweepLogger` |
 | `CUDA_VISIBLE_DEVICES` | always | Assigned GPU IDs, e.g. `0,1,2,3` |
@@ -384,7 +390,7 @@ remote_dir = "/path/to/project"  # project root on the remote (required)
 ssh_key = "~/.ssh/id_ed25519"
 jobs = 2                         # worker-level cap: max concurrent jobs per GPU (0 = unlimited)
 devices = [0, 1, 2, 3]           # GPU IDs to use (default: all visible)
-venv = "/path/to/venv"           # prefer this venv over the auto-bootstrapped one
+venv = "/path/to/venv"           # the Python that runs the worker (default: python3)
 scratch_dir = "/scratch/mlsweep" # run working files (default: /tmp/mlsweep)
 tunnel = true                    # reach the worker over SSH (see below)
 ```
@@ -395,7 +401,7 @@ mlsweep_manager --workers workers.toml
 
 Without `devices`, a worker offers the GPUs in its `CUDA_VISIBLE_DEVICES` (indices, ranges such as `0-3`, or GPU UUIDs), or every GPU `nvidia-smi` lists when the variable is unset. A set but empty `CUDA_VISIBLE_DEVICES` offers none. MIG device IDs are skipped with a warning.
 
-The manager bootstraps mlsweep on remote machines automatically; no manual install is needed. Requires passwordless SSH. Test with `ssh -o BatchMode=yes user@host1 nvidia-smi`.
+The manager starts mlsweep on remote machines itself. A machine needs passwordless SSH and Python 3.10 or newer. Test with `ssh -o BatchMode=yes user@host1 nvidia-smi`.
 
 The manager then connects to the worker's port directly. A cloud machine whose firewall
 lets in only SSH refuses that, and the worker dies with `the worker started and listens on
@@ -484,7 +490,10 @@ experiments, and the experiments and evidence links in notes. On a link, a field
 selected text you get the browser's own menu instead. A link that names a run or an
 experiment is the exception, and its menu starts with Open link in a new tab.
 
-The Artifacts page previews images and text files. For model and array files (safetensors,
+The Artifacts page previews images, PDFs, video, audio and text files. CSV and TSV files
+show as a table you can sort by clicking a column heading. A file whose name says nothing,
+such as a `.out` log, shows as text if its contents are text. A large text file shows its
+first 4 MB, or its first 256 KB in a Compare card. For model and array files (safetensors,
 PyTorch `.pt`/`.pth`/`.ckpt`/`.bin`, TorchScript, pickle, NumPy `.npy`/`.npz`, GGUF and
 ONNX) it shows the tensor names, dtypes and shapes grouped by module, along with any
 metadata. For a checkpoint it also shows the values around the weights, such as the epoch
@@ -511,7 +520,8 @@ upload prints its export ID when it starts, and `export cancel` stops it.
 mlsweep workers                         # list
 mlsweep workers add user@host [--remote-dir D] [--ssh-key K] [--venv V] [--devices 0,1] [--port P] [--tunnel]
 mlsweep workers set WORKER --jobs N [--add-devices 2,3] [--remove-devices 0] [--drain-devices 1]
-mlsweep workers update WORKER
+mlsweep workers update WORKER [--now]   # or --all
+mlsweep workers auto-update [on|off]
 mlsweep workers rm WORKER                # forget WORKER also drops it from the list
 mlsweep scheduler [--placement pack|spread]
 mlsweep scheduler --pause [WORKER|all]      # --unpause [WORKER|all] undoes it
@@ -521,7 +531,9 @@ mlsweep reschedule EXP RUN [--to WORKER [--gpus 2,3]]
 A worker's GPUs are each in its pool or out of it, and the scheduler only places runs on
 GPUs in the pool. `--drain-devices` takes GPUs out of the pool and lets the runs already on
 them finish. `--remove-devices` takes them out and requeues their runs at once, without
-spending a retry. `--add-devices` puts GPUs back.
+spending a retry. `--add-devices` puts GPUs back. Only a GPU the worker offers can be added.
+The pool follows the worker. Each time it connects, every GPU it offers joins the pool, except
+those taken out by hand. Those stay out across reconnects and manager restarts until added back.
 
 `workers rm` disconnects a worker and takes it out of the pool, in any state, including one
 that never started. Its runs are requeued without spending a retry. The worker stops its own
@@ -545,8 +557,11 @@ its GPUs, or the reason it didn't connect and exits 1. `--tunnel` is the SSH con
 described under [Remote workers](#remote-workers), and `--port` fixes the port the worker
 listens on.
 
-`mlsweep workers update` installs the manager's mlsweep on a worker that runs older code and
-restarts it. Its in-flight runs are requeued without spending a retry.
+`mlsweep workers update` brings a worker onto the manager's worker code. A worker that can
+switch does so in place, and its runs carry on. An older one drains and restarts, or restarts
+at once with `--now`, requeueing its runs without spending a retry (see
+[Architecture](#architecture)). `--all` updates every worker that runs other code than the manager's.
+`workers auto-update` shows or sets automatic updates, which are on by default.
 
 `mlsweep reschedule` stops a running run and queues it again without spending a retry. The
 run starts over, unless the script resumes from a checkpoint in `MLSWEEP_RUN_DIR`. With
@@ -560,20 +575,55 @@ together. Drag a run onto another GPU, on any worker, to restart it there. The r
 has its pages, Requeue anywhere and Cancel.
 
 A worker keeps each run's log, metrics and artifacts in its scratch directory
-(`/tmp/mlsweep` unless set otherwise) until the manager has copied them, and then deletes
-them. Outputs of runs that were cancelled, deleted or dispatched again go too. A failed copy
-is different. The job fails with a reason that says so, and the worker keeps the outputs for
-you to fetch by hand. The worker also sweeps its scratch directory at startup and once an
+(`/tmp/mlsweep` unless set otherwise) until the manager has recorded the run's result and its
+final push of them is committed, and then deletes them. Outputs of runs that were cancelled,
+deleted or dispatched again go too. A push that keeps failing is different. The worker keeps
+the outputs for you to fetch by hand, and the run's outputs are marked failed (see
+[Run outputs](#run-outputs)). The worker also sweeps its scratch directory at startup and once an
 hour. It removes the run directories it no longer holds that nothing has written to for 7
 days (`MLSWEEP_SCRATCH_TTL` on the worker, in seconds, 0 to keep them), the directories of
 workers that have stopped, and cached envs no run has used for 30 days
 (`MLSWEEP_ENV_CACHE_TTL`), and it trims the code object cache. The System page shows each
 worker's free scratch space, with a warning when it runs low.
 
-`pack` fills busy GPUs first, keeping whole GPUs and machines free for big jobs. `spread`
-puts each job on the least busy GPU. `mlsweep rename EXP --experiment-name NAME` renames an
+`pack` gives each job an idle GPU on the busiest machine, keeping whole machines free for
+big jobs. `spread` puts each job on the least busy GPU of the least busy machine. `mlsweep rename EXP --experiment-name NAME` renames an
 experiment; its ID never changes. `--description TEXT` sets its description (the
 two can go together), and `--clear-description` removes it.
+
+## Run outputs
+
+A run's outputs are its `training.log`, `metrics.jsonl` and everything under `artifacts/`
+(`MLSWEEP_RUN_DIR`). The worker pushes them to the manager over HTTP, the way `mlsweep run`
+uploads code: it sends a manifest of the files with the hashes of their 64 MiB chunks,
+uploads the chunks the manager does not have, and commits. It pushes on every
+`logger.sync()` and once more when the run ends. A push sends only what changed since the
+last one, and a push that was cut off resumes where it stopped. The files land in
+`<mlsweep-dir>/experiments/<experiment>/<run>/` (`nodeN/` for each node of a multi-node run),
+which mirrors the run's own directory.
+
+The push uses the same connection to the manager that workers already use to fetch code, so it
+works for any worker the manager can reach, including ones behind a jump host. The manager never
+connects to a worker to copy files.
+
+A run's result is recorded as soon as the manager has all of its log and metrics, which come
+over the control connection (it asks the worker to resend any gap). It does not wait for the
+outputs. Each run has an outputs status of its own, which `mlsweep ls EXP` shows under the run
+when it is not complete, and job JSON has as `outputs_status` and `outputs_reason`:
+
+| Status | Meaning |
+|---|---|
+| `pending` | The run has finished and its worker is still pushing |
+| `synced` | Everything is on the manager |
+| `partial` | Files over the size limit stayed on the worker (the reason lists them) |
+| `failed` | The worker could not push them, or went away first (the reason says which) |
+
+`mlsweep manager --push-max-file-gb N` (or `MLSWEEP_PUSH_MAX_FILE_GB`) keeps files larger than N
+GB on the workers instead of pushing them; the default pushes everything. For checkpoints that
+large, writing them to a filesystem the cluster shares is usually better.
+
+The manager keeps each attempt's manifest (per node). The output dir is the copy of record: the
+chunks also go into the object store, where `mlsweep gc` may remove them.
 
 ## Code snapshots
 

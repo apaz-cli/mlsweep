@@ -181,7 +181,7 @@ def test_experiment_max_concurrent_create_and_update(manager_server):
 
 def test_scheduler_placement_get_and_set(manager_server):
     _, url = manager_server
-    unpaused = {"paused": False, "paused_workers": []}
+    unpaused = {"paused": False, "paused_workers": [], "auto_update": True}
     assert _api_get(url, _TOKEN, "/api/scheduler") == {"placement": "pack", **unpaused}
     assert _api_request(url, _TOKEN, "PATCH", "/api/scheduler",
                         {"placement": "spread"}) == {"placement": "spread"}

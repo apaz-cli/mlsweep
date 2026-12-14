@@ -257,7 +257,7 @@ def _expect(name, mgr, eid, code, out, campaign):
     elif name == "logs":
         assert code == 0 and "logged nothing yet" in out
     elif name == "metrics":
-        assert code == 1 and "No metrics" in out
+        assert code == 1 and "No metrics" not in out  # the message goes to stderr
     elif name == "cancel":
         assert code == 0 and jobs["r1"]["status"] == "cancelled" and jobs["r2"]["status"] == "done"
     elif name == "retry":

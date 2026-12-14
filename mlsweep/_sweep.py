@@ -84,15 +84,20 @@ def sweep_info(mod: types.ModuleType, path: str | Path) -> dict[str, Any]:
         command = shlex.split(command)
     elif not isinstance(command, list) or not all(isinstance(a, str) for a in command):
         raise ValueError(f"{path}: COMMAND must be a str or a list of str, got {command!r}")
-    if not command:
+    # An empty COMMAND is fine when the dims supply each run's whole command
+    # (arms on different bases); lint reports a run that ends up with none.
+    if not command and not getattr(mod, "OPTIONS", None):
         raise ValueError(f"{path}: COMMAND is empty")
     extra_flags = getattr(mod, "EXTRA_FLAGS", [])
     # A str would be split into its characters, one flag each.
     if not isinstance(extra_flags, (list, tuple)) or not all(isinstance(f, str) for f in extra_flags):
         raise ValueError(f"{path}: EXTRA_FLAGS must be a list of str, like ['--seed', '42'], got {extra_flags!r}")
     exclude = getattr(mod, "EXCLUDE", None)
-    if exclude is not None and not callable(exclude):
-        raise ValueError(f"{path}: EXCLUDE must be a function of the combo, got {type(exclude).__name__}")
+    if isinstance(exclude, (list, tuple)):
+        exclude = ExcludeCombos(exclude, str(path))
+    elif exclude is not None and not callable(exclude):
+        raise ValueError(f"{path}: EXCLUDE must be a function of the combo, or a list of partial "
+                         f"combos like [{{'lr': 0.1, 'opt': 'sgd'}}], got {type(exclude).__name__}")
     gpus_per_run = getattr(mod, "GPUS_PER_RUN", 1)
     if not _positive_int(gpus_per_run):
         raise ValueError(f"{path}: GPUS_PER_RUN must be a positive integer, got {gpus_per_run!r}")
@@ -173,6 +178,32 @@ def sweep_info(mod: types.ModuleType, path: str | Path) -> dict[str, Any]:
         "controls": controls,
         "description": (description or "").strip() or None,
     }
+
+
+class ExcludeCombos:
+    """``EXCLUDE`` written as a list of partial combos.
+
+    A combo is dropped when it has every key/value pair of one entry.  Keys are
+    dim names as in the combo (``lr`` for ``.lr``; a leading dot is accepted).
+    ``hits`` counts the combos each entry dropped, so lint can name an entry
+    that drops nothing, usually a misspelled key or value.
+    """
+
+    def __init__(self, entries: Sequence[Any], where: str) -> None:
+        self.entries: list[dict[str, Any]] = []
+        for i, entry in enumerate(entries):
+            if not isinstance(entry, dict) or not entry or not all(isinstance(k, str) for k in entry):
+                raise ValueError(f"{where}: EXCLUDE[{i}] must be a non-empty dict of dim name to value, "
+                                 f"got {entry!r}")
+            self.entries.append({k.removeprefix("."): v for k, v in entry.items()})
+        self.hits = [0] * len(self.entries)
+
+    def __call__(self, combo: dict[str, Any]) -> bool:
+        for i, entry in enumerate(self.entries):
+            if all(k in combo and combo[k] == v for k, v in entry.items()):
+                self.hits[i] += 1
+                return True
+        return False
 
 
 def _positive_int(value: Any) -> bool:
@@ -1153,6 +1184,8 @@ def build_job_payloads(
     jobs = []
     for var in variations:
         full_command = list(command) + var["overrides"] + list(cli_overrides)
+        if not full_command:
+            raise ValueError(f"run {var['name']} has an empty command: COMMAND is empty and its dims add no flags")
         env_dict: dict[str, str] = {}
         tag_parts = [f"{k}={v}" for k, v in var["combo"].items() if v is not None]
         if tag_parts:

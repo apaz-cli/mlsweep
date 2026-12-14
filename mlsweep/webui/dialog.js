@@ -120,6 +120,7 @@ a.ml-ctx-item { text-decoration: none; box-sizing: border-box; }
         const btn = document.createElement("button");
         btn.className = `ml-btn ${cls}`;
         btn.textContent = label;
+        btn.title = /cancel/.test(cls || "") ? "Close and change nothing (Esc)" : label;
         btn.onclick = () => close(getValue ? getValue() : value);
         actions.appendChild(btn);
       }
@@ -516,6 +517,11 @@ function fmtElapsed(s, empty = "—") {
   if (h > 0) return `${h}h${m}m`;
   if (m > 0) return `${m}m${sec}s`;
   return `${sec}s`;
+}
+
+// A duration in milliseconds: "340 ms", "2.5 s", then as fmtElapsed.
+function fmtMs(ms) {
+  return ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : fmtElapsed(ms / 1000);
 }
 
 // A rough time left, for an estimate: "<1m", "18m", "2h05m".  Minutes are

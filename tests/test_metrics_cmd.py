@@ -157,3 +157,13 @@ def test_metrics_command_end_to_end(manager_with_worker):
     bad = subprocess.run(base + ["--keys", "^loss$", "--pivot"], capture_output=True, text=True,
                          env=env, cwd=REPO_ROOT)
     assert bad.returncode == 2                                  # --pivot needs a capture group
+
+    # Nothing matching exits 1 with the message on stderr; --json keeps its shape, with no runs.
+    for extra, stdout_is in ((), ""), (("--json",), None):
+        none = subprocess.run(base + ["--keys", "^nope$", *extra], capture_output=True, text=True,
+                              env=env, cwd=REPO_ROOT)
+        assert none.returncode == 1 and "No metrics" in none.stderr, none
+        if stdout_is is not None:
+            assert none.stdout == stdout_is
+        else:
+            assert json.loads(none.stdout) == {"experiment_id": "metrics_cmd", "runs": []}
