@@ -102,9 +102,9 @@ def test_theme_toggle_persists_and_announces(browser, mgr) -> None:  # type: ign
     browser.eval("window._told = 0; document.addEventListener('mlthemechange', () => window._told++);"
                  "document.getElementById('theme-toggle').click()")
     assert browser.eval("[document.documentElement.getAttribute('data-theme'), MLPrefs.get('theme'),"
-                        " document.getElementById('theme-toggle').textContent, window._told]") == [None, "light", "☾", 1]
+                        " document.getElementById('theme-toggle').textContent, window._told]") == ["light", "light", "☾", 1]
     browser.goto(f"{mgr.url}/static/logs.html")
-    assert browser.eval("document.documentElement.getAttribute('data-theme')") is None
+    assert browser.eval("document.documentElement.getAttribute('data-theme')") == "light"
     browser.eval("MLPrefs.remove('theme')")
 
 
@@ -159,7 +159,12 @@ def test_a_booting_page_shows_itself_once_its_first_data_is_in(browser, mgr, pag
     """The page calls MLChrome.ready() itself; the 1.5 s fallback is only for slow loads."""
     browser.goto(static_url(mgr, f"{page_name}.html"))
     browser.wait_for("!document.documentElement.classList.contains('booting')", timeout=1.2)
-    assert browser.eval("getComputedStyle(document.querySelector('.boot-hide')).visibility") == "visible"
+    seen = """(() => { const box = document.querySelector('.boot-hide');
+      return [box, box.firstElementChild].map(e => getComputedStyle(e).visibility); })()"""
+    assert browser.eval(seen) == ["visible", "visible"]
+    # While booting, only the content hides.  Its box still covers a theme's background image.
+    browser.eval("document.documentElement.classList.add('booting')")
+    assert browser.eval(seen) == ["visible", "hidden"]
 
 
 def test_the_left_sidebar_keeps_its_dragged_width_from_page_to_page(browser, mgr) -> None:  # type: ignore[no-untyped-def]

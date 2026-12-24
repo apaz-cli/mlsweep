@@ -16,8 +16,8 @@ body { display: flex; flex-direction: column; height: 100vh; }
 h2 { font-size: 14px; font-weight: 700; color: var(--text-strong); }
 #exp-header { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; margin-bottom: 14px; }
 #campaign-bar { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-label); }
-#campaign-select { height: 24px; font-size: 12px; padding: 0 6px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--text); }
-#exp-search { height: 24px; font-size: 12px; padding: 0 8px; flex: 0 1 220px; min-width: 140px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--text); }
+#campaign-select { height: 24px; font-size: 12px; padding: 0 6px; border: 1px solid var(--border-input); border-radius: var(--radius-md); background: var(--btn-bg); color: var(--text); }
+#exp-search { height: 24px; font-size: 12px; padding: 0 8px; flex: 0 1 220px; min-width: 140px; border: 1px solid var(--border-input); border-radius: var(--radius-md); background: var(--btn-bg); color: var(--text); }
 #exp-search:focus { outline: none; border-color: var(--accent); }
 #exp-filters { display: flex; gap: 4px; }
 /* The common .chip, sized to the header's search box. */
@@ -28,11 +28,11 @@ h2 { font-size: 14px; font-weight: 700; color: var(--text-strong); }
 .refs-cell { white-space: nowrap; }
 /* The notes and traces badges, one above the other. */
 .refs { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px; }
-.note-ref { display: inline-flex; align-items: center; gap: 3px; padding: 0 5px; font-size: 10px; font-weight: 600; font-family: system-ui, sans-serif; color: var(--accent-text); background: var(--accent-soft); border: 1px solid var(--accent-border); border-radius: 3px; text-decoration: none; vertical-align: middle; font-variant-numeric: tabular-nums; }
+.note-ref { display: inline-flex; align-items: center; gap: 3px; padding: 0 5px; font-size: 10px; font-weight: 600; font-family: var(--font-sans); color: var(--accent-text); background: var(--accent-soft); border: 1px solid var(--accent-border); border-radius: var(--radius-sm); text-decoration: none; vertical-align: middle; font-variant-numeric: tabular-nums; }
 .note-ref svg { width: 10px; height: 10px; }
 a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--accent); }
 .note-ref.zero { color: var(--bad); background: color-mix(in srgb, var(--bad) 10%, transparent); border-color: color-mix(in srgb, var(--bad) 40%, transparent); cursor: default; }
-.campaign-tag { font-size: 10px; color: var(--text-dim); border: 1px solid var(--border); border-radius: 3px; padding: 0 5px; margin-left: 8px; }
+.campaign-tag { font-size: 10px; color: var(--text-dim); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0 5px; margin-left: 8px; }
 
 /* Status badges */
 
@@ -57,22 +57,22 @@ a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--acce
 .exp-row.selected td, .exp-row.selected:hover td { position: relative; z-index: 0; background: none; }
 .exp-row.selected td::before { content: ""; position: absolute; inset: 3px 0; z-index: -1; background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .exp-row.selected:hover td::before { background: color-mix(in srgb, var(--accent) 22%, transparent); }
-.exp-row.selected td:first-child::before { border-radius: 8px 0 0 8px; }
-.exp-row.selected td:last-child::before { border-radius: 0 8px 8px 0; }
+.exp-row.selected td:first-child::before { border-radius: var(--radius-lg) 0 0 var(--radius-lg); }
+.exp-row.selected td:last-child::before { border-radius: 0 var(--radius-lg) var(--radius-lg) 0; }
 #exp-selected { font-size: 11px; font-weight: 600; color: var(--accent-text); font-variant-numeric: tabular-nums; }
 .exp-name { font-weight: 600; color: var(--text-strong); }
 /* The description on hover: a fixed panel, large enough to read, that never
    widens a row or gets clipped by the table's scroll box. */
-.exp-note-tip { position: fixed; z-index: 1200; pointer-events: none; max-width: min(34rem, calc(100vw - 16px)); padding: 10px 13px; border: 1px solid var(--border-input); border-radius: 6px; background: var(--surface); color: var(--text); box-shadow: 0 8px 28px rgba(0,0,0,.28); font-family: system-ui, -apple-system, sans-serif; font-size: 14px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
+.exp-note-tip { position: fixed; z-index: 1200; pointer-events: none; max-width: min(34rem, calc(100vw - 16px)); padding: 10px 13px; border: 1px solid var(--border-input); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow-md); font-family: var(--font-sans); font-size: 14px; line-height: 1.45; white-space: normal; overflow-wrap: anywhere; }
 .exp-note-tip[hidden] { display: none; }
 .exp-manager-note.paused { color: var(--warn); }
-.exp-no-desc { font: inherit; font-size: 10px; color: var(--text-muted); background: none; border: 1px dashed var(--border-input); border-radius: 3px; padding: 0 5px; margin-left: 8px; cursor: pointer; vertical-align: middle; }
+.exp-no-desc { font: inherit; font-size: 10px; color: var(--text-muted); background: none; border: 1px dashed var(--border-input); border-radius: var(--radius-sm); padding: 0 5px; margin-left: 8px; cursor: pointer; vertical-align: middle; }
 .exp-no-desc:hover { color: var(--text); border-color: var(--accent); }
 .exp-manager-note { font-size: 11px; color: var(--text-muted); margin-left: 8px; max-width: 48ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: bottom; }
 /* Action cells stay table cells (the buttons flex inside a div), so they
    stretch to the row and its bottom border stays one line. */
 .btn-delete { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 27%, transparent); }
-.runs-tools td { padding: 6px 10px 6px 28px !important; background: var(--bg) !important; border-bottom: 1px solid var(--border); }
+.runs-tools td { padding: 6px 10px 6px 28px !important; background: transparent !important; border-bottom: 1px solid var(--border); }
 .btn-delete:hover { background: color-mix(in srgb, var(--bad) 9%, transparent); }
 
 /* Runs: rows of the experiments table, right after their experiment's row,
@@ -84,7 +84,7 @@ a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--acce
 .run-row td:first-child { overflow-wrap: anywhere; }
 .run-row:hover td { background: var(--btn-hover); }
 .runs-empty td { color: var(--text-muted); }
-.mono { font-family: monospace; font-size: 10px; }
+.mono { font-family: var(--font-code); font-size: 10px; }
 .combo-cell { color: var(--text-dim); }
 /* Zero width so a long combo ends in an ellipsis instead of widening the columns it spans. */
 .combo-clip { width: 0; min-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -97,22 +97,23 @@ a.note-ref:hover { background: var(--radio-checked-bg); border-color: var(--acce
 /* Job detail expand */
 .job-toggle { cursor: pointer; font-size: 10px; color: var(--text-dim); user-select: none; margin-right: 5px; }
 .job-detail-row td { padding: 0; border-bottom: 1px solid var(--border); }
-.job-detail-panel { padding: 8px 12px 10px 28px; background: var(--surface); display: flex; flex-direction: column; gap: 7px; }
+.job-detail-panel { padding: 8px 12px 10px 28px; background: var(--panel-fill); display: flex; flex-direction: column; gap: 7px; }
 .job-detail-section { display: flex; flex-wrap: wrap; gap: 14px; }
 .job-detail-item { display: flex; flex-direction: column; gap: 1px; }
 .job-detail-label { font-size: 9px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-dim); }
-.job-detail-value { font-size: 11px; color: var(--text); font-family: monospace; }
+.job-detail-value { font-size: 11px; color: var(--text); font-family: var(--font-code); }
 .job-detail-value.muted { color: var(--text-muted); }
-.job-cmd-block { font-family: monospace; font-size: 10px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: 3px; padding: 5px 8px; white-space: pre-wrap; word-break: break-all; max-height: 80px; overflow-y: auto; }
+.job-cmd-block { font-family: var(--font-code); font-size: 10px; color: var(--text); background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 5px 8px; white-space: pre-wrap; word-break: break-all; max-height: 80px; overflow-y: auto; }
 
 .count-cell { text-align: right; font-variant-numeric: tabular-nums; font-size: 12px; }
 #empty-msg { color: var(--text-muted); font-size: 13px; margin-top: 40px; text-align: center; }
-#empty-msg .run-cmd { display: inline-block; margin-top: 10px; padding: 7px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 5px; font-family: monospace; font-size: 12px; color: var(--text); text-align: left; white-space: pre; }
+#empty-msg .run-cmd { display: inline-block; margin-top: 10px; padding: 7px 12px; background: var(--panel-fill); border: 1px solid var(--border); border-radius: var(--radius-md); font-family: var(--font-code); font-size: 12px; color: var(--text); text-align: left; white-space: pre; }
 #empty-msg .run-label { font-size: 11px; color: var(--text-dim); margin-top: 14px; }
 #error-msg { color: var(--bad); font-size: 12px; margin-bottom: 10px; }
 
 /* Connection indicator */
 </style>
+<link rel="stylesheet" id="ml-theme" href="theme.css">
 <script src="chrome.js"></script>
 <script src="dialog.js"></script>
 <script src="viewmenu.js"></script>

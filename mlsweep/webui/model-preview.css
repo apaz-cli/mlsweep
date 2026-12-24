@@ -2,11 +2,11 @@
 .mp-root { width: 100%; display: flex; flex-direction: column; gap: 10px; font-size: 12px; }
 .mp-compact { gap: 6px; font-size: 11px; align-self: flex-start; }
 .mp-chips { display: flex; flex-wrap: wrap; gap: 4px; }
-.mp-chip { font-size: 11px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text-label); white-space: nowrap; }
+.mp-chip { font-size: 11px; padding: 2px 8px; border: 1px solid var(--border); border-radius: var(--radius-pill); background: var(--surface-2); color: var(--text-label); white-space: nowrap; }
 .mp-compact .mp-chip { font-size: 10px; padding: 1px 6px; }
 .mp-chip.mp-format { border-color: var(--accent-border); background: var(--accent-soft); color: var(--accent-text); font-weight: 600; }
 .mp-chip.mp-dtype { font-family: var(--font-mono); }
-.mp-section { border: 1px solid var(--border); border-radius: 5px; background: var(--surface); }
+.mp-section { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--panel-fill); }
 .mp-section > summary { cursor: pointer; padding: 6px 10px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .05em; color: var(--text-dim); user-select: none; }
 .mp-section > :not(summary) { margin: 0 10px 10px; }
 .mp-subtitle { font-size: 11px; font-weight: 600; color: var(--text-label); margin: 6px 0 3px; }
@@ -14,7 +14,7 @@
 .mp-kv td { padding: 2px 0; vertical-align: top; overflow-wrap: anywhere; }
 .mp-kv td:first-child { color: var(--text-dim); padding-right: 24px; max-width: 24em; }
 .mp-filterbar { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
-.mp-filter { flex: 1; max-width: 320px; padding: 4px 8px; border: 1px solid var(--border-input); border-radius: 4px; font-size: 12px; background: var(--btn-bg); color: var(--text); }
+.mp-filter { flex: 1; max-width: 320px; padding: 4px 8px; border: 1px solid var(--border-input); border-radius: var(--radius-md); font-size: 12px; background: var(--btn-bg); color: var(--text); }
 .mp-filter:focus { outline: none; border-color: var(--accent); }
 .mp-note { font-size: 11px; color: var(--text-muted); padding: 2px 0; }
 .mp-tlist { font-family: var(--font-mono); font-size: 11px; max-height: 60vh; overflow: auto; }

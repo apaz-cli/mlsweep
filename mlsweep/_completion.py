@@ -23,7 +23,7 @@ COMMANDS = (
     "manager", "run", "worker", "lint", "gen_makefile", "watch", "fetch", "best", "wait", "status", "doctor",
     "ls", "logs", "metrics", "export", "code", "cancel", "retry", "reschedule", "history", "rename", "move", "purge", "gc",
     "delete", "resume", "optimize", "controls", "stop", "pause", "unpause", "workers", "scheduler", "campaign", "notes",
-    "capture", "sql", "complain", "context", "completion", "docs", "version", "help",
+    "capture", "sql", "theme", "complain", "context", "completion", "docs", "version", "help",
 )
 
 # Subcommands whose first positional argument is an experiment ID.
@@ -40,6 +40,7 @@ _SUBCOMMANDS = {
     "export": ("tensorboard", "wandb"),
     "notes": ("clone", "lint"),
     "capture": ("this", "on", "off", "status", "ls", "show", "search", "export", "import"),
+    "theme": ("ls", "guide", "show", "save", "image", "check", "set", "rm"),
 }
 
 _DOC_TOPICS = ("readme", "sweep_configuration", "mlsweep", "examples", "notes", "traces", "skill")

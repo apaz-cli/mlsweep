@@ -3788,6 +3788,9 @@ def create_app(
     from mlsweep._manager_code import code_routes
     from mlsweep._manager_code_read import code_read_routes
     from mlsweep._manager_outputs import outputs_routes
+    from mlsweep._manager_themes import add_theme_routes
+    # Before the static routes, which would otherwise serve /static/theme.css.
+    add_theme_routes(app)
     app.add_routes(routes)
     app.add_routes(code_routes)
     app.add_routes(code_read_routes)

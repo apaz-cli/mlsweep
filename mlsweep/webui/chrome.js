@@ -112,7 +112,7 @@ function showLoginProblem(message) {
   box.setAttribute("role", "alert");
   box.textContent = message;
   box.style.cssText = "position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:1000;max-width:90vw;"
-    + "padding:10px 14px;border:1px solid var(--bad);border-radius:6px;background:var(--surface);color:var(--text);font-size:13px";
+    + "padding:10px 14px;border:1px solid var(--bad);border-radius:var(--radius-lg);background:var(--surface);color:var(--text);font-size:13px";
   document.body.append(box);
 }
 
@@ -231,8 +231,154 @@ function modeForPath(path) {
   return dot > 0 ? CM_MODES[base.slice(dot + 1).toLowerCase()] || null : null;
 }
 
+// A painter's palette: the theme menu's button.
+const THEME_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"><path d="M8 1.5a6.5 6.5 0 1 0 0 13c1 0 1.5-.6 1.5-1.4 0-.9-.8-1.2-.8-2 0-.7.6-1.1 1.3-1.1h1.6a2.9 2.9 0 0 0 2.9-2.9C14.5 4 11.6 1.5 8 1.5z"/><circle cx="4.8" cy="7.2" r=".9"/><circle cx="6.8" cy="4.4" r=".9"/><circle cx="10.2" cy="4.6" r=".9"/></svg>';
+
 // A panel with its left part marked: the glyph for showing and hiding a side panel.
 const PANEL_ICON = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M5.5 2.5v11"/></svg>';
+
+// The theme.  Each browser picks light or dark (setting "theme").  The colors
+// come from a theme stylesheet that every page links as <link id="ml-theme"
+// href="theme.css"> after its own styles: the manager's theme (`mlsweep theme
+// set`), or the one this browser picked (setting "theme_name").  ?theme=NAME in
+// the address shows NAME on this page only, to try one.  The manager says over
+// /ws/theme when a theme changes, and the page reloads the stylesheet.  Whatever
+// a page colors from script (charts, graphs, terminals) it redraws on the
+// "mlthemechange" event, reading colors through color() and series().
+const MLTheme = (() => {
+  const root = document.documentElement;
+  let link = document.getElementById("ml-theme");
+  const tryName = new URL(location.href).searchParams.get("theme");
+  let version = "";
+
+  const picked = () => tryName || MLPrefs.get("theme_name") || "";
+  function href() {
+    const q = new URLSearchParams();
+    if (picked()) q.set("name", picked());
+    if (version) q.set("v", version);
+    return "theme.css" + (q.size ? "?" + q : "");
+  }
+
+  // Colors read so far, forgotten on every theme change.  This listener is
+  // the first, as chrome.js loads before the pages' scripts.
+  const colors = new Map();
+  document.addEventListener("mlthemechange", () => colors.clear());
+  const changed = () => document.dispatchEvent(new Event("mlthemechange"));
+
+  // Load the stylesheet for the current choice.  The new sheet replaces the old
+  // only once it has loaded, so the page never shows unstyled in between.
+  function load() {
+    if (!link) return;
+    const next = href();
+    if (link.getAttribute("href") === next) return;
+    const fresh = link.cloneNode();
+    fresh.href = next;
+    fresh.onload = () => { if (link !== fresh) { link.remove(); link = fresh; } changed(); };
+    fresh.onerror = () => fresh.remove();
+    link.after(fresh);
+  }
+  if (link && picked()) link.href = href();   // now, in <head>, before the first paint
+
+  // Put a stylesheet the page adds later (dialog.js's, a library's) before the
+  // theme, so the theme's rules still win.
+  function addStyle(node) {
+    if (link && link.isConnected) link.before(node); else document.head.append(node);
+  }
+
+  // Variable *name* as written, for what is not a color (a font list).
+  const value = name => getComputedStyle(document.body || root).getPropertyValue(name).trim();
+
+  // The color of variable *name* (e.g. "--accent") as "rgb(r, g, b)" or
+  // "rgba(…)": variables can hold color-mix() and other forms that charts and
+  // canvases do not understand.  "" if the variable is unset.  With *alpha*,
+  // the color at that opacity.
+  let probe = null, ctx = null;
+  function color(name, alpha = 1) {
+    if (alpha !== 1) {
+      const m = color(name).match(/[\d.]+/g);
+      return m ? `rgba(${m[0]}, ${m[1]}, ${m[2]}, ${+((m[3] ?? 1) * alpha).toFixed(3)})` : "";
+    }
+    const key = (root.getAttribute("data-theme") || "") + name;
+    if (colors.has(key)) return colors.get(key);
+    const host = document.body || root;
+    let out = "";
+    if (getComputedStyle(host).getPropertyValue(name).trim()) {
+      if (!probe) probe = Object.assign(document.createElement("i"), { hidden: true });
+      host.append(probe);
+      probe.style.color = `var(${name})`;
+      const css = getComputedStyle(probe).color;
+      probe.remove();
+      ctx ||= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = css;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      out = a === 255 ? `rgb(${r}, ${g}, ${b})` : `rgba(${r}, ${g}, ${b}, ${+(a / 255).toFixed(3)})`;
+    }
+    colors.set(key, out);
+    return out;
+  }
+
+  // The chart series colors, --series-1 onward, as many as the theme sets.
+  function series() {
+    const out = [];
+    for (let i = 1; i <= 20; i++) {
+      const c = color(`--series-${i}`);
+      if (!c) break;
+      out.push(c);
+    }
+    return out.length ? out : [color("--accent")];
+  }
+
+  // The color at *t* (0 to 1) from --seq-lo to --seq-hi.
+  function ramp(t) {
+    const nums = c => (c.match(/[\d.]+/g) || []).map(Number);
+    const [lo, hi] = [nums(color("--seq-lo")), nums(color("--seq-hi"))];
+    if (lo.length < 3 || hi.length < 3) return color("--accent");
+    const mix = i => Math.round(lo[i] + (hi[i] - lo[i]) * t);
+    return `rgb(${mix(0)}, ${mix(1)}, ${mix(2)})`;
+  }
+
+  // Light or dark, as this browser last chose (dark unless it chose light).
+  const isDark = () => root.getAttribute("data-theme") === "dark";
+  function setAppearance(dark, save) {
+    root.setAttribute("data-theme", dark ? "dark" : "light");
+    if (save) { MLPrefs.set("theme", dark ? "dark" : "light"); changed(); }
+  }
+  setAppearance(MLPrefs.get("theme") !== "light", false);   // now, so a light page never flashes dark
+  // Which page this is, for a theme's html[data-page=logs] rules.
+  root.setAttribute("data-page", location.pathname.split("/").pop().replace(/\.html$/, "") || "experiments");
+
+  // Pick theme *name* for this browser ("" follows the manager's).
+  function pick(name) {
+    if (name) MLPrefs.set("theme_name", name); else MLPrefs.remove("theme_name");
+    load();
+  }
+
+  // Follow the manager's theme changes.  The first message only says where
+  // things stand; later ones mean a theme file or the manager's choice changed.
+  function watch() {
+    if (!link || !TOKEN) return;
+    let wait = 1000;
+    const open = () => {
+      const ws = new WebSocket(wsURL("/ws/theme"));
+      ws.onopen = () => { wait = 1000; };
+      ws.onmessage = e => {
+        let v;
+        try { v = JSON.parse(e.data).version; } catch { return; }
+        if (!v || v === version) return;
+        const first = !version;
+        version = v;
+        if (!first) load();
+      };
+      ws.onclose = () => { setTimeout(open, wait); wait = Math.min(wait * 2, 30000); };
+    };
+    open();
+  }
+  window.addEventListener("DOMContentLoaded", watch);
+
+  return { color, value, series, ramp, isDark, setAppearance, pick, picked, tryName, addStyle };
+})();
 
 const MLChrome = (() => {
   // [page, label, palette glyph]: the nav bar and the command palette both list these.
@@ -248,16 +394,13 @@ const MLChrome = (() => {
   function ready() { root.classList.remove("booting"); }
   if (root.classList.contains("booting")) setTimeout(ready, 1500);
 
-  function showTheme(dark) {
-    if (dark) root.setAttribute("data-theme", "dark"); else root.removeAttribute("data-theme");
+  function showTheme() {
     const btn = document.getElementById("theme-toggle");
     if (btn) {
-      btn.textContent = dark ? "☀" : "☾";
-      btn.title = dark ? "Switch to light mode" : "Switch to dark mode";
+      btn.textContent = MLTheme.isDark() ? "☀" : "☾";
+      btn.title = MLTheme.isDark() ? "Switch to light mode" : "Switch to dark mode";
     }
   }
-  const prefersDark = () => MLPrefs.get("theme") !== "light";
-  showTheme(prefersDark());   // now, in <head>, so a light page never flashes dark
 
   // The left sidebar's saved width and collapsed state, also now: the page
   // scripts that wire up the sidebar (sidebar() below) run after the first
@@ -288,7 +431,7 @@ const MLChrome = (() => {
     const bar = document.querySelector("nav[data-page]");
     const extras = [...bar.children];
     const logo = make("img", { src: "/static/favicon.ico", width: 28, height: 28, alt: "",
-                               style: "border-radius:3px;flex-shrink:0;margin-left:-8px;margin-right:4px" });
+                               style: "border-radius:var(--radius-sm);flex-shrink:0;margin-left:-8px;margin-right:4px" });
     const links = PAGES.map(([page, label]) => {
       const a = page === bar.dataset.page
         ? make("a", { className: "nav-link active", href: "#" })
@@ -299,18 +442,49 @@ const MLChrome = (() => {
       return a;
     });
     const btn = make("button", { id: "theme-toggle" });
+    const pickBtn = make("button", { id: "theme-pick", className: "ghost-btn", type: "button", title: "Theme" });
+    pickBtn.innerHTML = THEME_ICON;
+    pickBtn.addEventListener("click", () => themeMenu(pickBtn));
     const searchBtn = make("button", { id: "palette-open", className: "nav-search-btn", type: "button",
                                        title: "Search runs, experiments, notes and docs" });
     searchBtn.innerHTML = `<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="7" cy="7" r="4.75"/><path d="m10.5 10.5 3 3"/></svg><span class="nav-label">Search</span> <kbd>${/Mac|iPhone|iPad/.test(navigator.platform || "") ? "⌘K" : "Ctrl K"}</kbd>`;
     bar.replaceChildren(logo, ...links, make("span", { className: "nav-spacer" }),
-                        searchBtn, ...(extras.length ? extras : [connIndicator()]), btn);
-    showTheme(prefersDark());
+                        searchBtn, ...(extras.length ? extras : [connIndicator()]), pickBtn, btn);
+    showTheme();
     btn.addEventListener("click", () => {
-      const dark = root.getAttribute("data-theme") !== "dark";
-      MLPrefs.set("theme", dark ? "dark" : "light");
-      showTheme(dark);
-      document.dispatchEvent(new Event("mlthemechange"));
+      MLTheme.setAppearance(!MLTheme.isDark(), true);
+      showTheme();
     });
+  }
+
+  // The theme menu: the manager's theme, or one for this browser only.
+  async function themeMenu(anchor) {
+    let info;
+    try { info = await api("/api/themes"); } catch (e) { mlAlert(`Could not list themes: ${e.message}`); return; }
+    const mine = MLTheme.picked();
+    const box = anchor.getBoundingClientRect();
+    const item = (label, name, hint) => ({
+      label, hint: (name === mine ? "✓ " : "") + (hint || ""),
+      run: () => MLTheme.pick(name),
+    });
+    const items = [
+      { title: "Theme for this browser" },
+      item(`The manager's (${info.active})`, "", ""),
+      "-",
+      ...info.themes.map(t => item(t.name, t.name, t.builtin ? "" : "saved")),
+    ];
+    if (MLTheme.tryName) items.push("-", { label: `Showing ${MLTheme.tryName} from the address`, disabled: true });
+    if (mine && mine !== info.active && info.themes.some(t => t.name === mine)) {
+      items.push("-", {
+        label: `Make ${mine} the manager's theme`,
+        title: "Every browser that follows the manager's theme switches to it",
+        run: async () => {
+          try { await apiJSON("/api/themes", "PUT", { active: mine }); MLTheme.pick(""); }
+          catch (e) { mlAlert(`Could not set the theme: ${e.message}`); }
+        },
+      });
+    }
+    mlMenuAt(box.right - 220, box.bottom + 4, items);
   }
 
   const pageName = () => document.querySelector("nav[data-page]")?.dataset.page || "page";

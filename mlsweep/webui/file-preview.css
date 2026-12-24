@@ -2,7 +2,7 @@
    Table rules start at .fp-table-root so a note's own table styles do not override them. */
 .fp-table-root { display: flex; flex-direction: column; gap: 6px; min-height: 0; width: 100%; }
 .fp-note { font-size: 11px; color: var(--text-muted); }
-.fp-table-scroll { overflow: auto; max-height: 75vh; border: 1px solid var(--border); border-radius: 4px; background: var(--plot-bg); }
+.fp-table-scroll { overflow: auto; max-height: 75vh; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--plot-bg); }
 .fp-table-root .fp-table { border-collapse: collapse; font-family: var(--font-mono); font-size: 11px; color: var(--text); }
 .fp-table-root .fp-table th, .fp-table-root .fp-table td { padding: 3px 10px; border: none; border-bottom: 1px solid var(--border); white-space: nowrap; max-width: 40em; overflow: hidden; text-overflow: ellipsis; text-align: left; }
 .fp-table-root .fp-table th { position: sticky; top: 0; z-index: 1; background: var(--surface-2, var(--plot-bg)); color: var(--text-strong); font-weight: 600; cursor: pointer; user-select: none; }
@@ -12,8 +12,8 @@
 .fp-table-root .fp-table tbody tr:hover { background: var(--btn-hover); }
 .fp-table-root .fp-table .fp-num { text-align: right; }
 .fp-table-root .fp-table .fp-rownum { color: var(--text-muted); text-align: right; cursor: default; }
-.fp-more { align-self: flex-start; font-size: 11px; padding: 3px 10px; border: 1px solid var(--border-input); border-radius: 4px; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; }
+.fp-more { align-self: flex-start; font-size: 11px; padding: 3px 10px; border: 1px solid var(--border-input); border-radius: var(--radius-md); background: var(--btn-bg); color: var(--btn-text); cursor: pointer; }
 .fp-more:hover { background: var(--btn-hover); }
-.fp-video { display: block; max-width: 100%; max-height: 75vh; border-radius: 4px; background: #000; }
+.fp-video { display: block; max-width: 100%; max-height: 75vh; border-radius: var(--radius-md); background: #000; } /* fixed color: video letterboxing */
 .fp-audio { display: block; width: 100%; max-width: 560px; }
-.fp-pdf { display: block; width: 100%; height: 75vh; border: 1px solid var(--border); border-radius: 4px; background: var(--plot-bg); }
+.fp-pdf { display: block; width: 100%; height: 75vh; border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--plot-bg); }

@@ -2,21 +2,21 @@
 (function () {
   const css = `
 .ml-dialog-backdrop {
-  position: fixed; inset: 0; background: rgba(0,0,0,0.45);
+  position: fixed; inset: 0; background: var(--backdrop);
   display: flex; align-items: center; justify-content: center; z-index: 1000;
   animation: ml-fade-in 0.1s ease;
 }
 @keyframes ml-fade-in { from { opacity: 0; } to { opacity: 1; } }
 .ml-dialog {
   background: var(--surface); border: 1px solid var(--border);
-  border-radius: 8px; padding: 20px 24px; width: 340px; max-width: 95vw;
+  border-radius: var(--radius-lg); padding: 20px 24px; width: 340px; max-width: 95vw;
   display: flex; flex-direction: column; gap: 16px;
   animation: ml-slide-in 0.1s ease;
 }
 @keyframes ml-slide-in { from { transform: translateY(-6px); opacity: 0; } to { transform: none; opacity: 1; } }
 .ml-dialog-message {
   font-size: 13px; color: var(--text); line-height: 1.5; white-space: pre-wrap;
-  font-family: system-ui, -apple-system, sans-serif;
+  font-family: var(--font-sans);
 }
 .ml-dialog.ml-dialog-wide { width: min(560px, 95vw); }
 .ml-prompt-body { display: flex; flex-direction: column; gap: 5px; }
@@ -24,12 +24,12 @@
 .ml-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 /* mlHoverTip: a description that appears next to what it belongs to */
-.ml-hover-tip { position: fixed; z-index: 1200; pointer-events: none; max-width: min(34rem, calc(100vw - 16px)); padding: 8px 11px; border: 1px solid var(--border-input); border-radius: 6px; background: var(--surface); color: var(--text); box-shadow: 0 8px 28px rgba(0,0,0,.28); font-family: system-ui, -apple-system, sans-serif; font-size: 12.5px; line-height: 1.45; white-space: pre-line; overflow-wrap: anywhere; }
+.ml-hover-tip { position: fixed; z-index: 1200; pointer-events: none; max-width: min(34rem, calc(100vw - 16px)); padding: 8px 11px; border: 1px solid var(--border-input); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow-md); font-family: var(--font-sans); font-size: 12.5px; line-height: 1.45; white-space: pre-line; overflow-wrap: anywhere; }
 .ml-hover-tip[hidden] { display: none; }
 .ml-hover-tip.placeholder { color: var(--text-muted); font-style: italic; }
 .ml-btn {
-  font-size: 12px; padding: 5px 14px; border-radius: 4px; cursor: pointer;
-  font-family: system-ui, -apple-system, sans-serif;
+  font-size: 12px; padding: 5px 14px; border-radius: var(--radius-md); cursor: pointer;
+  font-family: var(--font-sans);
 }
 .ml-btn-cancel {
   border: 1px solid var(--border); background: var(--btn-bg); color: var(--btn-text);
@@ -47,14 +47,14 @@
 
 /* mlPick: a searchable list instead of typing an ID */
 .ml-dialog.ml-pick { width: 520px; gap: 10px; padding: 16px 18px 14px; }
-.ml-pick-search { width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 13px; border: 1px solid var(--border-input); border-radius: 5px; background: var(--btn-bg); color: var(--text); outline: none; }
+.ml-pick-search { width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 13px; border: 1px solid var(--border-input); border-radius: var(--radius-md); background: var(--btn-bg); color: var(--text); outline: none; }
 .ml-pick-search:focus { border-color: var(--accent, var(--radio-checked-border)); }
 .ml-pick-list { max-height: min(52vh, 440px); overflow-y: auto; margin: 0 -6px; padding: 0 6px; }
 .ml-pick-group { font-size: 10px; font-weight: 700; color: var(--text-dim); text-transform: uppercase; letter-spacing: .06em; padding: 10px 8px 4px; }
-.ml-pick-item { display: flex; align-items: baseline; gap: 10px; padding: 6px 8px; border-radius: 5px; cursor: pointer; font-family: system-ui, -apple-system, sans-serif; }
+.ml-pick-item { display: flex; align-items: baseline; gap: 10px; padding: 6px 8px; border-radius: var(--radius-md); cursor: pointer; font-family: var(--font-sans); }
 .ml-pick-item .l { font-size: 12.5px; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
 .ml-pick-item .s { font-size: 11px; color: var(--text-muted); white-space: nowrap; flex-shrink: 0; }
-.ml-pick-item .mono { font-family: ui-monospace, monospace; font-size: 11.5px; }
+.ml-pick-item .mono { font-family: var(--font-code); font-size: 11.5px; }
 .ml-pick-item.on { background: var(--radio-checked-bg); }
 .ml-pick-item.on .l { color: var(--radio-checked-color); }
 .ml-pick-item.disabled { opacity: .45; cursor: default; }
@@ -62,8 +62,8 @@
 .ml-pick-hint { font-size: 10.5px; color: var(--text-muted); }
 
 /* mlContextMenu: what a right-click offers */
-.ml-ctx { position: fixed; z-index: 1100; min-width: 210px; max-width: 340px; background: var(--surface); border: 1px solid var(--border-input); border-radius: 7px; box-shadow: 0 8px 28px rgba(0,0,0,.28); padding: 4px; font-family: system-ui, -apple-system, sans-serif; animation: ml-fade-in 0.08s ease; }
-.ml-ctx-item { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; background: none; border: 0; border-radius: 4px; padding: 6px 10px; font-size: 12.5px; color: var(--text); cursor: pointer; }
+.ml-ctx { position: fixed; z-index: 1100; min-width: 210px; max-width: 340px; background: var(--surface); border: 1px solid var(--border-input); border-radius: var(--radius-lg); box-shadow: var(--shadow-md); padding: 4px; font-family: var(--font-sans); animation: ml-fade-in 0.08s ease; }
+.ml-ctx-item { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; background: none; border: 0; border-radius: var(--radius-md); padding: 6px 10px; font-size: 12.5px; color: var(--text); cursor: pointer; }
 .ml-ctx-item:hover, .ml-ctx-item.on { background: var(--btn-hover); }
 .ml-ctx-item .l { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ml-ctx-item .h { font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
@@ -81,7 +81,7 @@ a.ml-ctx-item { text-decoration: none; box-sizing: border-box; }
 
   const styleEl = document.createElement("style");
   styleEl.textContent = css;
-  document.head.appendChild(styleEl);
+  MLTheme.addStyle(styleEl);   // before the theme, so a theme can restyle dialogs
 
   function showDialog({ message, buttons, extraContent = null, onExtraKeydown = null,
                         dialogClass = "", focusEl = null }) {
@@ -178,7 +178,7 @@ a.ml-ctx-item { text-decoration: none; box-sizing: border-box; }
     input.value = defaultValue;
     input.placeholder = placeholder;
     input.style.cssText = "width:100%;padding:6px 8px;font-size:13px;border:1px solid var(--border-input);"
-      + "border-radius:4px;background:var(--btn-bg);color:var(--text);outline:none;box-sizing:border-box;"
+      + "border-radius:var(--radius-md);background:var(--btn-bg);color:var(--text);outline:none;box-sizing:border-box;"
       + (multiline ? "resize:vertical;font-family:inherit;line-height:1.4;" : "");
     // A textarea does not fit the default width, and a mouse is not the only way
     // to save, so a multi-line prompt widens its dialog and says how.

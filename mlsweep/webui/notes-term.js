@@ -32,14 +32,21 @@ function termTheme() {
     ansi["bright" + n[0].toUpperCase() + n.slice(1)] = nbCssVar(`--ansi-bright-${n}`);
   }
   return {
-    background: nbCssVar("--doc-bg") || "#1f1f1f", foreground: nbCssVar("--text") || "#ddd",
-    cursor: nbCssVar("--text-strong") || "#fff", cursorAccent: nbCssVar("--doc-bg") || "#1f1f1f",
-    selectionBackground: (nbCssVar("--radio-checked-border") || "#4c9be8") + "55",
+    // Clear: the note area behind it (--doc-bg, at --panel-opacity) is its background.
+    background: "transparent", foreground: nbCssVar("--text"),
+    cursor: nbCssVar("--text-strong"), cursorAccent: nbCssVar("--surface"),
+    selectionBackground: MLTheme.color("--radio-checked-border", 0.33),
     ...ansi,
   };
 }
+// The theme's --font-mono.  The icon font goes first; it only covers icons.
+const termFont = () => '"mlsweep Nerd Symbols", ' + MLTheme.value("--font-mono");
 document.addEventListener("mlthemechange", () => {
-  for (const t of S.tabs) if (t.type === "term" && t.term && t.term.x) t.term.x.options.theme = termTheme();
+  for (const t of S.tabs) if (t.type === "term" && t.term && t.term.x) {
+    t.term.x.options.theme = termTheme();
+    t.term.x.options.fontFamily = termFont();
+    fitTerm(t);   // another font has other cell sizes
+  }
 });
 
 // Open a new terminal (optionally starting one of terminals.json's *command*s) as a tab in the focused group.
@@ -103,10 +110,10 @@ async function renderTermView(view, t) {
 function startTerm(t) {
   const T = t.term;
   const x = new Terminal({
-    cursorBlink: true, allowProposedApi: true, scrollback: 10000, theme: termTheme(),
+    cursorBlink: true, allowProposedApi: true, allowTransparency: true, scrollback: 10000, theme: termTheme(),
     // Answer "how big are you in pixels / cells" (CSI 14t, 16t, 18t), which image previewers ask.
     windowOptions: { getWinSizePixels: true, getCellSizePixels: true, getWinSizeChars: true },
-    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", "mlsweep Nerd Symbols", monospace', fontSize: 13,
+    fontFamily: termFont(), fontSize: 13,
   });
   T.x = x;
   T.fit = new FitAddon.FitAddon();

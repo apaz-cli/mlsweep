@@ -1,5 +1,5 @@
 const _urlParams = new URLSearchParams(location.search);
-document.addEventListener("mlthemechange", () => { if (DATA) buildActiveChart(); });
+document.addEventListener("mlthemechange", () => { if (DATA) { buildFilters(); buildActiveChart(); } });
 const INIT_EXP = _urlParams.get("experiment") || "";
 const INIT_RUN = _urlParams.get("run") || "";
 // The rest of the view, as syncUrl writes it.  It applies to INIT_EXP's first load.
@@ -21,18 +21,8 @@ MLChrome.sidebar(document.getElementById("sidebar"));
 
 // ── Constants & state (from visualize.py verbatim) ────────────────────────────
 
-const PALETTE_LIGHT = [
-  "#2563eb", "#ea580c", "#16a34a", "#dc2626", "#7c3aed",
-  "#a16207", "#db2777", "#475569", "#65a30d", "#0891b2",
-  "#60a5fa", "#fb923c", "#4ade80", "#f87171", "#a78bfa",
-];
-const PALETTE_DARK = [
-  "#60a5fa", "#fb923c", "#4ade80", "#f87171", "#c084fc",
-  "#facc15", "#f472b6", "#94a3b8", "#a3e635", "#22d3ee",
-  "#93c5fd", "#fdba74", "#86efac", "#fca5a5", "#d8b4fe",
-];
-const currentPalette = () =>
-  document.documentElement.getAttribute("data-theme") === "dark" ? PALETTE_DARK : PALETTE_LIGHT;
+// The chart colors are the theme's (--series-1 onward).
+const currentPalette = () => MLTheme.series();
 
 let DATA         = null;  // experiment metadata (dims, runs, metricNames, subDims)
 let METRIC_CACHE = {};    // metric_name → {run_hash: {steps, values}}, loaded on demand
@@ -155,9 +145,10 @@ function integerTicks(xs) {
   return hi - lo <= 10 ? { dtick: 1 } : {};
 }
 
-function cssVar(name) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-}
+// The theme's color *name* in a form Plotly reads.
+const cssVar = name => MLTheme.color(name);
+// A run with no color of its own.
+const noColor = () => MLTheme.color("--text-muted");
 
 // Exponential moving average; treats null/non-finite values as gaps.
 function ema(vals, alpha) {
@@ -180,13 +171,8 @@ function colorMap(dimValues) {
   return m;
 }
 
-// Interpolate blue (#1565C0) → red (#C62828).
-function lerpColor(t) {
-  const r = Math.round(0x15 + (0xC6 - 0x15) * t);
-  const g = Math.round(0x65 + (0x28 - 0x65) * t);
-  const b = Math.round(0xC0 + (0x28 - 0xC0) * t);
-  return `rgb(${r},${g},${b})`;
-}
+// The theme's heat-map color at *t*, from --seq-lo (0) to --seq-hi (1).
+const lerpColor = t => MLTheme.ramp(t);
 
 // Return a run-ID → color map based on each run's final value of metricName.
 function metricColorsForRuns(runs, metricName) {
@@ -198,7 +184,7 @@ function metricColorsForRuns(runs, metricName) {
     return null;
   });
   const finite = finals.filter(v => v !== null);
-  if (!finite.length) return new Map(runs.map(r => [r.hash, "#888"]));
+  if (!finite.length) return new Map(runs.map(r => [r.hash, noColor()]));
   const lo = Math.min(...finite), hi = Math.max(...finite);
   return new Map(runs.map((r, i) => {
     const v = finals[i];
@@ -282,18 +268,18 @@ function buildCurvesChart() {
 
   if (isMetricColor) {
     const colorMap_ = metricColorsForRuns(DATA.runs, colorBy.slice(3));
-    getColor        = r     => colorMap_.get(r.hash) || "#888";
+    getColor        = r     => colorMap_.get(r.hash) || noColor();
     getGroup        = r     => r.hash;
     showLegendFor   = ()    => false;
   } else {
     const cmap      = colorMap(DATA.dims[colorBy] || []);
     const firstSeen = new Set();
-    getColor  = r => cmap[r.combo[colorBy]] || "#888";
+    getColor  = r => cmap[r.combo[colorBy]] || noColor();
     getGroup  = r => String(r.combo[colorBy]);
     showLegendFor   = group => { const f = !firstSeen.has(group); if (f) firstSeen.add(group); return f; };
   }
 
-  const plotBg   = cssVar("--plot-bg");
+  const plotBg   = cssVar("--plot-fill");
   const plotGrid = cssVar("--plot-grid");
   const plotText = cssVar("--plot-text");
 
@@ -350,8 +336,8 @@ function buildCurvesChart() {
     margin: { t: 20, r: 20, b: 50, l: 60 },
     xaxis: { title: "step", gridcolor: plotGrid, color: plotText, ...integerTicks(lineTraces.flatMap(t => t.x.length ? [t.x[0], t.x[t.x.length - 1]] : [])) },
     yaxis: { title: metric, gridcolor: plotGrid, color: plotText, autorange: true },
-    paper_bgcolor: plotBg, plot_bgcolor: plotBg,
-    legend: { groupclick: "toggleitem", itemdoubleclick: false, font: { size: 11, color: plotText },
+    font: { family: MLTheme.value("--font-sans") }, paper_bgcolor: plotBg, plot_bgcolor: "transparent",
+    legend: { bgcolor: "transparent", groupclick: "toggleitem", itemdoubleclick: false, font: { size: 11, color: plotText },
               title: isMetricColor ? undefined : { text: colorBy, font: { size: 11, color: plotText } } },
     hovermode: "closest",
   }, { responsive: true, scrollZoom: true, displaylogo: false });
@@ -459,7 +445,7 @@ function syncSelectedOverlay() {
     if (at >= 0) Plotly.deleteTraces(gd, at);
     return;
   }
-  const color = _chartRunColors[i] || "#888";
+  const color = _chartRunColors[i] || noColor();
   if (at >= 0) {
     Plotly.restyle(gd, { x: [gd.data[i].x], y: [gd.data[i].y], "line.color": color }, [at]);
   } else {
@@ -473,7 +459,7 @@ function applyCurveStyles() {
   const gd = document.getElementById("chart-curves");
   if (!n || !gd.data || gd.data.length < 2 * n) return;
   const st = _chartRunHashes.map(curveStyle);
-  const colors = st.map((x, i) => withAlpha(_chartRunColors[i] || "#888", x.alpha));
+  const colors = st.map((x, i) => withAlpha(_chartRunColors[i] || noColor(), x.alpha));
   const widths = st.map(x => x.width);
   // One pass over the lines and their end dots, and none when nothing changed.
   const key = colors.join() + "|" + widths.join();
@@ -635,7 +621,7 @@ function renderCrumbs(r) {
       + `<button class="crumb-x" title="Stop picking out these runs" aria-label="Stop picking out these runs" ${act("setSelectedGroup", null)}>×</button></span>`;
   }
   if (r) {
-    const color = _chartRunColors[_chartRunHashes.indexOf(r.hash)] || "#888";
+    const color = _chartRunColors[_chartRunHashes.indexOf(r.hash)] || noColor();
     const job = JOBS.get(r.hash);
     const settings = orderedComboEntries(r.combo, null).map(([k, v]) => `${k}=${v}`).join("  ");
     const tip = [r.name !== r.hash ? r.hash : "", settings].filter(Boolean).join("\n");
@@ -840,13 +826,13 @@ document.addEventListener("keydown", e => {
 
 function buildSensitivityChart() {
   const runs    = visibleRuns();
-  const plotBg  = cssVar("--plot-bg");
+  const plotBg  = cssVar("--plot-fill");
   const plotText = cssVar("--plot-text");
   const plotGrid = cssVar("--plot-grid");
 
   const effects = computeDimEffects(runs);
   if (!effects.length) {
-    Plotly.react("chart-sensitivity", [], { paper_bgcolor: plotBg, plot_bgcolor: plotBg }, { responsive: true, displaylogo: false });
+    Plotly.react("chart-sensitivity", [], { font: { family: MLTheme.value("--font-sans") }, paper_bgcolor: plotBg, plot_bgcolor: "transparent" }, { responsive: true, displaylogo: false });
     document.getElementById("status").textContent = "No data";
     return;
   }
@@ -937,8 +923,8 @@ function buildSensitivityChart() {
       color: plotText,
       tickfont: { size: 11 },
     },
-    paper_bgcolor: plotBg, plot_bgcolor: plotBg,
-    legend: { font: { size: 10, color: plotText } },
+    font: { family: MLTheme.value("--font-sans") }, paper_bgcolor: plotBg, plot_bgcolor: "transparent",
+    legend: { bgcolor: "transparent", font: { size: 10, color: plotText } },
     annotations,
     title: {
       text: "Dimension sensitivity — ranked by effect size (top = most impact)",
@@ -957,7 +943,7 @@ function buildOptimizationChart() {
   if (!DATA) return;
   dirtyTabs.delete("optimization");
 
-  const plotBg   = cssVar("--plot-bg");
+  const plotBg   = cssVar("--plot-fill");
   const plotGrid = cssVar("--plot-grid");
   const plotText = cssVar("--plot-text");
 
@@ -971,7 +957,7 @@ function buildOptimizationChart() {
   if (!withData.length) {
     Plotly.react("opt-bestsofar", [], {
       margin: { t: 20, r: 20, b: 40, l: 50 },
-      paper_bgcolor: plotBg, plot_bgcolor: plotBg,
+      font: { family: MLTheme.value("--font-sans") }, paper_bgcolor: plotBg, plot_bgcolor: "transparent",
       annotations: [{ text: "No metric data yet", showarrow: false,
         font: { color: plotText, size: 13 }, xref: "paper", yref: "paper", x: 0.5, y: 0.5 }],
     }, { responsive: true, displaylogo: false });
@@ -1012,8 +998,8 @@ function buildOptimizationChart() {
     margin: { t: 16, r: 20, b: 48, l: 60 },
     xaxis: { title: "trial", gridcolor: plotGrid, color: plotText, ...integerTicks(trialNums) },
     yaxis: { title: metric, gridcolor: plotGrid, color: plotText },
-    paper_bgcolor: plotBg, plot_bgcolor: plotBg,
-    legend: { font: { size: 11, color: plotText }, x: 1, xanchor: "right", y: 1 },
+    font: { family: MLTheme.value("--font-sans") }, paper_bgcolor: plotBg, plot_bgcolor: "transparent",
+    legend: { bgcolor: "transparent", font: { size: 11, color: plotText }, x: 1, xanchor: "right", y: 1 },
     hovermode: "closest",
   }, { responsive: true, displaylogo: false });
 
@@ -1054,7 +1040,7 @@ function buildOptimizationChart() {
       title: { text: `${e.dim} vs ${metric}   Δ${e.effectSize.toFixed(3)}`, font: { size: 11, color: plotText }, x: 0.5 },
       xaxis: { title: { text: e.dim, font: { size: 10, color: plotText } }, gridcolor: plotGrid, color: plotText, type: numeric ? "linear" : "category" },
       yaxis: { title: { text: metric, font: { size: 10, color: plotText } }, gridcolor: plotGrid, color: plotText },
-      paper_bgcolor: plotBg, plot_bgcolor: plotBg,
+      font: { family: MLTheme.value("--font-sans") }, paper_bgcolor: plotBg, plot_bgcolor: "transparent",
       hovermode: "closest",
     }, { responsive: true, displaylogo: false });
   }
@@ -1125,7 +1111,7 @@ function buildFilters() {
       if (isColorDim) {
         const swatch = document.createElement("div");
         swatch.className = "color-swatch";
-        swatch.style.background = cmap_[val] || "#ccc";
+        swatch.style.background = cmap_[val] || noColor();
         row.appendChild(swatch);
       }
 

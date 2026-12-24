@@ -1,0 +1,26 @@
+/* High contrast: pure black and white, strong borders, saturated status
+   colors, for bright rooms, projectors and tired eyes. */
+[data-theme=light] {
+  --bg: #ffffff; --chrome: #ffffff; --surface: #ffffff;
+  --text: #000000; --text-strong: #000000;
+  --accent: #0040c0;
+  --ok: #006400; --warn: #8a4b00; --bad: #b00000; --info: #00507a; --violet: #5a2aa0;
+}
+[data-theme=dark] {
+  --bg: #000000; --chrome: #000000; --surface: #000000;
+  --text: #ffffff; --text-strong: #ffffff;
+  --accent: #66b3ff;
+  --ok: #5cff5c; --warn: #ffd000; --bad: #ff6b6b; --info: #4fd8ff; --violet: #d0a0ff;
+  --log-bg: #000000;
+}
+:root {
+  --border: color-mix(in srgb, var(--text) 45%, var(--surface));
+  --border-strong: color-mix(in srgb, var(--text) 65%, var(--surface));
+  --border-input: color-mix(in srgb, var(--text) 60%, var(--surface));
+  --text-label: color-mix(in srgb, var(--text) 92%, var(--surface));
+  --text-dim: color-mix(in srgb, var(--text) 82%, var(--surface));
+  --text-muted: color-mix(in srgb, var(--text) 74%, var(--surface));
+  --accent-soft: color-mix(in srgb, var(--accent) 18%, var(--surface));
+  --accent-border: var(--accent);
+}
+:root a:focus-visible, :root button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

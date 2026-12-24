@@ -669,7 +669,6 @@ function openGraph(focus = null) {
 }
 $("btn-graph").onclick = () => openGraph();
 
-const FOLDER_COLORS = ["#4c9be8", "#e07b00", "#2ca02c", "#d62728", "#9467bd", "#17becf", "#e377c2", "#8c564b", "#bcbd22", "#7f7f7f"];
 const Graph = {
   canvas: null, ctx: null, nodes: [], edges: [], byId: new Map(), raf: 0, alpha: 0, tab: null,
   view: { x: 0, y: 0, k: 1 }, hover: null, drag: null, opts: store.get("graphOpts", { exps: true, missing: false, files: false, depth: 1, labels: 1.0 }),
@@ -719,7 +718,8 @@ const Graph = {
     const nodes = new Map(), edges = [];
     const folderOf = p => p.includes("/") ? p.split("/")[0] : "";
     const folders = [...new Set(S.files.filter(f => f.kind === "md").map(f => folderOf(f.path)))].sort();
-    this.folderColor = new Map(folders.map((f, i) => [f, FOLDER_COLORS[i % FOLDER_COLORS.length]]));
+    // Each folder is one of the theme's series colors, by its place in the list.
+    this.folderIndex = new Map(folders.map((f, i) => [f, i]));
     const add = (id, kind, label) => {
       if (!nodes.has(id)) { const o = old.get(id); nodes.set(id, { id, kind, label, x: o ? o.x : (Math.random() - .5) * 400, y: o ? o.y : (Math.random() - .5) * 400, vx: 0, vy: 0, deg: 0 }); }
       return nodes.get(id);
@@ -765,10 +765,7 @@ const Graph = {
       .map(([a, b]) => [this.byId.get(a), this.byId.get(b)]);
     for (const n of this.nodes) n.deg = 0;
     for (const [a, b] of this.edges) { a.deg++; b.deg++; }
-    this.legend.innerHTML = "";
-    for (const [f, c] of this.folderColor) { const s = el("span"); const i = el("i"); i.style.background = c; s.append(i, f || "(top)"); this.legend.append(s); }
-    if (this.opts.exps) { const s = el("span"); const i = el("i"); i.style.cssText = "background:transparent;border:2px solid #f0a030;border-radius:2px"; s.append(i, "experiment"); this.legend.append(s); }
-    this.legend.append(el("span", "", `${this.nodes.length} nodes · ${this.edges.length} links`));
+    this.drawLegend();
     if (fresh) this.view = { x: 0, y: 0, k: 1 };
     this.alpha = 1;
     this.start();
@@ -809,15 +806,24 @@ const Graph = {
     this.redraw();
   },
   radius(n) { return n.kind === "exp" ? 4.5 + Math.sqrt(n.deg) * 1.2 : 3.2 + Math.sqrt(n.deg) * 1.6; },
+  drawLegend() {
+    this.legend.innerHTML = "";
+    for (const f of this.folderIndex.keys()) { const s = el("span"); const i = el("i"); i.style.background = this.folderColor(f); s.append(i, f || "(top)"); this.legend.append(s); }
+    if (this.opts.exps) { const s = el("span"); const i = el("i"); i.style.cssText = `background:transparent;border:2px solid ${MLTheme.color("--graph-exp")};border-radius:var(--radius-sm)`; s.append(i, "experiment"); this.legend.append(s); }
+    this.legend.append(el("span", "", `${this.nodes.length} nodes · ${this.edges.length} links`));
+  },
+  folderColor(folder) {
+    const series = MLTheme.series();
+    return series[(this.folderIndex.get(folder) ?? 0) % series.length];
+  },
   color(n) {
-    if (n.kind === "exp") return "#f0a030";
-    if (n.kind === "missing") return getComputedStyle(document.body).getPropertyValue("--text-muted");
-    if (n.kind === "file") return "#888";
-    return this.folderColor.get(n.id.includes("/") ? n.id.split("/")[0] : "") || "#4c9be8";
+    if (n.kind === "exp") return MLTheme.color("--graph-exp");
+    if (n.kind === "missing" || n.kind === "file") return MLTheme.color("--text-muted");
+    return this.folderColor(n.id.includes("/") ? n.id.split("/")[0] : "");
   },
   redraw() {
     if (!this.ctx || !this.canvas.isConnected) return;
-    const c = this.ctx, v = this.view, css = getComputedStyle(document.body);
+    const c = this.ctx, v = this.view, css = MLTheme.color;
     c.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
     c.clearRect(0, 0, this.w, this.h);
     c.translate(this.w / 2 + v.x, this.h / 2 + v.y); c.scale(v.k, v.k);
@@ -827,11 +833,11 @@ const Graph = {
     c.lineWidth = 1 / v.k;
     for (const [a, b] of this.edges) {
       const on = hov && (a === hov || b === hov);
-      c.strokeStyle = on ? css.getPropertyValue("--radio-checked-border") : css.getPropertyValue("--border-input");
+      c.strokeStyle = on ? css("--radio-checked-border") : css("--border-input");
       c.globalAlpha = hov && !on ? 0.25 : 0.9;
       c.beginPath(); c.moveTo(a.x, a.y); c.lineTo(b.x, b.y); c.stroke();
     }
-    const textCol = css.getPropertyValue("--text-label");
+    const textCol = css("--text-label");
     for (const n of this.nodes) {
       const r = this.radius(n);
       c.globalAlpha = hov && !nb.has(n) ? 0.25 : 1;
@@ -839,10 +845,10 @@ const Graph = {
       c.beginPath();
       if (n.kind === "exp") c.rect(n.x - r, n.y - r, r * 2, r * 2); else c.arc(n.x, n.y, r, 0, Math.PI * 2);
       if (n.kind === "missing") { c.strokeStyle = c.fillStyle; c.lineWidth = 1.2 / v.k; c.stroke(); } else c.fill();
-      if (n.id === active) { c.strokeStyle = css.getPropertyValue("--text-strong"); c.lineWidth = 2 / v.k; c.stroke(); }
+      if (n.id === active) { c.strokeStyle = css("--text-strong"); c.lineWidth = 2 / v.k; c.stroke(); }
       const showLabel = n === hov || nb.has(n) || v.k * this.opts.labels > 1.15 || (this.opts.labels > 0 && n.deg >= 4 && v.k * this.opts.labels > 0.6);
       if (showLabel && this.opts.labels > 0) {
-        c.fillStyle = textCol; c.font = `${(n === hov ? 12.5 : 11) / v.k}px system-ui, sans-serif`; c.textAlign = "center";
+        c.fillStyle = textCol; c.font = `${(n === hov ? 12.5 : 11) / v.k}px ${getComputedStyle(document.body).fontFamily}`; c.textAlign = "center";
         c.fillText(n.label.length > 40 ? n.label.slice(0, 38) + "…" : n.label, n.x, n.y + r + 12 / v.k);
       }
     }

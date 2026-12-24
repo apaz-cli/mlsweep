@@ -1,0 +1,29 @@
+/* Nord (nordtheme.com): cool blue-grays.  Polar Night when dark, Snow Storm
+   when light, with the Frost blues as the accent. */
+:root {
+  --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+}
+[data-theme=light] {
+  --bg: #e5e9f0; --chrome: #eceff4; --surface: #eceff4;
+  --text: #2e3440; --text-strong: #242933;
+  --accent: #4c6f9a;
+  --text-muted: color-mix(in srgb, var(--text) 60%, var(--surface));
+  --tok-com: color-mix(in srgb, var(--text) 64%, var(--surface));
+  --ok: #4c7a3a; --warn: #a0632a; --bad: #a3404a; --info: #3b6e8a; --violet: #8a5f87;
+  --series-1: #5e81ac; --series-2: #bf616a; --series-3: #6e9a52; --series-4: #c9822f; --series-5: #b48ead;
+  --series-6: #4f9aa8; --series-7: #a3a03a; --series-8: #4c566a; --series-9: #d08770; --series-10: #81a1c1;
+}
+[data-theme=dark] {
+  --bg: #2e3440; --chrome: #3b4252; --surface: #2e3440;
+  --text: #e5e9f0; --text-strong: #eceff4;
+  --accent: #88c0d0;
+  --ok: #a3be8c; --warn: #ebcb8b; --bad: #bf616a; --info: #81a1c1; --violet: #b48ead;
+  --btn-bg: #3b4252;
+  --log-bg: #272c36;
+  --series-1: #88c0d0; --series-2: #bf616a; --series-3: #a3be8c; --series-4: #ebcb8b; --series-5: #b48ead;
+  --series-6: #d08770; --series-7: #8fbcbb; --series-8: #81a1c1; --series-9: #e5e9f0; --series-10: #5e81ac;
+  --ansi-black: #3b4252; --ansi-red: #bf616a; --ansi-green: #a3be8c; --ansi-yellow: #ebcb8b;
+  --ansi-blue: #81a1c1; --ansi-magenta: #b48ead; --ansi-cyan: #88c0d0; --ansi-white: #e5e9f0;
+  --ansi-bright-black: #4c566a; --ansi-bright-red: #bf616a; --ansi-bright-green: #a3be8c; --ansi-bright-yellow: #ebcb8b;
+  --ansi-bright-blue: #81a1c1; --ansi-bright-magenta: #b48ead; --ansi-bright-cyan: #8fbcbb; --ansi-bright-white: #eceff4;
+}

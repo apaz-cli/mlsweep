@@ -1,0 +1,17 @@
+/* Paper: warm off-white and ink, a serif for notes, quiet chrome.  Dark is
+   the same idea at night: sepia ink on dark brown. */
+[data-theme=light] {
+  --bg: #f4efe6; --chrome: #faf6ee; --surface: #fffcf6;
+  --text: #2b2520; --text-strong: #15110d;
+  --accent: #9a3b1f;
+  --ok: #3f6b2a; --warn: #8f5a00; --bad: #a3261b; --info: #2c5d7a; --violet: #6f3f8f;
+}
+[data-theme=dark] {
+  --bg: #1d1915; --chrome: #24201b; --surface: #1d1915;
+  --text: #e6dccb; --text-strong: #f6eee0;
+  --accent: #e08a5f;
+  --ok: #9ccc7a; --warn: #e6b450; --bad: #f08070; --info: #7fb8d8; --violet: #c8a0e0;
+}
+:root { --shadow-md: 0 6px 20px rgb(60 40 20 / .18); }
+:root { --font-reading: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif; --font-heading: var(--font-reading); }
+.doc { font-size: 1.04em; }

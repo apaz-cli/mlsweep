@@ -28,7 +28,7 @@ body { display: flex; flex-direction: column; height: 100vh;   }
 .run-item input[type=checkbox] { margin-top: 3px; cursor: pointer; flex-shrink: 0; }
 .run-info { flex: 1; min-width: 0; }
 /* line-height matches the status badge beside it, so the two share a middle */
-.run-id-text { font-size: 11px; line-height: 18px; font-weight: 600; font-family: monospace; color: var(--text-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.run-id-text { font-size: 11px; line-height: 18px; font-weight: 600; font-family: var(--font-code); color: var(--text-strong); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .run-combo-text { font-size: 10px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
 
 /* ── Badges ───────────────────────────────────────────────────────────────────── */
@@ -37,8 +37,8 @@ body { display: flex; flex-direction: column; height: 100vh;   }
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 
 /* ── Tab bar ──────────────────────────────────────────────────────────────────── */
-#tabbar { display: flex; align-items: center; gap: 3px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); flex-shrink: 0; }
-.tab { font-size: 11px; padding: 3px 12px; border: 1px solid var(--border-input); border-radius: 4px; cursor: pointer; background: var(--btn-bg); color: var(--btn-text); font-family: inherit; }
+#tabbar { display: flex; align-items: center; gap: 3px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bar-fill); flex-shrink: 0; }
+.tab { font-size: 11px; padding: 3px 12px; border: 1px solid var(--border-input); border-radius: var(--radius-md); cursor: pointer; background: var(--btn-bg); color: var(--btn-text); font-family: inherit; }
 .tab:hover { background: var(--btn-hover); }
 .tab.active { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color); text-shadow: .35px 0 0 currentColor, -.35px 0 0 currentColor; }
 
@@ -47,7 +47,7 @@ body { display: flex; flex-direction: column; height: 100vh;   }
 .pane.hidden { display: none !important; }
 
 /* ── Compare pane ─────────────────────────────────────────────────────────────── */
-#compare-toolbar { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--surface); flex-wrap: wrap; row-gap: 6px; }
+#compare-toolbar { flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bar-fill); flex-wrap: wrap; row-gap: 6px; }
 #compare-toolbar label { font-size: 11px; color: var(--text-label); white-space: nowrap; }
 #file-path-sel { max-width: 380px; }
 #compare-info { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
@@ -57,13 +57,13 @@ body { display: flex; flex-direction: column; height: 100vh;   }
 #compare-grid { flex: 1; overflow-y: auto; padding: 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); grid-auto-rows: max-content; gap: 10px; align-content: start; }
 /* max-content rows: the grid has a fixed height, and auto rows would shrink the cards to fit it. */
 
-.run-card { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; overflow: hidden; display: flex; flex-direction: column; }
+.run-card { background: var(--panel-fill); border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; display: flex; flex-direction: column; }
 .card-header { padding: 6px 10px; border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 6px; min-width: 0; }
-.card-run-id { font-size: 11px; font-weight: 600; font-family: monospace; color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.card-run-id { font-size: 11px; font-weight: 600; font-family: var(--font-code); color: var(--text-strong); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
 .card-combo { padding: 3px 10px; font-size: 10px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-bottom: 1px solid var(--border); }
 .card-body { padding: 8px; flex: 1; display: flex; align-items: center; justify-content: center; min-height: 80px; }
-.card-body img { max-width: 100%; max-height: 280px; border-radius: 3px; object-fit: contain; cursor: zoom-in; }
-.card-body pre { font-size: 10px; font-family: monospace; white-space: pre; overflow: auto; max-height: 180px; width: 100%; color: var(--text); background: var(--plot-bg); border-radius: 3px; padding: 6px; border: 1px solid var(--border); }
+.card-body img { max-width: 100%; max-height: 280px; border-radius: var(--radius-sm); object-fit: contain; cursor: zoom-in; }
+.card-body pre { font-size: 10px; font-family: var(--font-code); white-space: pre; overflow: auto; max-height: 180px; width: 100%; color: var(--text); background: var(--plot-bg); border-radius: var(--radius-sm); padding: 6px; border: 1px solid var(--border); }
 .card-body .no-file { color: var(--text-muted); font-size: 11px; font-style: italic; }
 .card-body .fp-video { max-height: 280px; }
 .card-body .fp-pdf.compact { height: 280px; }
@@ -71,8 +71,8 @@ body { display: flex; flex-direction: column; height: 100vh;   }
 .card-footer { padding: 5px 10px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; align-items: center; gap: 6px; }
 
 /* ── Browse pane ──────────────────────────────────────────────────────────────── */
-#browse-toolbar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--surface); flex-shrink: 0; }
-#browse-run-label { font-size: 11px; color: var(--text-muted); font-family: monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#browse-toolbar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); background: var(--bar-fill); flex-shrink: 0; }
+#browse-run-label { font-size: 11px; color: var(--text-muted); font-family: var(--font-code); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #browse-inner { flex: 1; display: flex; min-height: 0; }
 #file-tree { flex: 0 0 clamp(160px, 20vw, 230px); min-width: 0; border-right: 1px solid var(--border); overflow-y: auto; padding: 6px 0; }
 .file-row { display: flex; align-items: center; gap: 6px; padding: 4px 12px; font-size: 12px; cursor: pointer; white-space: nowrap; overflow: hidden; }
@@ -87,11 +87,11 @@ body { display: flex; flex-direction: column; height: 100vh;   }
 
 #preview-pane { flex: 1; overflow: auto; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
 .preview-header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; flex-shrink: 0; }
-.preview-filename { font-size: 13px; font-weight: 600; font-family: monospace; color: var(--text-strong); }
+.preview-filename { font-size: 13px; font-weight: 600; font-family: var(--font-code); color: var(--text-strong); }
 .preview-meta { font-size: 11px; color: var(--text-muted); }
 #preview-content { flex: 1; }
-#preview-content img { max-width: 100%; height: auto; border-radius: 4px; border: 1px solid var(--border); cursor: zoom-in; display: block; }
-#preview-content pre { font-size: 11px; font-family: monospace; white-space: pre-wrap; word-break: break-all; background: var(--plot-bg); border: 1px solid var(--border); border-radius: 4px; padding: 12px; overflow: auto; max-height: 70vh; color: var(--text); }
+#preview-content img { max-width: 100%; height: auto; border-radius: var(--radius-md); border: 1px solid var(--border); cursor: zoom-in; display: block; }
+#preview-content pre { font-size: 11px; font-family: var(--font-code); white-space: pre-wrap; word-break: break-all; background: var(--plot-bg); border: 1px solid var(--border); border-radius: var(--radius-md); padding: 12px; overflow: auto; max-height: 70vh; color: var(--text); }
 #preview-content .bin-msg { color: var(--text-muted); font-size: 12px; padding: 20px 0; }
 
 /* ── Placeholder ──────────────────────────────────────────────────────────────── */
@@ -100,10 +100,11 @@ body { display: flex; flex-direction: column; height: 100vh;   }
 /* ── Connection indicator ─────────────────────────────────────────────────────── */
 
 /* ── Lightbox ─────────────────────────────────────────────────────────────────── */
-#lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: flex; align-items: center; justify-content: center; z-index: 200; cursor: zoom-out; }
+#lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.88); display: flex; align-items: center; justify-content: center; z-index: 200; cursor: zoom-out; } /* fixed color: images show on black */
 #lightbox.hidden { display: none; }
-#lightbox img { max-width: 95vw; max-height: 95vh; object-fit: contain; border-radius: 4px; }
+#lightbox img { max-width: 95vw; max-height: 95vh; object-fit: contain; border-radius: var(--radius-md); }
 </style>
+<link rel="stylesheet" id="ml-theme" href="theme.css">
 <script src="chrome.js"></script>
 <script src="dialog.js"></script>
 <script src="viewmenu.js"></script>

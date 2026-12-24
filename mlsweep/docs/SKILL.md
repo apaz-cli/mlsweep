@@ -164,6 +164,10 @@ mlsweep scheduler --pause [<worker_id>]         # start no new jobs (everywhere 
 - If mlsweep gets in your way (a bug, a confusing error, a doc that misled you, a missing feature), tell its maintainers with `mlsweep complain "what you ran, what happened, what you expected"`. Reports stay on the manager.
 - CLI flags use dashes. Colored output is off unless you pass `--color`. `--json`/`--csv` and raw `logs`/`metrics` stay plain.
 
+## Dashboard themes
+
+- Restyle the dashboard only when the user asks. `mlsweep theme guide` has the variables, the stable selectors, the rules and the commands. You cannot see the page, so run `mlsweep theme check` after each change and ask the user how it looks. `mlsweep theme set default` undoes it.
+
 ## Campaigns
 
 - Campaigns group experiments. Every command works in the campaign from `--campaign NAME`, else the context's campaign, else `$MLSWEEP_CAMPAIGN`. There is no default campaign, so pass one. `--all-campaigns` covers all of them, except that `mlsweep run` refuses it. A command given an experiment from another campaign exits 1 and names that campaign, so rerun it with `--campaign <that one>`.

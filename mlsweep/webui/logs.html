@@ -19,26 +19,26 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .job-item:hover { background: var(--btn-hover); }
 .job-item.selected { background: var(--radio-checked-bg); border-left-color: var(--radio-checked-border); }
 .job-item-top { display: flex; align-items: center; gap: 6px; }
-.job-run-id { font-family: monospace; font-size: 11px; color: var(--text-strong); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.job-run-id { font-family: var(--font-code); font-size: 11px; color: var(--text-strong); flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-combo { font-size: 10px; color: var(--text-muted); margin-top: 2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .job-list-msg { padding: 20px 12px; color: var(--text-muted); font-size: 12px; text-align: center; }
 
 /* Main */
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; overflow: hidden; }
-#log-header { background: var(--surface); border-bottom: 1px solid var(--border); padding: 7px 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; flex-shrink: 0; }
-.log-run-id { font-family: monospace; font-size: 11px; color: var(--text-strong); }
+#log-header { background: var(--bar-fill); border-bottom: 1px solid var(--border); padding: 7px 14px; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; flex-shrink: 0; }
+.log-run-id { font-family: var(--font-code); font-size: 11px; color: var(--text-strong); }
 .hdr-spacer { flex: 1; }
 .autoscroll-label { display: flex; align-items: center; gap: 5px; font-size: 11px; color: var(--text-label); cursor: pointer; white-space: nowrap; user-select: none; }
-.autoscroll-label input { cursor: pointer; accent-color: var(--radio-checked-border); }
+.autoscroll-label input { cursor: pointer; }
 
 /* Log output */
 #log-wrap { flex: 1; position: relative; display: flex; flex-direction: column; min-height: 0; }
 #log-output {
   flex: 1; min-height: 0; overflow-y: auto; overflow-x: auto;
   padding: 12px 16px;
-  background: var(--log-bg);
+  background: var(--log-fill);
   color: var(--log-text);
-  font-family: ui-monospace, 'Cascadia Code', 'Fira Code', Consolas, Monaco, monospace;
+  font-family: var(--font-code);
   font-size: 12.5px;
   line-height: 1.55;
   white-space: pre-wrap;
@@ -50,7 +50,7 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 
 #jump-btn {
   position: absolute; bottom: 14px; right: 20px;
-  font-size: 11px; padding: 4px 14px; border-radius: 12px;
+  font-size: 11px; padding: 4px 14px; border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--accent) 53%, transparent);
   background: color-mix(in srgb, var(--accent-soft) 88%, transparent);
   color: var(--accent-text);
@@ -72,6 +72,7 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 /* No selection */
 #no-sel { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 13px; }
 </style>
+<link rel="stylesheet" id="ml-theme" href="theme.css">
 <script src="chrome.js"></script>
 <script src="dialog.js"></script>
 <script src="viewmenu.js"></script>

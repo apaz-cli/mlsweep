@@ -1553,7 +1553,7 @@ async function showMerge(t) {
   dlg.append(el("div", "ml-dialog-message", `${t.path} changed on another machine. Lines in green are only in your version, red only in theirs.`));
   const cols = el("div");
   if (ops) cols.append(diffLinesEl(ops)); else cols.append(el("div", "", "Too large to compare here."));
-  cols.firstChild.style.cssText = "max-height:60vh;overflow:auto;border:1px solid var(--border);border-radius:4px;background:var(--doc-bg)";
+  cols.firstChild.style.cssText = "max-height:60vh;overflow:auto;border:1px solid var(--border);border-radius:var(--radius-md);background:var(--doc-bg)";
   const acts = el("div", "ml-dialog-actions");
   const b = (label, cls, fn) => { const x = el("button", "ml-btn " + cls, label); x.onclick = () => { back.remove(); fn && fn(); }; return x; };
   acts.append(

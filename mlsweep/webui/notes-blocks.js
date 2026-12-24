@@ -30,15 +30,9 @@ const NB_CACHE_MS = 20_000;
 const NB_VIEWS = new Set();          // { div, data, kind } redrawn on a theme change
 const EV_CACHE = new Map();          // ref -> { at, data }
 const EV_CACHE_MS = 30_000;
-const NB_PALETTE = [
-  "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd",
-  "#8c564b", "#e377c2", "#7f7f7f", "#bcbd22", "#17becf",
-  "#aec7e8", "#ffbb78", "#98df8a", "#ff9896", "#c5b0d5",
-];
-
-function nbCssVar(name) {
-  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
-}
+// The theme's color *name*, and its chart series colors (chrome.js's MLTheme).
+const nbCssVar = name => MLTheme.color(name);
+const nbPalette = () => MLTheme.series();
 
 // Numeric-ish formatting shared by hover text and table cells.
 function nbNum(v) {
@@ -105,7 +99,7 @@ function nbLoadScript(src, what, css) {
       if (css) {
         const l = document.createElement("link");
         l.rel = "stylesheet"; l.href = css;
-        document.head.append(l);
+        MLTheme.addStyle(l);
       }
       const s = document.createElement("script");
       s.src = src;
@@ -154,10 +148,11 @@ function nbChartBox(data, hiddenSeries) {
     wrap.append(el("div", "nb-empty", "No data to plot."));
     return wrap;
   }
+  const palette = nbPalette();
   const traces = [];
   const groups = [];                    // series index -> trace indices
   data.series.forEach((s, i) => {
-    const color = NB_PALETTE[i % NB_PALETTE.length];
+    const color = palette[i % palette.length];
     const x = s.x || [], y = s.y || [];
     const mine = [];
     if (s.lo && s.hi) {
@@ -199,7 +194,7 @@ function nbChartBox(data, hiddenSeries) {
   data.series.forEach((s, i) => {
     const item = el("span", "nb-legend-item");
     const sw = el("span", "nb-swatch");
-    sw.style.background = NB_PALETTE[i % NB_PALETTE.length];
+    sw.style.background = palette[i % palette.length];
     const label = el("span", "nb-legend-label", nbLabel(s.name));
     item.append(sw, label);
     item.title = nbLabel(s.name) + (s.runs > 1 ? ` · ${s.runs} runs` : "") +
@@ -220,14 +215,14 @@ function nbChartBox(data, hiddenSeries) {
   }
   wrap.append(legend, plot);
 
-  const plotBg = nbCssVar("--plot-bg") || "transparent";
-  const grid = nbCssVar("--plot-grid") || "#333";
-  const text = nbCssVar("--plot-text") || "#aaa";
+  const plotBg = nbCssVar("--plot-fill") || "transparent";
+  const grid = nbCssVar("--plot-grid");
+  const text = nbCssVar("--plot-text");
   const layout = {
     margin: { t: 10, r: 16, b: 44, l: 58 },
     paper_bgcolor: plotBg,
-    plot_bgcolor: plotBg,
-    font: { color: text, size: 11 },
+    plot_bgcolor: "transparent",   // the paper paints the background once
+    font: { family: MLTheme.value("--font-sans"), color: text, size: 11 },
     hovermode: "closest",
     showlegend: false,
     xaxis: {

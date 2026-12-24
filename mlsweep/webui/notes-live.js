@@ -318,9 +318,19 @@ function lvKey(L, e) {
   }
 }
 
+// Whether a press landed on the scrollbar of the element it hit (a wide table,
+// code block or equation) and not on its content.
+function lvOnScrollbar(e) {
+  const box = e.target, r = box.getBoundingClientRect();
+  const x = e.clientX - r.left - box.clientLeft, y = e.clientY - r.top - box.clientTop;
+  return (box.scrollWidth > box.clientWidth && y >= box.clientHeight && y < box.offsetHeight - box.clientTop) ||
+    (box.scrollHeight > box.clientHeight && x >= box.clientWidth && x < box.offsetWidth - box.clientLeft);
+}
+
 function lvMouseDown(L, e) {
   if (e.button !== 0) return;
   if (e.target.closest("textarea")) return;
+  if (/auto|scroll/.test(getComputedStyle(e.target).overflow) && lvOnScrollbar(e)) return;
   // Links, experiment chips, checkboxes, players, tables, the chart and the
   // code, diff and trace boxes act (or select text); the rest
   // edits.  A chart's header is still inside the block, so clicking it edits.

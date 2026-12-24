@@ -117,6 +117,11 @@ _HEARTBEAT_INTERVAL = 10.0
 # connection silent for this long is dead even if TCP has not noticed.
 _READ_TIMEOUT = 45.0
 _MAX_RECONNECT_ATTEMPTS = 10
+# A worker declared dead is relaunched after the first wait, then at doubling
+# intervals up to the second: its host may be rebooting for minutes or hours.
+_REVIVE_FIRST_WAIT = 60.0
+_REVIVE_MAX_WAIT = 600.0
+_REVIVE_TICK = 5.0
 # Longest a connection's read loop runs before letting other tasks have the loop.
 _READ_SLICE = 0.02
 # How long after a switch began reconnects are retried quickly, uncounted.
@@ -701,6 +706,9 @@ async def _reconnect_worker(
     wc: WorkerConn,
 ) -> None:
     """Reconnect with exponential backoff; declare the worker dead after too many tries.
+
+    Declaring it dead requeues its runs elsewhere.  ``revive_loop`` goes on
+    trying to bring the worker itself back.
 
     Each attempt goes through ``launch_worker``, which connects to a worker
     still serving the port and starts a fresh one if none is.  An idle worker
@@ -1935,6 +1943,60 @@ async def reconnect_known_workers(
     return scheduled
 
 
+async def revive_dead_workers(
+    db: aiosqlite.Connection,
+    state: ManagerState,
+    waits: dict[str, tuple[float, float]],
+    now: float,
+    launch: Callable[..., Any] | None = None,
+) -> list[str]:
+    """Relaunch the dead remote workers that are due; returns their ids.
+
+    *waits* keeps ``(when to try next, the wait after that)`` for each dead
+    worker between calls.  Left alone are workers removed by hand, ones refused
+    for speaking another protocol (they need an update), and ones whose host
+    has another worker up.  *launch* starts a worker (default ``launch_worker``).
+    """
+    dead = {wr.worker_id: wr for wr in await list_workers(db, "dead") if wr.host != "localhost"}
+    for worker_id in set(waits) - set(dead):
+        if worker_id not in state.launching:
+            del waits[worker_id]  # it came back, or was removed
+    started: list[str] = []
+    for worker_id, record in dead.items():
+        due, wait = waits.setdefault(worker_id, (now + _REVIVE_FIRST_WAIT, _REVIVE_FIRST_WAIT))
+        if now < due:
+            continue
+        async with state.lock:
+            if (worker_id in state.retired or worker_id in state.outdated
+                    or any(wc.host == record.host and wc.status != "dead" for wc in state.workers.values())
+                    or not state.reserve_worker_id(worker_id)):
+                continue
+            args = _relaunch_args(state, record)
+        wait = min(wait * 2, _REVIVE_MAX_WAIT)
+        waits[worker_id] = (now + wait, wait)
+        # A failure marks it dead again, with the current reason.
+        asyncio.create_task(connect_single_worker(
+            db, state, **args, manager_port=state.manager_port, launch=launch))
+        started.append(worker_id)
+    return started
+
+
+async def revive_loop(db: aiosqlite.Connection, state: ManagerState) -> None:
+    """Keep trying to bring dead remote workers back (see ``revive_dead_workers``).
+
+    Without this, a host down for longer than ``_reconnect_worker`` tries, a few
+    minutes, stayed out of the pool until someone relaunched its worker by hand.
+    """
+    waits: dict[str, tuple[float, float]] = {}
+    while True:
+        await asyncio.sleep(_REVIVE_TICK)
+        try:
+            await revive_dead_workers(db, state, waits, time.monotonic())
+        except Exception as e:
+            print(f"  {_RED}ERROR{_RESET} reviving dead workers failed: {e!r}")
+            traceback.print_exc()
+
+
 async def connect_single_worker(
     db: aiosqlite.Connection,
     state: ManagerState,
@@ -1965,6 +2027,7 @@ async def connect_single_worker(
     writer: asyncio.StreamWriter | None
     reason = ""
     forward = PortForward(host, ssh_key=ssh_key, password=password) if tunnel and host != "localhost" else None
+    state.launch_settings[worker_id] = (password, max_jobs_per_gpu)
     try:
         # Every worker has a row from its first launch on, so the System page
         # lists one that fails to start (and its retry or update has a target).
@@ -2089,20 +2152,23 @@ def _relaunch_args(state: ManagerState, record: WorkerRecord) -> dict[str, Any]:
     """``connect_single_worker`` arguments that relaunch a stored worker.
 
     Settings the database does not keep (the ssh password and jobs per GPU)
-    come from the live connection when there is one.
+    come from the worker's connection, or from its last launch if it never connected.
     """
     wc = state.workers.get(record.worker_id)
+    password, jobs = state.launch_settings.get(record.worker_id, (None, 1))
+    if wc is not None:
+        password, jobs = wc.password, wc.max_jobs_per_gpu
     return dict(
         host=record.host,
         remote_dir=record.remote_dir,
         worker_id=record.worker_id,
         scratch_dir=record.scratch_dir or state.scratch_dir,
-        password=wc.password if wc is not None else None,
+        password=password,
         ssh_key=record.ssh_key,
         venv=record.venv,
         port=record.port,
         devices=json.loads(record.devices) if record.devices else None,
-        max_jobs_per_gpu=wc.max_jobs_per_gpu if wc is not None else 1,
+        max_jobs_per_gpu=jobs,
         tunnel=record.tunnel,
     )
 

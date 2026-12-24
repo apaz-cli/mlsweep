@@ -507,6 +507,11 @@ spending a retry. `--add-devices` puts GPUs back. Only a GPU the worker offers c
 The pool follows the worker. Each time it connects, every GPU it offers joins the pool, except
 those taken out by hand. Those stay out across reconnects and manager restarts until added back.
 
+When a worker stops answering, the manager retries it for a few minutes, then marks it dead and
+requeues its runs. It keeps trying to relaunch a dead remote worker, after a minute at first and
+every ten minutes in the end, so a host that was rebooted rejoins by itself. `workers update WORKER`
+tries at once.
+
 `workers rm` disconnects a worker and takes it out of the pool, in any state, including one
 that never started. Its runs are requeued without spending a retry. The worker stops its own
 copies of them (SIGTERM, then SIGKILL after two minutes, or `MLSWEEP_WORKER_SHUTDOWN_GRACE`
@@ -665,6 +670,62 @@ can only read. It runs on a read-only connection that refuses writes, `ATTACH` a
 and it stops after 5 seconds (`--timeout`, at most 30) and 200 rows (`--limit`, at most 5000).
 Table layouts can change between versions, so prefer a command where one fits. `POST /api/sql`
 with `{"sql": ...}` is the same thing over HTTP.
+
+## Dashboard themes
+
+A theme recolors the dashboard. It is one CSS file that mostly sets the color variables
+declared at the top of `webui/common.css`, linked after every page's own styles.
+`mlsweep theme guide` lists each variable, the selectors that stay stable between versions,
+and the rules. It is written for an agent restyling the dashboard for someone.
+
+```bash
+mlsweep theme ls                      # themes on the manager; * marks the one in use
+mlsweep theme show nord > mine.css    # start from a built-in
+mlsweep theme save mine mine.css      # warns about low contrast and images it cannot show
+mlsweep theme check mine              # text and line contrast, light and dark (exit 1 if any is low)
+mlsweep theme image mine sunset.jpg   # upload a background image (--rm removes it)
+mlsweep theme set mine                # every browser that follows the manager switches
+mlsweep theme set default             # back to the stock look
+```
+
+The built-in themes are `default`, `nord`, `solarized`, `paper` and `high-contrast`. Saved
+themes are files in `~/.mlsweep/themes/` on the manager (`<name>.css`, an optional
+`<name>.png`, `.jpg`, `.webp`, `.gif` or `.avif` beside it, and `active` naming the manager's
+choice). Writing those files directly works as well as the commands. Open pages pick up a
+change within a few seconds.
+
+A theme can set variables for both appearances in `:root`, or for one in `[data-theme=light]`
+or `[data-theme=dark]`. Most variables are mixed from about ten base colors with
+`color-mix()`, so a theme that sets only the base colors still matches throughout.
+
+Besides colors, a theme can set the fonts of the interface, titles, notes, names and code
+(`--font-*`), the corners of small marks, controls, panels and badges (`--radius-*`), the
+checkbox and slider color (`--control-accent`), and the scrollbars (`--scrollbar`).
+
+To put an image behind the page, name a file on the manager's machine or a web address:
+
+```css
+:root { --theme-background-image: url("~/Pictures/sunset.jpg"); }
+```
+
+Paths can be absolute, start with `~`, or be relative to the themes folder. `url()` works the
+same way anywhere else in a theme. Images can be PNG, JPEG, WebP, GIF or AVIF, up to 16 MB.
+The manager downloads a web image once and serves its own copy, so browsers never contact the
+other site. Pages notice when a file on disk changes. `mlsweep theme check` says why an image
+isn't showing. A theme can't load anything else, so `@import` and `image-set()` are refused.
+
+Variables from 0% (clear) to 100% (solid) set how much of the image shows through:
+`--bg-opacity` for each page's main area and its log text, `--panel-opacity` for sidebars,
+panels, cards and the nav, `--bar-opacity` for headers, toolbars and tab strips on a main
+area, and `--chart-opacity` for charts. A theme with an image starts at 65%, 72%, 15% and
+20%, and can set them per page with `html[data-page=NAME]`. Bars and charts sit on a main
+area, so their opacities add to its. A notes terminal shows the note area behind it. Menus
+and dialogs stay solid.
+
+Each browser can also follow a theme of its own instead of the manager's, and adding
+`?theme=NAME` to a dashboard address shows that theme on that page only. The theme
+stylesheet and its images are served without the token, like the rest of `/static/`, because a
+stylesheet link cannot send one.
 
 ## Complaints
 

@@ -161,6 +161,9 @@ def _build_help(include_banner: bool = False) -> str:
         ("Database", [
             ("sql [\"SELECT …\"]", "read-only SQL over the manager's database; no query lists the tables"),
         ]),
+        ("Dashboard", [
+            ("theme [ls|guide|show|save|image|check|set|rm]", "the dashboard's themes; `theme guide` says how to write one"),
+        ]),
         ("Feedback", [
             ("complain \"TEXT\"", "report a problem with mlsweep (--improvement for an idea; --list to read them)"),
         ]),
@@ -846,6 +849,11 @@ def _dispatch(argv: list[str]) -> None:
     if cmd == "sql":
         from mlsweep._sql_cli import main as _sql_main
         _sql_main(rest)
+        return
+
+    if cmd == "theme":
+        from mlsweep._theme_cli import main as _theme_main
+        _theme_main(rest)
         return
 
     if cmd == "complain":

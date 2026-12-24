@@ -112,6 +112,25 @@ Each of these is small, and each was left out because someone could notice it.
 - The manager calls ipify at startup, to print its public URL. It no longer sends
   the token anywhere, but it does tell a third party its address.
 
+## Dashboard themes
+
+`/static/theme.css` and `/static/theme-image` need no token, like the rest of `/static/`,
+because a stylesheet link and a CSS `url()` cannot send one. Anyone who can reach the manager
+can read the manager's themes and the images they show. Saving, deleting and choosing themes
+need the token.
+
+A theme's `url()` can name a file on the manager's disk or a web address. So anyone with the
+token can make any image file the manager can read public, and can have the manager request
+any http(s) address, including ones on its own network. Only content that starts like a PNG,
+JPEG, WebP, GIF or AVIF is ever sent back, and only what a saved theme names. Browsers get
+the manager's own address for each image and never contact the other site. A failed download
+isn't tried again for a minute, because the image route is open to anyone. `@import` and
+`image-set()` are refused, both on saving and on serving.
+
+With accounts, who may change the
+manager's theme becomes a permission, and a browser's own theme choice becomes a per-user
+setting.
+
 ## Real access control
 
 This is the redesign, and it is what several people on the internet would need.

@@ -13,7 +13,7 @@ const TREE_ORDER = new Intl.Collator(undefined, { sensitivity: "base", numeric: 
 function rawURL(path, extra = "") { return authURL(`/api/notes/raw?path=${q(path)}${extra}`); }
 
 
-document.addEventListener("mlthemechange", () => { if (typeof Graph !== "undefined") Graph.redraw(); });
+document.addEventListener("mlthemechange", () => { if (typeof Graph !== "undefined" && Graph.legend) { Graph.drawLegend(); Graph.redraw(); } });
 
 // ── Small utilities ────────────────────────────────────────────────────────────
 const $ = id => document.getElementById(id);
@@ -96,7 +96,8 @@ function dayLabel(ts) {
   if (k(d) === k(y)) return "Yesterday";
   return d.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
 }
-const AVATAR_COLORS = ["#4c9be8", "#e07b00", "#2ca02c", "#d62728", "#9467bd", "#17becf", "#e377c2", "#8c564b", "#bcbd22", "#1a56c4"];
+// A person keeps their avatar color in every theme.
+const AVATAR_COLORS = ["#4c9be8", "#e07b00", "#2ca02c", "#d62728", "#9467bd", "#17becf", "#e377c2", "#8c564b", "#bcbd22", "#1a56c4"]; // fixed color
 function hashStr(s) { let h = 2166136261; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); } return h >>> 0; }
 function avatar(name) {
   const a = el("span", "avatar", (name || "?").replace(/[^A-Za-z0-9]/g, "").slice(0, 1) || "?");

@@ -272,6 +272,9 @@ class ManagerState:
         self.db_writer: DbWriter = cast(DbWriter, None)
         self.workers: dict[str, WorkerConn] = {}
         self.launching: set[str] = set()  # worker ids with a launch in progress
+        # (ssh password, jobs per GPU) of each worker's last launch this session,
+        # which the database does not keep.
+        self.launch_settings: dict[str, tuple[str | None, int]] = {}
         # Worker ids disconnected or forgotten this session.  A launch still in
         # flight for one gives up instead of registering it (see
         # ``connect_single_worker``); adding the worker again clears it.

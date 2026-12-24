@@ -330,6 +330,7 @@ async def _async_main(args: argparse.Namespace) -> None:
         connect_workers,
         reconnect_known_workers,
         requeue_jobs_of_unknown_workers,
+        revive_loop,
         scheduler_loop,
     )
 
@@ -402,12 +403,14 @@ async def _async_main(args: argparse.Namespace) -> None:
     if n_reconnect:
         print(f"Reconnecting {n_reconnect} known worker(s)")
     await requeue_jobs_of_unknown_workers(read_db, state)
+    # After the launches above, which settle which stored workers are still in use.
+    revive_task = asyncio.create_task(revive_loop(read_db, state), name="revive")
 
     await state.shutdown_event.wait()
 
     # ── Cleanup ──────────────────────────────────────────────────────────
     print("Shutting down HTTP server...")
-    background = (scheduler_task, compactor_task, dashboard_task, fleet_task)
+    background = (scheduler_task, compactor_task, dashboard_task, fleet_task, revive_task)
     for task in background:
         task.cancel()
     await asyncio.gather(*background, return_exceptions=True)

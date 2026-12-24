@@ -26,11 +26,12 @@ body { display: flex;
 /* An experiment with no metrics yet shows a message where the charts go. */
 #main.no-metrics .chart-pane { display: none !important; }
 #no-metrics { flex: 1; display: none; align-items: center; justify-content: center;
-              border: 1px solid var(--border); border-radius: 6px; background: var(--plot-bg);
+              border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--plot-fill);
               color: var(--text-muted); font-size: 13px; }
 #main.no-metrics #no-metrics { display: flex; }
+/* The chart paints its own background (--plot-fill); the pane clips it to its corners. */
 .chart-pane { flex: 1; min-height: 0; border: 1px solid var(--border);
-              border-radius: 6px; background: var(--plot-bg); }
+              border-radius: var(--radius-lg); overflow: hidden; }
 
 /* The experiment's name, at the left of the bar: hovering it reveals its
    description, clicking edits it.  The dotted underline is the only cue that
@@ -41,7 +42,7 @@ body { display: flex;
             text-underline-offset: 2px; }
 .exp-name.has-note { text-decoration-color: var(--text-dim); }
 .exp-name:hover { color: var(--accent-text); }
-.exp-name:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
+.exp-name:focus-visible { outline: 1px solid var(--accent); outline-offset: 2px; border-radius: var(--radius-sm); }
 .exp-name.loading { cursor: default; text-decoration: none; }
 
 @keyframes rainbow-sweep {
@@ -49,7 +50,7 @@ body { display: flex;
   100% { background-position: 200% 50%; }
 }
 .exp-name.loading {
-  background: linear-gradient(90deg, #f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00,#ff0,#0f0);
+  background: linear-gradient(90deg, #f00,#ff0,#0f0,#0ff,#00f,#f0f,#f00,#ff0,#0f0); /* fixed color: a rainbow */
   background-size: 200% auto;
   -webkit-background-clip: text;
   background-clip: text;
@@ -65,7 +66,7 @@ body { display: flex;
 .radio-row { display: flex; flex-wrap: wrap; gap: 3px; }
 .radio-row input[type=radio] { display: none; }
 .radio-row label { font-size: 11px; padding: 2px 7px; border: 1px solid var(--border-input);
-                   border-radius: 3px; cursor: pointer; background: var(--radio-bg);
+                   border-radius: var(--radius-sm); cursor: pointer; background: var(--radio-bg);
                    white-space: nowrap; color: var(--text); }
 .radio-row label:hover { background: var(--btn-hover); }
 .radio-row label.checked { background: var(--radio-checked-bg); border-color: var(--radio-checked-border);
@@ -76,14 +77,14 @@ body { display: flex;
 .filter-header .axis-label { font-size: 11px; font-weight: 600; color: var(--text-label); }
 .filter-btns { display: flex; gap: 3px; }
 .filter-btns button { font-size: 9px; padding: 1px 5px; border: 1px solid var(--border-input);
-                      background: var(--btn-bg); border-radius: 3px; cursor: pointer; color: var(--btn-text); }
+                      background: var(--btn-bg); border-radius: var(--radius-sm); cursor: pointer; color: var(--btn-text); }
 .filter-btns button:hover { background: var(--btn-hover); }
 
 .checkbox-list { display: flex; flex-direction: column; gap: 3px; padding-left: 2px; }
 .check-row { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer;
              padding: 1px 0; }
 .check-row input[type=checkbox] { cursor: pointer; width: 13px; height: 13px; }
-.color-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0;
+.color-swatch { width: 10px; height: 10px; border-radius: var(--radius-sm); flex-shrink: 0;
                 border: 1px solid var(--swatch-border); }
 .check-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
@@ -101,7 +102,7 @@ body { display: flex;
 #tabbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #tabs { display: flex; gap: 3px; }
 .tab { font-size: 11px; padding: 3px 12px; border: 1px solid var(--border-input);
-       border-radius: 4px; cursor: pointer; background: var(--btn-bg); color: var(--btn-text);
+       border-radius: var(--radius-md); cursor: pointer; background: var(--btn-bg); color: var(--btn-text);
        font-family: inherit; }
 .tab:hover { background: var(--btn-hover); }
 .tab.active { background: var(--radio-checked-bg); border-color: var(--radio-checked-border);
@@ -113,8 +114,8 @@ body { display: flex;
    below never moves.  It reads as a path: the experiment, then › a legend
    value picked out, then › the highlighted run (#crumbs), each step with its ×.
    The buttons on the right act on the last step. */
-#run-bar { display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px;
-           background: var(--surface); height: 36px; flex-shrink: 0; box-sizing: border-box; container-type: inline-size; }
+#run-bar { display: flex; align-items: center; gap: 10px; padding: 0 10px; border: 1px solid var(--border); border-radius: var(--radius-lg);
+           background: var(--bar-fill); height: 36px; flex-shrink: 0; box-sizing: border-box; container-type: inline-size; }
 #exp-bar { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; overflow: hidden; }
 #exp-bar-counts { display: flex; gap: 4px; flex-shrink: 0; }
 #run-bar .badge { display: inline-flex; align-items: center; height: 20px; box-sizing: border-box; line-height: 1; }
@@ -126,7 +127,7 @@ body { display: flex;
 #crumbs:empty { display: none; }
 .crumb-sep { color: var(--text-muted); font-size: 14px; }
 .crumb { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 4px 0 8px;
-         border: 1px solid var(--accent-border); border-radius: 12px; background: var(--accent-soft); white-space: nowrap; }
+         border: 1px solid var(--accent-border); border-radius: var(--radius-pill); background: var(--accent-soft); white-space: nowrap; }
 .crumb-label { font: inherit; font-size: 12px; color: var(--text-strong); background: none; border: 0; padding: 0; cursor: pointer;
                min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 button.crumb-label:hover { text-decoration: underline; }
@@ -148,16 +149,17 @@ button.crumb-label:hover { text-decoration: underline; }
 .link-btn { border: 0; background: none; padding: 0; font: inherit; color: var(--accent-text); cursor: pointer; }
 .link-btn:hover { text-decoration: underline; }
 /* "only" on a filter value, shown on hover */
-.only-btn { font-size: 9px; padding: 0 5px; border: 1px solid var(--border-input); border-radius: 3px; background: var(--btn-bg); color: var(--btn-text); cursor: pointer; visibility: hidden; }
+.only-btn { font-size: 9px; padding: 0 5px; border: 1px solid var(--border-input); border-radius: var(--radius-sm); background: var(--btn-bg); color: var(--btn-text); cursor: pointer; visibility: hidden; }
 .check-row:hover .only-btn { visibility: visible; }
 .only-btn:hover { background: var(--radio-checked-bg); border-color: var(--radio-checked-border); color: var(--radio-checked-color); }
 
 /* Optimization tab */
 .opt-scatter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px; padding: 8px 0 0; }
-.opt-scatter-panel { height: 220px; border: 1px solid var(--border); border-radius: 6px; background: var(--plot-bg); }
+.opt-scatter-panel { height: 220px; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; }
 #chart-optimization { display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; background: transparent; border: none; gap: 8px; padding: 0; }
 #opt-minimize-label { font-size: 11px; color: var(--text-label); cursor: pointer; display: none; align-items: center; gap: 4px; white-space: nowrap; }
 </style>
+<link rel="stylesheet" id="ml-theme" href="theme.css">
 <script src="chrome.js"></script>
 <script src="dialog.js"></script>
 <script src="viewmenu.js"></script>
@@ -240,7 +242,7 @@ button.crumb-label:hover { text-decoration: underline; }
   <div id="chart-curves" class="chart-pane"></div>
   <div id="chart-sensitivity" class="chart-pane" style="display:none"></div>
   <div id="chart-optimization" class="chart-pane" style="display:none">
-    <div id="opt-bestsofar" style="height:240px;flex-shrink:0;border:1px solid var(--border);border-radius:6px;background:var(--plot-bg)"></div>
+    <div id="opt-bestsofar" style="height:240px;flex-shrink:0;border:1px solid var(--border);border-radius:var(--radius-lg);overflow:hidden"></div>
     <div id="opt-scatter-grid" class="opt-scatter-grid"></div>
   </div>
 </div>
