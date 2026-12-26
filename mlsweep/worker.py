@@ -19,7 +19,8 @@ the manager goes away without one, the worker detects the TCP connection close:
     MLSWEEP_WORKER_UNACKED_GRACE seconds (default 1800) first, so a restarted
     controller can still collect them instead of running those jobs again.
 
-SIGHUP is ignored so brief SSH disconnects do not kill the worker.
+SIGHUP is ignored so brief SSH disconnects do not kill the worker.  SIGTERM
+(kill, a service manager's stop) stops the runs as MsgShutdown does, then exits.
 
 Invoked by the controller via SSH (or directly for local mode):
     python -m mlsweep.worker --token TOKEN --remote-dir /path/to/project
@@ -32,6 +33,7 @@ Startup behaviour:
 import argparse
 import base64
 import dataclasses
+import errno
 import fcntl
 import functools
 import importlib.metadata
@@ -150,6 +152,7 @@ class RunState:
     # The bundle its mlsweep comes from (see _env.make_shim), kept while it runs.
     code_dir: str | None = None
     kill_at: float = 0.0     # time.time() a cancelled run gets SIGKILL (0 = not scheduled)
+    master_port: int = 0     # the MASTER_PORT a single-node distributed run was given
     monitored: bool = False  # its processes run and its monitor thread watches them
 
 
@@ -587,6 +590,14 @@ def _read_thread(conn: ConnState) -> None:
             }
             for rs in _in_flight.values()
         ]
+        # An attempt waiting for an earlier one to end is the worker's too.  Left
+        # out, a restarted manager would count it lost and requeue its job, and
+        # it would then start beside the requeued copy.  Its pid is 0: not started.
+        resuming += [
+            {"run_id": m.run_id, "pid": 0, "gpu_ids": list(m.gpu_ids), "experiment": m.experiment,
+             "attempt": m.attempt}
+            for m in _deferred.values()
+        ]
         completed = [dataclasses.asdict(res) for res in _unacked_results.values()]
     # Health is read and the connection made ready under _health.cond, so a probe
     # result lands either in this hello or in a MsgGpuHealth sent on this connection.
@@ -674,15 +685,7 @@ def _exit_if_orphaned(*, keep_results: bool = True) -> None:
 
 def _handle_msg(msg: Any, conn: ConnState) -> None:
     if isinstance(msg, MsgRun):
-        key = (msg.experiment, msg.run_id)
-        with _lock:
-            current = _in_flight.get(key)
-            if current is not None:
-                if msg.attempt and msg.attempt != current.attempt:
-                    _deferred[key] = msg  # started by _end_run once *current* is done
-                # Otherwise a duplicate dispatch of the attempt already running.
-                return
-        _start_run(msg)
+        _start_run(msg, conn)
     elif isinstance(msg, MsgCancel):
         _handle_cancel(msg)
     elif isinstance(msg, MsgCleanup):
@@ -702,24 +705,48 @@ def _handle_msg(msg: Any, conn: ConnState) -> None:
         _switch_ack.set()
 
 
-def _start_run(msg: MsgRun) -> None:
+def _start_run(msg: MsgRun, conn: "ConnState | None" = None) -> None:
     """Register *msg*'s run as in flight and set it up on its own thread.
 
     During a switch the run is held instead, and the new code starts it.
+
+    A run already in flight is not started again: a newer attempt waits in
+    ``_deferred`` for it to finish, and the same attempt is a duplicate.  The
+    check and the registration are one hold of ``_lock``, so two dispatches
+    of a run can never both start it.
+
+    *conn* is the connection a MsgRun arrived on.  One that is no longer the
+    current connection belongs to a manager that has since reconnected.  That
+    manager reconciled from the new connection's hello, which did not list
+    this run, so it has requeued the job.  Starting it would run a copy the
+    manager does not track.
     """
     if not _freezer.start_or_hold(msg):
         return
     key = (msg.experiment, msg.run_id)
+    rs: RunState | None = None
     with _lock:
-        _unacked_results.pop(key, None)  # the manager has moved on to this attempt
-        rs = _in_flight[key] = RunState(
-            run_id=msg.run_id,
-            scratch_path=os.path.join(_scratch_dir, msg.experiment, msg.run_id),
-            gpu_ids=list(msg.gpu_ids),
-            experiment=msg.experiment,
-            attempt=msg.attempt,
-            code_dir=_code_dir,
-        )
+        live = [c for c in _connections if c.ready and not c.closed]
+        current = _in_flight.get(key)
+        if conn is not None and (not live or live[-1] is not conn):
+            pass  # from a connection the manager has left (see the docstring)
+        elif current is not None:
+            if msg.attempt and msg.attempt != current.attempt:
+                _deferred[key] = msg  # started by _end_run once *current* is done
+            # Otherwise a duplicate dispatch of the attempt already running.
+        else:
+            _unacked_results.pop(key, None)  # the manager has moved on to this attempt
+            rs = _in_flight[key] = RunState(
+                run_id=msg.run_id,
+                scratch_path=os.path.join(_scratch_dir, msg.experiment, msg.run_id),
+                gpu_ids=list(msg.gpu_ids),
+                experiment=msg.experiment,
+                attempt=msg.attempt,
+                code_dir=_code_dir,
+            )
+    if rs is None:
+        _freezer.done()  # not set up after all
+        return
     t = threading.Thread(
         target=_handle_run, args=(msg, rs),
         daemon=True,
@@ -1005,8 +1032,20 @@ def _request_push(experiment: str, run_id: str, attempt: int, *, final: bool) ->
 
 
 def _forget_push_locked(key: RunKey) -> None:
+    """Drop what the worker keeps about pushing *key*'s outputs: its scratch dir is gone."""
     _push_queue.pop(key, None)
     _push_caches.pop(key, None)
+    for ident in [i for i in (*_acked, *_pushed_final) if (i[0], i[1]) == key]:
+        _acked.discard(ident)
+        _pushed_final.discard(ident)
+
+
+def _push_given_up_locked(key: RunKey, attempt: int) -> None:
+    """A final push of *attempt* will not be tried again: its scratch stays for the
+    sweep, and nothing waits for the push to discard it."""
+    _acked.discard((key[0], key[1], attempt))
+    if key not in _push_queue and key not in _push_current:
+        _push_caches.pop(key, None)
 
 
 def _discard_if_done_locked(experiment: str, run_id: str, attempt: int) -> str | None:
@@ -1060,11 +1099,17 @@ def _push_once(experiment: str, run_id: str, attempt: int, final: bool, link: _M
         raise _Gone("its scratch dir is gone")
     with _lock:
         cache = _push_caches.setdefault(key, {})
+        # A run nested in this one's directory (run ids a and a/artifacts/b) is
+        # not this one's output.
+        prefix = run_id + "/"
+        nested = {k[1][len(prefix):] for k in (*_in_flight, *_unacked_results, *_deferred, *_push_queue)
+                  if k[0] == experiment and k[1].startswith(prefix)}
 
     def note(text: str) -> None:
         print(f"[worker] {experiment}/{run_id}: {text.strip()}", file=sys.stderr, flush=True)
 
-    files = _outputs.scan(run_dir, cache, max_file_bytes=link.max_file_bytes, chunk_bytes=chunk_bytes, note=note)
+    files = _outputs.scan(run_dir, cache, max_file_bytes=link.max_file_bytes, chunk_bytes=chunk_bytes, note=note,
+                          skip_dirs=nested)
     where = {h: (f, i) for f in files for i, h in enumerate(f.chunks)}
     hashes = sorted(where)
     for _ in range(3):  # a 409 at commit (the manager lost a chunk meanwhile) uploads again
@@ -1134,6 +1179,9 @@ def _push_thread() -> None:
                     _push_cond.notify_all()  # a request for this run may be waiting
         except _Gone as exc:
             print(f"[worker] not pushing {experiment}/{run_id}: {exc}", file=sys.stderr, flush=True)
+            if final:
+                with _lock:
+                    _push_given_up_locked(key, attempt)
             continue
         except Exception as exc:  # network, manager down, file changed under us
             if not final:
@@ -1150,6 +1198,8 @@ def _push_thread() -> None:
                 run_id=run_id, experiment=experiment, attempt=attempt,
                 reason=f"its outputs could not be pushed from this worker ({exc}); they stay in its "
                        f"scratch dir {_scratch_dir} until the scratch sweep")))
+            with _lock:
+                _push_given_up_locked(key, attempt)
             continue
         if final:
             with _lock:
@@ -1206,15 +1256,50 @@ def _run_setup_proc(rs: RunState, cmd: "list[str] | str", cwd: str) -> None:
             stderr=subprocess.STDOUT,
             start_new_session=True,  # so a cancel can signal the whole group
         )
-    assert proc.stdout is not None
-    for line in proc.stdout:
-        _append_log(rs, line)
+    _stream_until_exit(proc, lambda data: _append_log(rs, data))
     proc.wait()
     with _lock:
         rs.setup_proc = None
     _check_cancelled(rs)
     if proc.returncode != 0:
         raise subprocess.CalledProcessError(proc.returncode, cmd)
+
+
+def _stream_until_exit(proc: "subprocess.Popen[bytes]", sink: Callable[[bytes], None],
+                       grace: float | None = None) -> None:
+    """Pass *proc*'s output to *sink* in whole lines until it exits, then close its pipe.
+
+    Output is read for *grace* seconds (``_OUTPUT_GRACE_SECONDS``) after the
+    process exits, then no more.  A daemon it started in the background may
+    hold the pipe open for good, and reading to EOF would never return.
+    """
+    grace = _OUTPUT_GRACE_SECONDS if grace is None else grace
+    assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    partial = b""
+    exited_at: float | None = None
+    try:
+        while True:
+            ready, _, _ = select.select([fd], [], [], 0.2)
+            if ready:
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                partial += chunk
+                cut = partial.rfind(b"\n") + 1
+                if cut or len(partial) >= LOG_CHUNK_BYTES:
+                    cut = cut or len(partial)
+                    sink(partial[:cut])
+                    partial = partial[cut:]
+            if exited_at is None:
+                if proc.poll() is not None:
+                    exited_at = time.monotonic()
+            elif time.monotonic() - exited_at > grace:
+                break
+        if partial:
+            sink(partial)
+    finally:
+        proc.stdout.close()
 
 
 def _find_venv(cwd: str) -> str | None:
@@ -1488,7 +1573,7 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
             master_port = base_env["MLSWEEP_MASTER_PORT"]
         else:
             master_addr = "localhost"
-            master_port = str(dist_master_port(msg.experiment, msg.run_id))
+            master_port = str(_pick_master_port(rs, dist_master_port(msg.experiment, msg.run_id)))
         _dist_base = {
             "WORLD_SIZE": str(world_size),
             "MASTER_ADDR": master_addr,
@@ -1546,6 +1631,34 @@ def _setup_and_spawn(msg: MsgRun, rs: RunState) -> None:
         name=f"run-{msg.run_id}",
     )
     t.start()
+
+
+def _port_free(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        try:
+            s.bind(("127.0.0.1", port))
+        except OSError:
+            return False
+    return True
+
+
+def _pick_master_port(rs: RunState, preferred: int, low: int = 20000, high: int = 30000,
+                      free: Callable[[int], bool] = _port_free) -> int:
+    """A MASTER_PORT for a single-node distributed run: *preferred* (the run's
+    hashed port) unless another run of this worker has it or it is in use, else
+    the next port after it that is neither, in [low, high)."""
+    with _lock:
+        taken = {r.master_port for r in _in_flight.values() if r is not rs and r.master_port}
+    span = high - low
+    for i in range(span):
+        port = low + (preferred - low + i) % span
+        if port not in taken and free(port):
+            break
+    else:
+        port = preferred
+    with _lock:
+        rs.master_port = port
+    return port
 
 
 # After every rank has exited, how long rank 0's output is still read.  A child
@@ -1663,6 +1776,9 @@ def _run_thread(
         try:
             exit_code = _wait_for_ranks(procs, state, fd=fd, partial=partial, exited=exited, record=record)
             finishing = True
+            # What the ranks left running in their groups (a dataloader worker,
+            # a daemon) would keep the run's GPUs and memory after its result.
+            _stop_groups([p.pid for p in procs])
         except Exception as exc:
             _freezer.abandon(_run_member(state.experiment, state.run_id))
             finishing = True
@@ -1789,7 +1905,7 @@ def _discard_run_dir_locked(experiment: str, run_id: str) -> str | None:
     paths = _run_dir_paths(experiment, run_id)
     if paths is None or not os.path.isdir(paths[1]):
         return None
-    return _scratch.discard(_scratch_dir, paths[1])
+    return _scratch.discard_run(_scratch_dir, paths[1])
 
 
 def _remove_empty_parents(experiment: str, run_id: str) -> None:
@@ -1818,6 +1934,35 @@ def _signal_ranks(pids: list[int], sig: int) -> None:
             os.killpg(pid, sig)
         except OSError:
             pass
+
+
+# How long what a finished run's ranks left behind gets after SIGTERM, before SIGKILL.
+_LEFTOVER_GRACE_SECONDS = 5.0
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True  # it exists, but is not ours to signal (EPERM)
+    return True
+
+
+def _stop_groups(pgids: list[int], grace: float | None = None) -> None:
+    """SIGTERM the process groups in *pgids* that still have members, and
+    SIGKILL those still alive after *grace* seconds."""
+    grace = _LEFTOVER_GRACE_SECONDS if grace is None else grace
+    alive = [g for g in pgids if _group_alive(g)]
+    if not alive:
+        return
+    _signal_ranks(alive, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    while alive and time.monotonic() < deadline:
+        time.sleep(0.05)
+        alive = [g for g in alive if _group_alive(g)]
+    _signal_ranks(alive, signal.SIGKILL)
 
 
 def _cancel_covers(cancel_attempt: int, attempt: int) -> bool:
@@ -1850,17 +1995,17 @@ def _sweep_scratch(scratch_ttl: float, env_ttl: float, env_root: str | None, now
                 if key in _in_flight or key in _unacked_results or key in _deferred:
                     return False
                 discard_it()
+                _forget_push_locked(key)
                 return True
 
         for experiment, run_id in _scratch.sweep_runs(_scratch_dir, scratch_ttl, now=now, claim=claim):
             print(f"[worker] removed the scratch dir of {experiment}/{run_id}, unused for "
                   f"{scratch_ttl / 86400:g} days", file=sys.stderr, flush=True)
 
-        def busy(experiment: str) -> bool:
-            with _lock:
-                return any(k[0] == experiment for k in (*_in_flight, *_unacked_results, *_deferred))
+        def busy_locked(experiment: str) -> bool:
+            return any(k[0] == experiment for k in (*_in_flight, *_unacked_results, *_deferred))
 
-        _scratch.remove_empty_dirs(_scratch_dir, keep=busy)
+        _scratch.remove_empty_dirs(_scratch_dir, keep=busy_locked, guard=lambda: _lock)
         for path in _scratch.unclaimed_worker_dirs(_scratch_dir, scratch_ttl, now=now):
             print(f"[worker] removed {path}, left by a worker that is no longer running",
                   file=sys.stderr, flush=True)
@@ -1941,10 +2086,31 @@ def _handle_cancel(msg: MsgCancel) -> None:
 # their GPUs, and run alongside the copies the manager requeued.
 _SHUTDOWN_GRACE_SECONDS = _env_seconds("MLSWEEP_WORKER_SHUTDOWN_GRACE", 120.0)
 _stop_runs_on_exit = False
+# Set by the SIGTERM handler.  The accept loop, on the main thread, sees it
+# within a quarter second and shuts down as for MsgShutdown.  The handler only
+# sets flags: it runs between two bytecodes of whatever the main thread does,
+# which may hold a lock it would need.
+_term_requested = False
+
+
+def _on_sigterm(signum: int, frame: Any) -> None:
+    global _term_requested, _stop_runs_on_exit
+    _stop_runs_on_exit = True
+    _term_requested = True
 
 
 def _stop_runs(grace: float) -> None:
-    """SIGTERM every in-flight run, wait up to *grace* seconds, then SIGKILL the rest."""
+    """SIGTERM every in-flight run, wait up to *grace* seconds, then SIGKILL the rest.
+
+    Every run is marked cancelled first, so one still setting up stops before
+    it spawns instead of starting after the SIGTERM went out.  Attempts waiting
+    for a run to end are dropped.
+    """
+    with _lock:
+        for rs in _in_flight.values():
+            rs.cancelled = True
+        _deferred.clear()
+
     def groups() -> list[int]:
         with _lock:
             states = list(_in_flight.values())
@@ -2102,9 +2268,35 @@ def _ipc_socket_path(port: int) -> str:
     path = os.path.join(_scratch_dir, f".worker-{port}.sock")
     if len(os.fsencode(path)) < 100:
         return path
-    short = os.path.join(tempfile.gettempdir(), f"mlsweep-{os.getuid()}")
-    os.makedirs(short, mode=0o700, exist_ok=True)
-    return os.path.join(short, f"worker-{port}.sock")
+    return os.path.join(_user_tmp_dir(), f"worker-{port}.sock")
+
+
+def _user_tmp_dir() -> str:
+    """This user's own directory in the system temp dir, created 0700 and checked
+    to be owned by this user (see ``_worker_bundle.private_dir``)."""
+    return _worker_bundle.private_dir(os.path.join(tempfile.gettempdir(), f"mlsweep-{os.getuid()}"))
+
+
+def _legacy_port_holder(port: int) -> bool:
+    """Whether a worker of this user from before the port lock moved holds *port*.
+
+    Such a worker locks ``/tmp/.mlsweep_worker_port_<port>.lock``.  Only a file
+    this user owns counts, and only once binding the port has failed.
+    """
+    try:
+        fd = os.open(f"/tmp/.mlsweep_worker_port_{port}.lock", os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            return False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
 
 
 def _ipc_thread(sock_path: str, listener: socket.socket | None = None) -> None:
@@ -2616,9 +2808,13 @@ def _stage(msg: MsgUpgrade, run: Callable[..., "subprocess.CompletedProcess[str]
         target = _worker_bundle.unpack(base64.b64decode(msg.data), _default_bundle_root(), msg.bundle)
         command = [sys.executable, os.path.join(target, _worker_bundle.LAUNCHER)]
     elif msg.bundle:
-        target = os.path.join(_default_bundle_root(), msg.bundle)
-        if not os.path.isfile(os.path.join(target, _worker_bundle.COMPLETE)):
-            raise RuntimeError(f"bundle {msg.bundle} is not on this host and none was sent")
+        if "/" in msg.bundle or msg.bundle.startswith("."):
+            raise RuntimeError(f"not a bundle id: {msg.bundle!r}")
+        root = _worker_bundle.private_dir(_default_bundle_root())
+        target = os.path.join(root, msg.bundle)
+        if not _worker_bundle.verified(target, msg.bundle):
+            raise RuntimeError(f"bundle {msg.bundle} is not on this host (or its files do not match "
+                               f"its id) and none was sent")
         command = [sys.executable, os.path.join(target, _worker_bundle.LAUNCHER)]
     else:
         command = _own_command()
@@ -2655,6 +2851,8 @@ def _switch_thread(msg: MsgUpgrade) -> None:
             _call_off(msg, why)
             return
         try:
+            if _term_requested:
+                raise RuntimeError("the worker was told to stop (SIGTERM)")
             path = _write_handoff(records, fallback=_fallback_command())
             _close_manager_connections()
             print(f"[worker] switching to {msg.bundle or 'the code on disk'}", file=sys.stderr, flush=True)
@@ -2755,59 +2953,149 @@ def _restore(path: str) -> tuple[socket.socket, socket.socket | None, list[Calla
     Returns the listening socket, the logger socket, and the steps that start
     the carried-over work, run once the worker's threads are up.  Raises if the
     file cannot be used, before anything has started.
+
+    The whole file is read and checked before any descriptor it names is
+    touched.  Then the descriptors are adopted.  If anything fails, they are
+    left open and inheritable, as the old code passed them, so ``_fall_back``
+    can hand them back to it.
     """
-    global _scratch_dir, _ipc_sock_path, _port, _port_lock, _scratch_claim, _link
     with open(path) as handoff:
         doc = json.load(handoff)
     if doc.get("format") != HANDOFF_FORMAT:
         raise ValueError(f"handoff format {doc.get('format')!r}, this code reads {HANDOFF_FORMAT}")
-    server = socket.socket(fileno=doc["server_fd"])
-    ipc_listener = socket.socket(fileno=doc["ipc_listen_fd"]) if doc.get("ipc_listen_fd") is not None else None
-    for fd in (doc["server_fd"], doc.get("port_lock_fd"), doc.get("scratch_claim_fd"), doc.get("ipc_listen_fd")):
-        if fd is not None:
-            os.set_inheritable(fd, False)
-    _port = int(doc["port"])
-    _port_lock = os.fdopen(doc["port_lock_fd"], "w") if doc.get("port_lock_fd") is not None else None
-    _scratch_claim = os.fdopen(doc["scratch_claim_fd"], "w") if doc.get("scratch_claim_fd") is not None else None
-    _scratch_dir = doc["scratch_dir"]
-    _ipc_sock_path = doc["ipc_sock_path"]
-    _health.health.update({int(g): why for g, why in doc["health"].items()})
-    if doc.get("link"):
-        _link = _ManagerLink(**doc["link"])
+    plan = _read_handoff(doc)
+    try:
+        return _adopt_handoff(plan)
+    except BaseException:
+        for fd in plan["fds"]:
+            try:
+                os.set_inheritable(fd, True)
+            except OSError:
+                pass
+        raise
+
+
+def _fd(value: Any) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"not a file descriptor: {value!r}")
+    os.fstat(value)  # raises if it is not open
+    return value
+
+
+def _read_handoff(doc: dict[str, Any]) -> dict[str, Any]:
+    """Everything a handoff document says, parsed and checked, with no descriptor touched."""
+    def opt_fd(key: str) -> int | None:
+        return _fd(doc[key]) if doc.get(key) is not None else None
+
+    plan: dict[str, Any] = {
+        "server_fd": _fd(doc["server_fd"]),
+        "port_lock_fd": opt_fd("port_lock_fd"),
+        "scratch_claim_fd": opt_fd("scratch_claim_fd"),
+        "ipc_listen_fd": opt_fd("ipc_listen_fd"),
+        "port": int(doc["port"]),
+        "scratch_dir": str(doc["scratch_dir"]),
+        "ipc_sock_path": str(doc["ipc_sock_path"]),
+        "health": {int(g): why for g, why in doc["health"].items()},
+        "link": _ManagerLink(**doc["link"]) if doc.get("link") else None,
+        "unacked": [from_obj(r) for r in doc["unacked"]],
+        "deferred": [from_obj(m) for m in doc["deferred"]],
+        "push": [(str(e), str(r), int(a), bool(final), int(failures))
+                 for e, r, a, final, failures in doc["push"]],
+        "acked": [(str(e), str(r), int(a)) for e, r, a in doc["acked"]],
+        "pushed_final": [(str(e), str(r), int(a)) for e, r, a in doc["pushed_final"]],
+        "held": [from_obj(m) for m in doc["held"]],
+    }
+    for kind, msgs in (("unacked", plan["unacked"]), ("deferred", plan["deferred"]), ("held", plan["held"])):
+        want = MsgResult if kind == "unacked" else MsgRun
+        if not all(isinstance(m, want) for m in msgs):
+            raise ValueError(f"the handoff's {kind} entries are not {want.__name__}s")
+    runs = []
+    for run in doc["runs"]:
+        rs = RunState(**{f: run[f] for f in _HANDOFF_RUN_FIELDS if f in run}, monitored=True)
+        if rs.sent_seq < rs.log_seq:  # logged but not sent before the switch
+            try:
+                with open(os.path.join(rs.scratch_path, "training.log"), "rb") as log:
+                    log.seek(rs.sent_seq)
+                    rs.pending_log.append(log.read(rs.log_seq - rs.sent_seq))
+            except OSError:
+                rs.sent_seq = rs.log_seq
+        rcs = list(run["rcs"])
+        runs.append({"rs": rs, "fd": _fd(run["fd"]), "partial": base64.b64decode(run["partial"]),
+                     "exited": bool(run["exited"]), "artifacts_path": str(run["artifacts_path"]),
+                     "run_dir": str(run["run_dir"]), "return_files": list(run["return_files"]),
+                     "procs": [_AdoptedProc(int(pid), rc) for pid, rc in zip(rs.pids, rcs)]})
+    plan["runs"] = runs
+    ipc = []
+    for conn in doc["ipc"]:
+        key = conn.get("key")
+        ipc.append({"fd": _fd(conn["fd"]), "buf": base64.b64decode(conn["buf"]),
+                    "key": (str(key[0]), str(key[1])) if key else None, "claimed": bool(conn["claimed"])})
+    plan["ipc"] = ipc
+    fds = [plan["server_fd"], plan["port_lock_fd"], plan["scratch_claim_fd"], plan["ipc_listen_fd"],
+           *(r["fd"] for r in runs), *(c["fd"] for c in ipc)]
+    plan["fds"] = [fd for fd in fds if fd is not None]
+    if len(set(plan["fds"])) != len(plan["fds"]):
+        raise ValueError("the handoff names a file descriptor twice")
+    return plan
+
+
+def _adopt_handoff(plan: dict[str, Any]) -> tuple[socket.socket, socket.socket | None, list[Callable[[], None]]]:
+    """Take ownership of what ``_read_handoff`` checked: the descriptors, and the worker's state."""
+    global _scratch_dir, _ipc_sock_path, _port, _port_lock, _scratch_claim, _link
+    socks: list[socket.socket] = []
+    try:
+        server = socket.socket(fileno=plan["server_fd"])
+        socks.append(server)
+        ipc_listener = None
+        if plan["ipc_listen_fd"] is not None:
+            ipc_listener = socket.socket(fileno=plan["ipc_listen_fd"])
+            socks.append(ipc_listener)
+        ipc_socks = []
+        for conn in plan["ipc"]:
+            sock = socket.socket(fileno=conn["fd"])
+            socks.append(sock)
+            ipc_socks.append(sock)
+        # closefd=False: the worker holds these for its lifetime, and a failure
+        # here must not close them under the code it falls back to.
+        port_lock = os.fdopen(plan["port_lock_fd"], "w", closefd=False) if plan["port_lock_fd"] is not None else None
+        scratch_claim = (os.fdopen(plan["scratch_claim_fd"], "w", closefd=False)
+                         if plan["scratch_claim_fd"] is not None else None)
+    except BaseException:
+        for sock in socks:
+            sock.detach()  # leave the descriptor open
+        raise
+    for fd in plan["fds"]:
+        os.set_inheritable(fd, False)
+
+    _port = plan["port"]
+    _port_lock, _scratch_claim = port_lock, scratch_claim
+    _scratch_dir = plan["scratch_dir"]
+    _ipc_sock_path = plan["ipc_sock_path"]
+    _health.health.update(plan["health"])
+    if plan["link"] is not None:
+        _link = plan["link"]
 
     starts: list[Callable[[], None]] = []
     now = time.time()
     with _lock:
-        for r in doc["unacked"]:
-            res = from_obj(r)
+        for res in plan["unacked"]:
             _unacked_results[(res.experiment, res.run_id)] = res
-        for m in doc["deferred"]:
-            msg = from_obj(m)
+        for msg in plan["deferred"]:
             _deferred[(msg.experiment, msg.run_id)] = msg
-        for e, r, a, final, failures in doc["push"]:
+        for e, r, a, final, failures in plan["push"]:
             _push_queue[(e, r)] = (a, final, time.monotonic(), failures)
-        _acked.update((e, r, a) for e, r, a in doc["acked"])
-        _pushed_final.update((e, r, a) for e, r, a in doc["pushed_final"])
-        for run in doc["runs"]:
-            os.set_inheritable(run["fd"], False)
-            rs = RunState(**{f: run[f] for f in _HANDOFF_RUN_FIELDS if f in run}, monitored=True)
-            if rs.sent_seq < rs.log_seq:  # logged but not sent before the switch
-                try:
-                    with open(os.path.join(rs.scratch_path, "training.log"), "rb") as log:
-                        log.seek(rs.sent_seq)
-                        rs.pending_log.append(log.read(rs.log_seq - rs.sent_seq))
-                except OSError:
-                    rs.sent_seq = rs.log_seq
+        _acked.update(plan["acked"])
+        _pushed_final.update(plan["pushed_final"])
+        for run in plan["runs"]:
+            rs = run["rs"]
             _in_flight[(rs.experiment, rs.run_id)] = rs
-            procs = [_AdoptedProc(pid, rc) for pid, rc in zip(rs.pids, run["rcs"])]
             _freezer.join(_run_member(rs.experiment, rs.run_id))
 
-            def start_monitor(rs: RunState = rs, run: dict[str, Any] = run, procs: list[Any] = procs) -> None:
+            def start_monitor(rs: RunState = rs, run: dict[str, Any] = run) -> None:
                 threading.Thread(
                     target=_run_thread,
-                    args=(procs, rs, run["artifacts_path"], run["run_dir"], run["return_files"]),
-                    kwargs={"fd": run["fd"], "partial": base64.b64decode(run["partial"]),
-                            "exited": run["exited"]},
+                    args=(run["procs"], rs, run["artifacts_path"], run["run_dir"], run["return_files"]),
+                    kwargs={"fd": run["fd"], "partial": run["partial"], "exited": run["exited"]},
                     daemon=True, name=f"run-{rs.run_id}").start()
                 if rs.kill_at:
                     timer = threading.Timer(max(0.0, rs.kill_at - now), _kill_if_still_running,
@@ -2815,14 +3103,11 @@ def _restore(path: str) -> tuple[socket.socket, socket.socket | None, list[Calla
                     timer.daemon = True
                     timer.start()
             starts.append(start_monitor)
-    for conn in doc["ipc"]:
-        os.set_inheritable(conn["fd"], False)
-        key = conn.get("key")
-        owner = _in_flight.get((key[0], key[1])) if key else None
-        starts.append(functools.partial(_start_ipc_conn, socket.socket(fileno=conn["fd"]),
-                                        base64.b64decode(conn["buf"]), owner, conn["claimed"]))
-    for m in doc["held"]:
-        starts.append(functools.partial(_start_run, from_obj(m)))
+    for conn, sock in zip(plan["ipc"], ipc_socks):
+        owner = _in_flight.get(conn["key"]) if conn["key"] else None
+        starts.append(functools.partial(_start_ipc_conn, sock, conn["buf"], owner, conn["claimed"]))
+    for m in plan["held"]:
+        starts.append(functools.partial(_start_run, m))
     return server, ipc_listener, starts
 
 
@@ -2894,6 +3179,9 @@ def _accept_loop(server_sock: socket.socket) -> None:
     server_sock.settimeout(0.25)
     _freezer.join("accept")
     while not _shutdown_event.is_set():
+        if _term_requested:
+            _shutdown_event.set()
+            break
         _freezer.checkpoint("accept", dict)
         try:
             client_sock, _ = server_sock.accept()
@@ -2998,7 +3286,10 @@ def main() -> None:
             # special handling.  The winner holds LOCK_SH for its lifetime so
             # late arrivals also wait correctly.
             if args.port != 0:
-                lock_path = f"/tmp/.mlsweep_worker_port_{args.port}.lock"
+                # In this user's own directory: a lock file in /tmp itself could
+                # be made or held by another user, and a worker that saw it held
+                # would report a port some other process listens on.
+                lock_path = os.path.join(_user_tmp_dir(), f"worker-port-{args.port}.lock")
                 _port_lock = open(lock_path, "w")
                 try:
                     fcntl.flock(_port_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3010,7 +3301,13 @@ def main() -> None:
             # Bind TCP port (fixed or ephemeral)
             server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             server_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            server_sock.bind(("", args.port))
+            try:
+                server_sock.bind(("", args.port))
+            except OSError as exc:
+                if exc.errno == errno.EADDRINUSE and args.port and _legacy_port_holder(args.port):
+                    print(f"PORT={args.port}", flush=True)
+                    sys.exit(0)
+                raise
             _port = server_sock.getsockname()[1]
             server_sock.listen(10)
 
@@ -3030,6 +3327,8 @@ def main() -> None:
         _server_sock = server_sock
         # Ignore SIGHUP so brief SSH disconnects don't kill the worker
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        # kill, systemd's stop: stop the runs as MsgShutdown does (see _on_sigterm).
+        signal.signal(signal.SIGTERM, _on_sigterm)
 
         # The IPC thread takes logger.py connections.
         ipc_t = threading.Thread(target=_ipc_thread, args=(_ipc_sock_path, ipc_listener), daemon=True)

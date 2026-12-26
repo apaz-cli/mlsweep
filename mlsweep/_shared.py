@@ -667,10 +667,21 @@ def from_obj(obj: dict[str, Any]) -> Any:
     return cls(**{k: v for k, v in obj.items() if k in known})
 
 
-async def aread_msg(reader: asyncio.StreamReader) -> bytes:
-    """Read one length-prefixed message from an asyncio StreamReader."""
+# The largest message a peer may send.  The largest real ones (a hello listing
+# many unacknowledged results, a run's file payload) are well under this.
+MAX_MSG_BYTES = 64 << 20
+
+
+async def aread_msg(reader: asyncio.StreamReader, limit: int = MAX_MSG_BYTES) -> bytes:
+    """Read one length-prefixed message from an asyncio StreamReader.
+
+    Raises ConnectionError for a message longer than *limit*: the stream
+    cannot be read past it, so the connection has to go.
+    """
     hdr = await reader.readexactly(4)
     (n,) = struct.unpack(">I", hdr)
+    if n > limit:
+        raise ConnectionError(f"a message of {n} bytes, over the limit of {limit}")
     return await reader.readexactly(n)
 
 

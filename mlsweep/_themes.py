@@ -371,6 +371,10 @@ def problems(css: str) -> list[str]:
             out.append("it uses @import")
         if re.search(r"(image-set|(?<![\w-])src)\s*\(", low):
             out.append("it uses image-set() or src(); use url()")
+    if not out:
+        deep = complexity_problem(css)
+        if deep:
+            out.append(deep)
     return sorted(set(out))
 
 
@@ -733,25 +737,77 @@ def variables(css_sources: list[str], appearance: str) -> dict[str, str]:
     return out
 
 
-def _resolve(value: str, vars_: dict[str, str], depth: int = 0) -> str:
-    """*value* with its var() references replaced."""
-    if depth > 30:
-        return ""
+# var() can refer to var()s that refer to more, so a small theme can ask for an
+# enormous value.  Real values are short; past these limits a theme is refused.
+MAX_RESOLVED_CHARS = 4096
+MAX_SUBSTITUTIONS = 20_000
+_VAR_RE = re.compile(r"var\(([^()]*(?:\([^()]*\)[^()]*)*)\)")
 
-    def sub(m: re.Match[str]) -> str:
-        inner = m.group(1)
-        name, _, fallback = inner.partition(",")
-        name = name.strip()
-        if name in vars_:
-            return _resolve(vars_[name], vars_, depth + 1)
-        return _resolve(fallback.strip(), vars_, depth + 1)
 
-    for _ in range(50):
-        m = re.search(r"var\(([^()]*(?:\([^()]*\)[^()]*)*)\)", value)
-        if not m:
-            break
-        value = value[:m.start()] + sub(m) + value[m.end():]
-    return value
+class _Resolver:
+    """Resolves var() references against one set of variables, each name once."""
+
+    def __init__(self, vars_: dict[str, str]) -> None:
+        self.vars = vars_
+        self.memo: dict[str, str] = {}
+        self.active: set[str] = set()
+        self.subs = 0
+
+    def name(self, name: str) -> str | None:
+        """The resolved value of variable *name*; None if it is unset or part of a cycle."""
+        if name in self.memo:
+            return self.memo[name]
+        if name not in self.vars or name in self.active:
+            return None
+        self.active.add(name)
+        try:
+            out = self.value(self.vars[name])
+        finally:
+            self.active.discard(name)
+        self.memo[name] = out
+        return out
+
+    def value(self, value: str) -> str:
+        out: list[str] = []
+        size = 0
+        i = 0
+        for m in _VAR_RE.finditer(value):
+            self.subs += 1
+            if self.subs > MAX_SUBSTITUTIONS:
+                raise ThemeError(f"its var() references go more than {MAX_SUBSTITUTIONS} deep")
+            name, _, fallback = m.group(1).partition(",")
+            got = self.name(name.strip())
+            if got is None:
+                got = self.value(fallback.strip())
+            out += [value[i:m.start()], got]
+            size += m.start() - i + len(got)
+            if size > MAX_RESOLVED_CHARS:
+                raise ThemeError(f"a value built from its var() references is over {MAX_RESOLVED_CHARS} characters")
+            i = m.end()
+        out.append(value[i:])
+        return "".join(out)
+
+
+def _resolve(value: str, vars_: dict[str, str], resolver: _Resolver | None = None) -> str:
+    """*value* with its var() references replaced.  A ThemeError if it grows past the limits."""
+    return (resolver or _Resolver(vars_)).value(value)
+
+
+def complexity_problem(theme_css: str, base: str | None = None) -> str | None:
+    """Why resolving *theme_css*'s variables would take too long, or None."""
+    return _complexity_problem(theme_css, base_css() if base is None else base)
+
+
+@lru_cache(maxsize=64)
+def _complexity_problem(theme_css: str, base: str) -> str | None:
+    try:
+        for appearance in APPEARANCES:
+            r = _Resolver(variables([base, theme_css], appearance))
+            for name in r.vars:
+                r.name(name)
+    except ThemeError as e:
+        return str(e)
+    return None
 
 
 def _num(tok: str, scale: float = 1.0) -> float:
@@ -933,7 +989,7 @@ PAIRS: list[tuple[str, str, float, str]] = [
 ]
 for _i in range(1, 11):
     PAIRS.append((f"--series-{_i}", "--plot-bg", 1.5, f"chart line {_i}"))
-for _c in ("red", "green", "yellow", "blue", "magenta", "cyan"):
+for _c in ("red", "green", "yellow", "blue", "magenta", "cyan", "white", "bright-white"):
     PAIRS.append((f"--ansi-{_c}", "--log-bg", 2.5, f"log text in ANSI {_c}"))
 
 
@@ -964,16 +1020,20 @@ def base_css() -> str:
 
 
 def check(theme_css: str, base: str | None = None) -> list[Contrast]:
-    """Contrast of each pair in ``PAIRS`` under *theme_css*, in both appearances."""
+    """Contrast of each pair in ``PAIRS`` under *theme_css*, in both appearances.
+
+    A ThemeError if its var() references expand past the limits (``complexity_problem``).
+    """
     base = base_css() if base is None else base
     out = []
     for appearance in APPEARANCES:
         vars_ = variables([base, theme_css], appearance)
-        page = parse_color(_resolve(vars_.get("--bg", "#ffffff"), vars_)) or (1.0, 1.0, 1.0, 1.0)
+        r = _Resolver(vars_)
+        page = parse_color(_resolve(vars_.get("--bg", "#ffffff"), vars_, r)) or (1.0, 1.0, 1.0, 1.0)
         page = _over(page, (1.0, 1.0, 1.0, 1.0))
         for fg_name, bg_name, need, what in PAIRS:
-            fg = parse_color(_resolve(vars_.get(fg_name, ""), vars_))
-            bg = parse_color(_resolve(vars_.get(bg_name, ""), vars_))
+            fg = parse_color(_resolve(vars_.get(fg_name, ""), vars_, r))
+            bg = parse_color(_resolve(vars_.get(bg_name, ""), vars_, r))
             ratio = None
             if fg is not None and bg is not None:
                 solid_bg = _over(bg, page)

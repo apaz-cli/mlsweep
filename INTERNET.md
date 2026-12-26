@@ -212,9 +212,9 @@ Untrusted submitters also need these:
 
 ## Done
 
-Tests are in `tests/test_security.py`. The byte and file-count limits, the zip limit,
-the worker hello deadline, constant-time comparison and the `--` arguments have no
-dedicated test.
+Tests are in `tests/test_security.py` and `tests/test_review_fixes_http.py`. The byte
+and file-count limits, the limit of four zip exports at once, the worker hello
+deadline, constant-time comparison and the `--` arguments have no dedicated test.
 
 Paths and IDs:
 
@@ -257,10 +257,19 @@ Limits and records:
   to disk rather than into memory.
 - WebSocket messages are capped at 1 MB, notes uploads at 1000 files, and zip exports
   at four at a time, with the rest waiting.
+- Zip exports are built in `<mlsweep-dir>/tmp` (mode 0700), not the system temp
+  directory, and one larger than 20 GB is refused with 413. `MLSWEEP_EXPORT_MAX_GB`
+  changes the cap. Export files a stopped manager left behind are removed at startup
+  once they are an hour old.
+- Number fields refuse `NaN` and `Infinity`, and integer fields refuse `true` and
+  `false`. A command on the event WebSocket that is not a JSON object gets an error
+  reply, and the connection stays open.
 - A worker's first frame is capped at 1 MB with a 30-second deadline.
 - `<mlsweep-dir>/audit.log` records every change and refused login, without query
   strings.
-- A 500 no longer returns exception text to the client.
+- A 500 no longer returns exception text to the client. The details go to the
+  manager's log. This includes a Bayesian sweep that fails to start and a file the
+  inspector cannot read.
 - The `aiohttp` floor is 3.14.5, which had no published advisories when this was
   written, and `.github/workflows/audit.yml` runs `pip-audit` weekly.
 

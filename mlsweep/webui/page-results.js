@@ -4,10 +4,12 @@ const INIT_EXP = _urlParams.get("experiment") || "";
 const INIT_RUN = _urlParams.get("run") || "";
 // The rest of the view, as syncUrl writes it.  It applies to INIT_EXP's first load.
 const TABS = ["curves", "sensitivity", "optimization"];
+const LEGEND_PLACES = ["out", "in", "off"];  // the curves legend: beside the plot, over it, or hidden
 const INIT_VIEW = {
   tab: TABS.includes(_urlParams.get("tab")) ? _urlParams.get("tab") : "curves",
   metric: _urlParams.get("metric"),
   color: _urlParams.get("color"),
+  legend: LEGEND_PLACES.includes(_urlParams.get("legend")) ? _urlParams.get("legend") : "out",
   smooth: Math.min(0.99, Math.max(0, parseFloat(_urlParams.get("smooth")) || 0)),
   maximize: _urlParams.get("maximize") === "1",
   hiddenRuns: _urlParams.getAll("hide_run"),
@@ -26,8 +28,13 @@ const currentPalette = () => MLTheme.series();
 
 let DATA         = null;  // experiment metadata (dims, runs, metricNames, subDims)
 let METRIC_CACHE = {};    // metric_name → {run_hash: {steps, values}}, loaded on demand
-let colorBy      = null;  // dim name to color by (curves tab)
+let colorBy      = null;  // dim name to color by (curves tab), or EACH_RUN
+// The color-by choice that gives every run a color of its own.  A dim name
+// never starts with "_", so it cannot clash with one.
+const EACH_RUN = "_run";
+const defaultColorBy = () => Object.keys(DATA.dims)[0] || EACH_RUN;
 let metric       = INIT_VIEW.metric || "loss";
+let legendPlace  = INIT_VIEW.legend;  // one of LEGEND_PLACES
 let smoothAlpha  = INIT_VIEW.smooth;  // EMA alpha; 0 = disabled
 let filters      = {};    // dim → Set of visible values
 let METRIC_NAMES = [];    // populated by buildMetricSelect
@@ -106,7 +113,7 @@ function buildActiveChart() {
 // Reloading the page or sending its link shows the same view.  Defaults are
 // left out.  Written a moment after the last change, as a dragged slider
 // would otherwise replace the history entry on every step.
-const VIEW_KEYS = ["experiment", "run", "tab", "metric", "color", "smooth", "maximize", "hide_run"];
+const VIEW_KEYS = ["experiment", "run", "tab", "metric", "color", "legend", "smooth", "maximize", "hide_run"];
 let _syncTimer = null;
 function syncUrl() {
   clearTimeout(_syncTimer);
@@ -123,7 +130,8 @@ function writeUrl() {
     if (selectedRun) p.set("run", selectedRun);
     if (activeTab !== "curves") p.set("tab", activeTab);
     if (metric) p.set("metric", metric);
-    if (colorBy && colorBy !== Object.keys(DATA.dims)[0]) p.set("color", colorBy);
+    if (colorBy && colorBy !== defaultColorBy()) p.set("color", colorBy);
+    if (legendPlace !== "out") p.set("legend", legendPlace);
     if (smoothAlpha) p.set("smooth", smoothAlpha.toFixed(2));
     if (!optMinimize) p.set("maximize", "1");
     for (const h of hiddenRuns) p.append("hide_run", h);
@@ -264,9 +272,19 @@ function buildCurvesChart() {
     runs = runs.filter(r => colorBy in r.combo);
 
   const isMetricColor = colorBy.startsWith("_m:");
+  // Colored run by run: no legend, and no legend value to pick out.
+  const perRun = isMetricColor || colorBy === EACH_RUN;
   let getColor, getGroup, showLegendFor;
 
-  if (isMetricColor) {
+  if (colorBy === EACH_RUN) {
+    // By the run's place in the experiment, so a run keeps its color when
+    // the filters hide others.
+    const palette = currentPalette();
+    const index   = new Map(DATA.runs.map((r, i) => [r.hash, i]));
+    getColor        = r     => palette[index.get(r.hash) % palette.length] || noColor();
+    getGroup        = r     => r.hash;
+    showLegendFor   = ()    => false;
+  } else if (isMetricColor) {
     const colorMap_ = metricColorsForRuns(DATA.runs, colorBy.slice(3));
     getColor        = r     => colorMap_.get(r.hash) || noColor();
     getGroup        = r     => r.hash;
@@ -329,7 +347,7 @@ function buildCurvesChart() {
 
   const traces = [...lineTraces, ...dotTraces, ...legendTraces];
   _chartRunColors = runs.map(getColor);
-  _chartRunGroups = isMetricColor ? [] : runs.map(getGroup);
+  _chartRunGroups = perRun ? [] : runs.map(getGroup);
   if (selectedGroup !== null && !_chartRunGroups.includes(selectedGroup)) selectedGroup = null;
 
   Plotly.react("chart-curves", traces, {
@@ -337,10 +355,11 @@ function buildCurvesChart() {
     xaxis: { title: "step", gridcolor: plotGrid, color: plotText, ...integerTicks(lineTraces.flatMap(t => t.x.length ? [t.x[0], t.x[t.x.length - 1]] : [])) },
     yaxis: { title: metric, gridcolor: plotGrid, color: plotText, autorange: true },
     font: { family: MLTheme.value("--font-sans") }, paper_bgcolor: plotBg, plot_bgcolor: "transparent",
-    legend: { bgcolor: "transparent", groupclick: "toggleitem", itemdoubleclick: false, font: { size: 11, color: plotText },
-              title: isMetricColor ? undefined : { text: colorBy, font: { size: 11, color: plotText } } },
+    showlegend: legendPlace !== "off",
+    legend: { groupclick: "toggleitem", itemdoubleclick: false, ...legendLayout(perRun ? null : colorBy) },
     hovermode: "closest",
-  }, { responsive: true, scrollZoom: true, displaylogo: false });
+  }, { responsive: true, scrollZoom: true, displaylogo: false,
+       modeBarButtonsToAdd: perRun ? [] : [LEGEND_BUTTON] });
 
   // Capture trace-index map for incremental WS updates.
   _traceIndexMap = {};
@@ -365,6 +384,38 @@ function buildCurvesChart() {
     LAST_EMA_S[metric][r.hash] = s;
   }
 }
+
+// The curves legend for legendPlace.  Over the plot it is a panel like the
+// sidebar's filters: their fill, border and type, the dim name as a heading.
+function legendLayout(title) {
+  const text = cssVar("--plot-text");
+  const base = { font: { size: 11, color: text },
+                 title: title === null ? undefined : { text: title, font: { size: 11, color: text } } };
+  if (legendPlace !== "in") return { ...base, bgcolor: "transparent", borderwidth: 0,
+                                     x: 1.02, y: 1, xanchor: "left", yanchor: "top" };
+  return { ...base, x: 0.99, y: 0.99, xanchor: "right", yanchor: "top",
+           bgcolor: cssVar("--panel-fill"), bordercolor: cssVar("--border"), borderwidth: 1,
+           font: { size: 12, color: cssVar("--text") },
+           title: title === null ? undefined
+             : { text: `<b>${escHtml(title)}</b>`, font: { size: 11, color: cssVar("--text-label") } } };
+}
+
+// A toolbar button that moves the legend: beside the plot, over it, hidden.
+// A relayout, not a redraw, so the zoom stays.
+const LEGEND_BUTTON = {
+  name: "legend-place",
+  title: "Move the legend: beside the plot, over it, hidden",
+  icon: { width: 16, height: 16,
+          path: "M1 2h14v12H1z M2.5 3.5v9h11v-9z M4 5.5h2v1H4z M7 5.5h5v1H7z M4 9.5h2v1H4z M7 9.5h5v1H7z" },
+  click: gd => {
+    legendPlace = LEGEND_PLACES[(LEGEND_PLACES.indexOf(legendPlace) + 1) % LEGEND_PLACES.length];
+    syncUrl();
+    const title = colorBy === EACH_RUN || colorBy.startsWith("_m:") ? null : colorBy;
+    const upd = { showlegend: legendPlace !== "off" };
+    for (const [k, v] of Object.entries(legendLayout(title))) upd["legend." + k] = v;
+    Plotly.relayout(gd, upd);
+  },
+};
 
 // How many runs the chart draws, out of the experiment's; with a legend value
 // picked, how many of those it picks out.
@@ -567,7 +618,7 @@ function bindCurveEvents() {
   // click at once instead of waiting to see whether a second follows.
   gd.on("plotly_legendclick", e => {
     const val = e.data[e.curveNumber]?.legendgroup;
-    if (val === undefined || colorBy.startsWith("_m:")) return false;
+    if (val === undefined || colorBy.startsWith("_")) return false;
     setSelectedGroup(val === selectedGroup ? null : val);
     return false;
   });
@@ -1151,7 +1202,7 @@ function buildColorBySelect() {
   const subDimInfo = DATA.subDims || {};
   container.innerHTML = "";
 
-  for (const dim of Object.keys(DATA.dims)) {
+  for (const dim of [EACH_RUN, ...Object.keys(DATA.dims)]) {
     const id    = "cbr-" + dim;
     const input = document.createElement("input");
     input.type = "radio"; input.name = "color-by"; input.id = id; input.value = dim;
@@ -1159,8 +1210,8 @@ function buildColorBySelect() {
     const lbl = document.createElement("label");
     lbl.htmlFor = id;
     const info = subDimInfo[dim];
-    lbl.textContent = info ? `${dim} (${info.parentValue})` : dim;
-    lbl.title = `Color the curves by ${dim}`;
+    lbl.textContent = dim === EACH_RUN ? "each run" : info ? `${dim} (${info.parentValue})` : dim;
+    lbl.title = dim === EACH_RUN ? "Give every run its own color" : `Color the curves by ${dim}`;
     if (dim === colorBy) lbl.classList.add("checked");
 
     input.addEventListener("change", () => {
@@ -1226,8 +1277,8 @@ expNameEl.addEventListener("keydown", e => {
 
 function init(data) {
   DATA    = data;
-  colorBy = _viewFromUrl && INIT_VIEW.color in DATA.dims ? INIT_VIEW.color
-    : Object.keys(DATA.dims)[0] || "_none_";
+  colorBy = _viewFromUrl && (INIT_VIEW.color in DATA.dims || INIT_VIEW.color === EACH_RUN) ? INIT_VIEW.color
+    : defaultColorBy();
 
   showDescription();
 

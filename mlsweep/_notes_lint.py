@@ -57,7 +57,6 @@ KIND_TITLES = {
 _CONFLICT_RE = re.compile(r"^(<{7}|={7}|>{7})( |$)")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*([^\s`]*)")
 _EVIDENCE_LINK_RE = re.compile(r"\[([^\]\n]*)\]\(\s*<?mlsweep:([^()\s<>]+)>?\s*\)")
-_CLAIM_NUM_CLEAN = re.compile(r"[^0-9eE+.\-]")
 # The last part of an evidence link that names a file, not a metric: a code link without `code/`.
 _LOOKS_LIKE_FILE = re.compile(
     r"\.(py|pyi|sh|bash|toml|ya?ml|json|cfg|ini|txt|md|c|cc|cpp|h|hpp|cu|cuh|rs|go|js|ts|java|ipynb)(#L\d.*)?$",
@@ -95,16 +94,36 @@ def _fences(text: str) -> list[tuple[str, str, int]]:
     return out
 
 
-def _claimed_number(text: str) -> float | None:
-    """The number a link displays, read the same way the Notes tab reads it."""
-    cleaned = _CLAIM_NUM_CLEAN.sub("", text.replace(",", ""))
-    if not cleaned:
+_CLAIM_RE = re.compile(
+    r"\s*[~≈]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|[kKMBG])?\s*")
+_CLAIM_SCALE = {"k": 1e3, "K": 1e3, "M": 1e6, "B": 1e9, "G": 1e9}
+
+
+def _claimed_number(text: str) -> tuple[tuple[float, ...], float] | None:
+    """What a link's text claims: the values it can mean, and half a unit of its last digit.
+
+    ``1.2M`` is 1.2e6 (to within 0.05e6), ``5k`` is 5000, and ``42%`` is 42 or
+    0.42, as the metric may be logged either way.  None if the text is anything
+    but one number (other words, units, ``2.3x``), which is then not compared.
+    """
+    m = _CLAIM_RE.fullmatch(text.replace(",", "").replace("\u2212", "-"))
+    if not m:
         return None
+    num, suffix = m.group(1), m.group(2)
     try:
-        value = float(cleaned)
+        value = float(num)
     except ValueError:
         return None
-    return value if math.isfinite(value) else None
+    if not math.isfinite(value):
+        return None
+    mantissa = num.lower().split("e")[0]
+    decimals = len(mantissa.split(".")[1]) if "." in mantissa else 0
+    exponent = int(num.lower().split("e")[1]) if "e" in num.lower() else 0
+    half = 0.5 * 10.0 ** (exponent - decimals)
+    if suffix == "%":
+        return (value, value / 100), half
+    scale = _CLAIM_SCALE.get(suffix or "", 1.0)
+    return (value * scale,), half * scale
 
 
 def _check_blocks(
@@ -223,12 +242,15 @@ def _check_blocks(
                 claimed = _claimed_number(link_text)
                 if (isinstance(got, (int, float)) and not isinstance(got, bool)
                         and claimed is not None):
+                    values, half = claimed
                     tolerance = max(abs(float(got)) * 0.005, 0.005)
-                    if abs(float(got) - claimed) > tolerance:
+                    # A percentage's 0.42 reading is rounded a hundredth as finely.
+                    if all(abs(float(got) - v) > max(tolerance, half / (100 if k else 1))
+                           for k, v in enumerate(values)):
                         findings.append(Finding(
                             "report", "stale-evidence", path, i + 1,
                             f"note says {link_text.strip()} but this run logged {float(got):.6g}",
-                            {"ref": raw, "claimed": claimed, "value": float(got),
+                            {"ref": raw, "claimed": values[0], "value": float(got),
                              "step": hit.get("step") if hit else None}))
             if known_runs is None:
                 continue
@@ -494,7 +516,8 @@ Work from the evidence, not from the notes' own claims:
 
 The mechanical lint below lists suspects. Judge each one; a suspect is not a
 finding until you have checked it. Then look for what lint cannot see:
-- numbers that do not match the logged metrics (lint does not check numbers);
+- numbers lint could not compare: ones with no evidence link, and links whose
+  text is not a plain number (lint reads `0.42`, `1.2M`, `5k` and `42%`);
 - claims contradicted by another note or by newer experiments;
 - conclusions stated more broadly than their evidence (one seed, short runs,
   one model size), or missing the conditions they hold under;
@@ -509,11 +532,13 @@ Mechanical lint report:
 {report}
 
 Chart/table blocks and evidence links (`[0.42](mlsweep:EXP/RUN/metric@step)`)
-were checked for unknown experiments and runs, and each evidence number was
-compared with the logged metric. Code links (`mlsweep:code/EXP/path#L40-60`) and
-code/diff blocks were checked to resolve to a file and lines in the code that
-experiment ran; read the code itself with `mlsweep code EXP PATH`. A stale-evidence finding means they disagree;
-still judge whether the number is the right one to cite.
+were checked for unknown experiments and runs. When the manager was reachable,
+each evidence link whose text is a plain number was compared with the logged
+metric (the report's last line says when that was not done). A stale-evidence
+finding means they disagree; still judge whether the number is the right one to
+cite. Code links (`mlsweep:code/EXP/path#L40-60`) and code/diff blocks were
+checked to resolve to a file and lines in the code that experiment ran; read the
+code itself with `mlsweep code EXP PATH`.
 """
 
 
@@ -524,7 +549,7 @@ def format_report(result: dict[str, Any]) -> str:
     for f in result["findings"]:
         groups.setdefault(f["kind"], []).append(f)
     if not groups:
-        return "No findings."
+        out += ["No findings.", ""]
     for kind, items in groups.items():
         title = KIND_TITLES.get(kind, kind)
         tier = "safe fix" if items[0]["tier"] == "fix" else "report"
@@ -537,7 +562,8 @@ def format_report(result: dict[str, Any]) -> str:
     out.append(f"{s.get('notes', 0)} notes, {s.get('links', 0)} links, "
                f"{s.get('experiments_cited', 0)} experiments cited"
                + (f", {s['data_blocks']} data blocks" if s.get("data_blocks") else "")
-               + ("" if s.get("experiments_checked") else "; experiment and run IDs not checked (no manager)"))
+               + ("" if s.get("experiments_checked") else "; experiment and run IDs not checked (no manager)")
+               + ("" if s.get("evidence_checked") else "; evidence numbers not checked"))
     return "\n".join(out)
 
 

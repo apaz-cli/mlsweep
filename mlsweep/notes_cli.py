@@ -306,12 +306,28 @@ def _add_dir_args(ap: argparse.ArgumentParser, manager: bool = False) -> None:
         _add_connection_args(ap)
 
 
-def _rel_in(root: Path, path: str) -> str:
-    """A path given on the command line, as a path inside the notes folder."""
+def _rel_in(root: Path, path: str, cwd: Path | None = None) -> str:
+    """A path given on the command line, as a path inside the notes folder.
+
+    From inside the folder a relative path is relative to where you are, whether
+    or not it exists yet (a move's destination, a deleted file to restore).
+    From outside it, a relative path is inside the folder, unless it names an
+    existing file there from where you are.
+    """
+    root = root.resolve()
+    here = (cwd or Path.cwd()).resolve()
     p = Path(path)
-    if p.is_absolute() or p.exists():
+    inside = here == root or root in here.parents
+    if p.is_absolute() or inside:
+        full = Path(os.path.normpath(here / p))
         try:
-            return str(p.resolve().relative_to(root))
+            rel = full.relative_to(root).as_posix()
+            return "" if rel == "." else rel
+        except ValueError:
+            pass
+    elif (here / p).exists():
+        try:
+            return str((here / p).resolve().relative_to(root))
         except ValueError:
             pass
     return path.strip("/")

@@ -8,6 +8,7 @@ import asyncio
 import io
 import json
 import os
+import tempfile
 import threading
 import types
 import zipfile
@@ -147,10 +148,12 @@ def _with_client(fn, seed=_seed, wandb=None):
         try:
             await init_db(db)
             await seed(db)
-            app = http.create_app(db, ManagerState(token=TOKEN), TOKEN, mlsweep_dir="/nonexistent",
-                                  wandb=wandb)
-            async with TestClient(TestServer(app)) as client:
-                await fn(client)
+            # Zip exports are built in <mlsweep_dir>/tmp, so it must be writable.
+            with tempfile.TemporaryDirectory() as mlsweep_dir:
+                app = http.create_app(db, ManagerState(token=TOKEN), TOKEN, mlsweep_dir=mlsweep_dir,
+                                      wandb=wandb)
+                async with TestClient(TestServer(app)) as client:
+                    await fn(client)
         finally:
             await db.close()
     asyncio.run(run())

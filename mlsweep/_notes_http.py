@@ -43,6 +43,7 @@ from mlsweep._manager_http import (
     DIR_KEY,
     _bad_request,
     _error_response,
+    _export_tmp_dir,
     _json_body,
     _json_dumps,
     _json_response,
@@ -858,7 +859,9 @@ async def notes_git_remote(request: web.Request) -> web.StreamResponse:
     if "Git-Protocol" in request.headers:
         env["GIT_PROTOCOL"] = request.headers["Git-Protocol"]
     push = tail == "git-receive-pack"
-    with tempfile.TemporaryFile() as body, tempfile.TemporaryFile() as out:
+    # A push can be up to _MAX_GIT_BODY, so it is buffered on the mlsweep dir's disk, not /tmp.
+    tmp = await asyncio.to_thread(_export_tmp_dir, request.config_dict[DIR_KEY])
+    with tempfile.TemporaryFile(dir=tmp) as body, tempfile.TemporaryFile(dir=tmp) as out:
         size = 0
         async for chunk in request.content.iter_chunked(_GIT_CHUNK):
             size += len(chunk)

@@ -10,7 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 
-from conftest import _api_post
+from conftest import _api_get, _api_post
+
+from mlsweep.run_sweep import DOWNLOAD_MARK
 
 TOKEN = "test-token"
 REPO_ROOT = Path(__file__).parent.parent
@@ -29,9 +31,13 @@ def _layout(tmp_path, url):
     _api_post(url, TOKEN, "/api/experiments", {"campaign": "other", "experiment_id": "elsewhere"})
     client = tmp_path / "client"
     downloads = client / "downloads"
-    for name in ("kept", "elsewhere", "deleted"):
+    ident = _api_get(url, TOKEN, "/api/health")["mlsweep_dir_id"]
+    for name, source in (("kept", ident), ("elsewhere", ident), ("deleted", ident),
+                         ("other-manager", "someone-else"), ("unmarked", None)):
         (downloads / name / "run1").mkdir(parents=True)
         (downloads / name / "run1" / "metrics.jsonl").write_text("{}\n" * 100)
+        if source is not None:
+            (downloads / name / DOWNLOAD_MARK).write_text(json.dumps({"manager_dir_id": source}))
     outside = tmp_path / "outside"
     (outside / "data").mkdir(parents=True)
     (downloads / "linked").symlink_to(outside)  # not the manager's: never followed
@@ -47,7 +53,8 @@ def test_downloads_dry_run_lists_only_deleted_experiments(manager_server, tmp_pa
     plan = json.loads(r.stdout)
     # "elsewhere" is in another campaign, which the manager still has.
     assert [d["path"] for d in plan["local_downloads"]] == [str(downloads / "deleted")]
-    assert plan["local_downloads"][0]["bytes"] == len("{}\n" * 100)
+    assert plan["local_downloads"][0]["bytes"] == (
+        len("{}\n" * 100) + (downloads / "deleted" / DOWNLOAD_MARK).stat().st_size)
     assert (downloads / "deleted").is_dir()  # a dry run deletes nothing
 
     text = _gc(url, client)
@@ -61,7 +68,9 @@ def test_downloads_yes_deletes_them_and_leaves_the_rest(manager_server, tmp_path
     r = _gc(url, client, "--yes")
     assert r.returncode == 0, r.stderr
     assert "Deleted" in r.stdout
-    assert sorted(p.name for p in downloads.iterdir()) == ["elsewhere", "kept", "linked", "notes.txt"]
+    # Another manager's download, and one from before downloads were marked, stay.
+    assert sorted(p.name for p in downloads.iterdir()) == [
+        "elsewhere", "kept", "linked", "notes.txt", "other-manager", "unmarked"]
     assert (outside / "data").is_dir()
     assert (downloads / "kept" / "run1" / "metrics.jsonl").exists()
 

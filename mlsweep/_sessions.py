@@ -35,6 +35,7 @@ import logging
 import os
 import secrets
 import shutil
+import stat
 import struct
 import sys
 import termios
@@ -90,6 +91,37 @@ def _sandbox_home() -> str:
     if home in ("", "/") or home.startswith(("/usr", "/etc", "/proc", "/dev", "/tmp", "/run")):
         return "/home/sandbox"
     return home
+
+
+def _write_bashrc(home: Path) -> None:
+    """Write the sandbox's ``.bashrc`` if it is missing or an unedited old one.
+
+    The sandbox can write *home*, so a symlink there is never followed.
+    """
+    rc = home / ".bashrc"
+    try:
+        fd = os.open(rc, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except FileNotFoundError:
+        current = None
+    except OSError:
+        return  # a symlink or something else that is not ours to rewrite
+    else:
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return
+            current = f.read(64 * 1024).decode(errors="replace")
+    if current is not None and current not in _OLD_BASHRCS:
+        return
+    tmp = home / f".bashrc.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(_BASHRC)
+        os.replace(tmp, rc)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
 
 
 class SessionError(Exception):
@@ -223,7 +255,12 @@ class Plan:
     problems: list[str]    # entries that could not be honoured, for the banner
 
 
-def _install_root(target: str) -> str:
+def _covers(d: str, protected: tuple[str, ...]) -> bool:
+    """True if directory *d* is one of *protected* or an ancestor of one."""
+    return any(p == d or p.startswith(d.rstrip("/") + "/") for p in protected)
+
+
+def _install_root(target: str, protected: tuple[str, ...] = ()) -> str | None:
     """What a link into *target* needs: the directory it is in, or the package it is part of.
 
     A launcher often links to one file of a larger install, such as an npm
@@ -231,25 +268,37 @@ def _install_root(target: str) -> str:
     dependencies.  So the nearest enclosing directory with a ``package.json``
     comes along whole, if there is one a few levels up, and a program in a
     ``bin/`` brings the prefix around it (``lib/`` and the rest).
+
+    None if that directory is ``/``, the home folder, or holds one of
+    *protected* (the home and the mlsweep dir), which must never be bound whole.
     """
     d = target if os.path.isdir(target) else os.path.dirname(target)
     home = os.path.expanduser("~")
+    protected = (*protected, home, "/")
+    root = None
     a = d
     for _ in range(6):
         if os.path.exists(os.path.join(a, "package.json")):
-            return a
+            root = a
+            break
         parent = os.path.dirname(a)
         if parent in (a, "/", home):
             break
         a = parent
-    # A program in some prefix's bin/ (an interpreter, a toolchain) needs the rest of that prefix.
-    if os.path.basename(d) == "bin" and os.path.dirname(d) not in ("/", home):
-        return os.path.dirname(d)
-    return d
+    if root is None:
+        root = d
+        # A program in some prefix's bin/ (an interpreter, a toolchain) needs the rest of that prefix.
+        if os.path.basename(d) == "bin" and not _covers(os.path.dirname(d), protected):
+            root = os.path.dirname(d)
+    if _covers(root, protected):
+        return None
+    return root
 
 
-def plan(cfg: Config) -> Plan:
+def plan(cfg: Config, mlsweep_dir: str | Path | None = None) -> Plan:
     binds: list[str] = []
+    # Never bound whole: the real home (~/.ssh, the token) and the mlsweep dir.
+    protected = tuple(os.path.realpath(p) for p in (os.path.expanduser("~"), mlsweep_dir) if p)
     path: list[str] = [str(Path(sys.executable).parent)]
     problems: list[str] = []
 
@@ -275,8 +324,19 @@ def plan(cfg: Config) -> Plan:
                     break
                 if e.is_symlink():
                     target = os.path.realpath(e.path)
-                    if os.path.exists(target) and os.path.dirname(target) != p:
-                        bind(_install_root(target))
+                    if not os.path.exists(target) or os.path.dirname(target) == p:
+                        continue
+                    root = _install_root(target, protected)
+                    if root is not None:
+                        bind(root)
+                    elif _covers(target, protected) or any(_covers(m, (target,)) for m in protected[1:]):
+                        problems.append(f"tools: {e.path} points to {target}, which is or holds "
+                                        "the home or mlsweep folder")
+                    else:
+                        bind(target)
+                        where = target if os.path.isdir(target) else os.path.dirname(target)
+                        problems.append(f"tools: {e.path} points into {where}, which holds the home "
+                                        f"or mlsweep folder, so only {target} is bound and the rest is")
     for entry in cfg.mounts:
         p = os.path.expanduser(entry)
         if os.path.exists(p):
@@ -437,9 +497,7 @@ class SessionService:
         reaching its workers.  Anything that needs their answer awaits ``ready``.
         """
         self.home.mkdir(parents=True, exist_ok=True)
-        rc = self.home / ".bashrc"
-        if not rc.exists() or rc.read_text(errors="replace") in _OLD_BASHRCS:
-            rc.write_text(_BASHRC)
+        _write_bashrc(self.home)
         self._probed = asyncio.create_task(self._check())
 
     async def ready(self) -> None:
@@ -555,12 +613,16 @@ class SessionService:
         url = f"http://127.0.0.1:{self.port}/notes.git"
         dest = self.home / "notes"
 
+        # The sandbox can write the workspace, so nothing here follows a link it
+        # planted or runs git with a config it wrote.  A new clone is made in the
+        # private mlsweep dir and renamed into place.
         def _do() -> None:
-            if _notes_git.update_clone(dest, url, token=self.token):
+            if _notes_git.update_clone(dest, url, token=self.token, within=self.home):
                 return
-            if dest.exists() and any(dest.iterdir()):
+            if dest.is_symlink() or (dest.exists() and any(dest.iterdir())):
                 raise _notes_git.GitError(f"~/notes exists and is not a clone of {url}; left alone")
-            _notes_git.clone_repo(url, dest, token=self.token, name="sandbox")
+            _notes_git.clone_repo(url, dest, token=self.token, name="sandbox",
+                                  within=self.home, staging=self.home.parent)
 
         try:
             await asyncio.to_thread(_do)
@@ -592,7 +654,7 @@ class SessionService:
                 raise SessionError(f"no command named {name!r} in {CONFIG_NAME}")
             command = cfg.commands[name]
         # plan() walks the tool dirs on disk, so keep it off the event loop.
-        pl, note_err = await asyncio.gather(asyncio.to_thread(plan, cfg), self._sync_notes())
+        pl, note_err = await asyncio.gather(asyncio.to_thread(plan, cfg, self.home.parent), self._sync_notes())
         # A new terminal starts in the notes, when there is a clone to start in.
         has_notes = self.notes and not note_err and (self.home / "notes" / ".git").exists()
         cwd = f"{self.inside_home}/notes" if has_notes else self.inside_home

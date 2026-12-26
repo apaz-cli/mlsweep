@@ -78,13 +78,14 @@ async def handle_commit_outputs(request: web.Request) -> web.Response:
     async with state.sync_lock((experiment, run_id)):
         prev = await get_run_outputs(db, job.job_key, attempt, node)
         if prev is not None:
-            previous = await state.run_io(lambda: parse_manifest(json.loads(prev[0])))
+            previous = await state.run_io(lambda: parse_manifest(json.loads(prev[0]), check_links=False))
         else:
             # An attempt's first push replaces what an earlier attempt left in the
             # dir (its artifacts/ were set aside at dispatch; its log and metrics
             # are still there unless this attempt has its own).
             earlier = await latest_earlier_run_outputs(db, job.job_key, attempt, node)
-            previous = await state.run_io(lambda: parse_manifest(json.loads(earlier))) if earlier else []
+            previous = (await state.run_io(lambda: parse_manifest(json.loads(earlier), check_links=False))
+                        if earlier else [])
             keep = {f.path for f in files}
             previous += [OutputFile(path=p) for p in RUN_FILES
                          if p not in keep and p not in {f.path for f in previous}]

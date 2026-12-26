@@ -98,8 +98,15 @@ def manifest_chunk_bytes(doc: Any) -> int:
     return chunk
 
 
-def parse_manifest(doc: Any) -> list[OutputFile]:
-    """The files of a manifest object (checked: paths, hashes, sizes)."""
+def parse_manifest(doc: Any, *, check_links: bool = True) -> list[OutputFile]:
+    """The files of a manifest object (checked: paths, hashes, sizes).
+
+    With *check_links* (the default), each kept symlink's target must stay in
+    the run, and no entry may sit under a kept symlink's path.  A manifest the
+    manager stored before these checks existed is read with it off; it is only
+    used as the list of paths written last time, and ``materialize`` never
+    follows a symlink when it touches them.
+    """
     if not isinstance(doc, dict) or doc.get("v") != MANIFEST_VERSION or not isinstance(doc.get("files"), list):
         raise ValueError("not an outputs manifest of a known version")
     chunk_bytes = manifest_chunk_bytes(doc)
@@ -127,16 +134,42 @@ def parse_manifest(doc: Any) -> list[OutputFile]:
             raise ValueError(f"{path!r}: {len(chunks)} chunk(s) for {size} bytes")
         link = item.get("link")
         if link is not None:
-            _check_link(path, link)
+            if not isinstance(link, str):
+                raise ValueError(f"symlink {path!r} must have a relative target")
+            if check_links:
+                _check_link(path, link)
         out.append(OutputFile(path=path, size=size, mode=mode & 0o777, mtime=float(mtime),
                               chunks=tuple(chunks), link=link, remote=bool(item.get("remote"))))
+    if check_links:
+        links = {f.path for f in out if f.link is not None}
+        for f in out:
+            parts = f.path.split("/")
+            for i in range(1, len(parts)):
+                if "/".join(parts[:i]) in links:
+                    raise ValueError(f"{f.path!r} is under the symlink {'/'.join(parts[:i])!r}")
     return out
 
 
 def _check_link(path: str, target: Any) -> None:
-    """A kept symlink must be relative and point inside the run dir."""
-    if not isinstance(target, str) or not target or target.startswith("/") or "\0" in target:
+    """A kept symlink must be relative and point inside the run dir.
+
+    Any ``..`` in the target must come first.  A ``..`` after a name would step
+    back out of whatever that name resolves to, and when the name is itself a
+    symlink a string check cannot tell where that ends up (``a -> .`` and
+    ``b -> a/a/a/../../../..`` normalise to the run dir but leave it).  Leading
+    ``..`` steps up from the link's own directory, which ``parse_manifest``
+    keeps a real one, so the lexical check below holds on disk too.
+    """
+    if not isinstance(target, str) or not target or target.startswith("/") or "\0" in target or "\\" in target:
         raise ValueError(f"symlink {path!r} must have a relative target")
+    parts = [p for p in target.split("/") if p not in ("", ".")]
+    named = False
+    for part in parts:
+        if part == "..":
+            if named:
+                raise ValueError(f"symlink {path!r} has '..' after a name in its target")
+        else:
+            named = True
     resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
     if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
         raise ValueError(f"symlink {path!r} points outside the run")
@@ -180,6 +213,7 @@ def scan(
     max_file_bytes: int = 0,
     chunk_bytes: int = CHUNK_BYTES,
     note: Callable[[str], None] | None = None,
+    skip_dirs: Iterable[str] = (),
 ) -> list[OutputFile]:
     """The outputs in *run_dir*: its run files and everything under artifacts/.
 
@@ -188,9 +222,12 @@ def scan(
     other symlink is skipped (it could expose the manager's files), and *note*
     is told.  A file that changes while it is hashed is recorded as far as it
     was read; the upload then fails on its hash and the next push rescans.
+    *skip_dirs* are directories (relative to *run_dir*) left out with all
+    they hold: those of other runs nested in this one's.
     """
     out: list[OutputFile] = []
     root = Path(run_dir)
+    skip = {os.path.normpath(os.path.join(run_dir, d)) for d in skip_dirs}
 
     def add(rel: str) -> None:
         full = os.path.join(run_dir, rel)
@@ -233,7 +270,9 @@ def scan(
         for dirpath, dirnames, filenames in os.walk(art):
             dirnames.sort()
             for d in list(dirnames):
-                if os.path.islink(os.path.join(dirpath, d)):
+                if skip and os.path.normpath(os.path.join(dirpath, d)) in skip:
+                    dirnames.remove(d)
+                elif os.path.islink(os.path.join(dirpath, d)):
                     filenames.append(d)  # a symlinked dir: judged as a link
                     dirnames.remove(d)
             for name in sorted(filenames):
@@ -283,22 +322,32 @@ def materialize(
     is removed, so the dir mirrors the run's.  Files are copied out of the store,
     never linked to it.  The store's copies are transfer units: object GC may
     remove them, and the dir is the copy of record.
+
+    Nothing here follows a symlink below *dest*.  A write replaces a symlink
+    that sits where a directory should be, and a removal whose path runs
+    through one is skipped, so a manifest cannot reach outside *dest*.
     """
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
+    root = Path(os.path.realpath(dest))
     before = {f.path: f for f in previous or ()}
     res = WriteResult()
     for f in files:
-        target = dest / f.path
         if f.remote:
             res.remote.append(f.path)
             continue
+        target = root / f.path
         old = before.get(f.path)
-        if f.same_content(old) and (target.is_symlink() if f.link is not None else target.is_file()):
-            res.unchanged += 1
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        if target.is_dir() and not target.is_symlink():
+        if f.same_content(old) and _real_parent(root, f.path, create=False) is not None:
+            st = _lstat(target)
+            if st is not None and (stat.S_ISLNK(st.st_mode) if f.link is not None else stat.S_ISREG(st.st_mode)):
+                res.unchanged += 1
+                continue
+        parent = _real_parent(root, f.path, create=True)
+        assert parent is not None
+        target = parent / target.name
+        st = _lstat(target)
+        if st is not None and stat.S_ISDIR(st.st_mode):
             shutil.rmtree(target)
         if f.link is not None:
             _replace_via_tmp(target, functools.partial(os.symlink, f.link))
@@ -310,11 +359,50 @@ def materialize(
         res.written += 1
     keep = {f.path for f in files}
     for path in before:
-        if path not in keep:
+        if path in keep:
+            continue
+        parent = _real_parent(root, path, create=False)
+        if parent is not None:
             with _suppress_missing():
-                (dest / path).unlink()
-            res.removed += 1
+                (parent / posixpath.basename(path)).unlink()
+        res.removed += 1
     return res
+
+
+def _lstat(p: Path) -> os.stat_result | None:
+    try:
+        return os.lstat(p)
+    except FileNotFoundError:
+        return None
+
+
+def _real_parent(root: Path, rel: str, *, create: bool) -> Path | None:
+    """The directory *rel* goes in under *root*, checked to be a real one.
+
+    Each directory on the way is checked with ``lstat``.  A symlink there (left
+    by an earlier push) is replaced by a directory when *create* is set;
+    without it the answer is None, as it is for a missing directory, since
+    nothing under such a path was written by us.  The result is also checked
+    by ``realpath`` to be under *root*.
+    """
+    parts = rel.split("/")[:-1]
+    cur = root
+    for name in parts:
+        if name in ("", ".", ".."):
+            return None
+        cur = cur / name
+        st = _lstat(cur)
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            continue
+        if not create:
+            return None
+        if st is not None and stat.S_ISLNK(st.st_mode):
+            cur.unlink()
+        cur.mkdir()
+    real = os.path.realpath(cur)
+    if real != str(root) and not real.startswith(str(root).rstrip("/") + "/"):
+        raise OSError(f"{rel}: its directory resolves outside {root}")
+    return cur
 
 
 def _suppress_missing() -> contextlib.suppress:

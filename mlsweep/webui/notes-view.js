@@ -567,6 +567,29 @@ function splitFrontmatter(text) {
   if (!m) return [null, text];
   return [m[1], text.slice(m[0].length)];
 }
+// A link's percent-encoded part, or the text as written when it isn't valid
+// encoding ("#50%"), so one odd link doesn't stop the note rendering.
+function safeDecode(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
+// Ids in a note share the page with the app's own elements.  An id a note
+// picks gets "user-content-" in front unless it already has one of the
+// prefixes only note content uses, so a note can't take over $("toasts") or
+// a global name.  Links to #id try noteId(id) first.
+const NOTE_ID_PREFIXES = /^(?:user-content-|h-|fig[-:]|tbl[-:]|fn-|fnref-)/;
+function noteId(id) { return NOTE_ID_PREFIXES.test(id) ? id : "user-content-" + id; }
+
+// The ids and names that came through DOMPurify from the note's own HTML.
+function scopeNoteIds(root) {
+  for (const n of root.querySelectorAll("[id], [name]")) {
+    for (const attr of ["id", "name"]) {
+      const v = n.getAttribute(attr);
+      if (v) n.setAttribute(attr, noteId(v));
+    }
+  }
+}
+
 function slugify(s) { return s.toLowerCase().trim().replace(/[^\w\- ]+/g, "").replace(/\s+/g, "-") || "section"; }
 
 const CALLOUT_ICONS = { note: "✎", info: "ℹ", tip: "💡", hint: "💡", important: "❗", warning: "⚠", caution: "⚠", attention: "⚠", danger: "⛔", error: "⛔", bug: "🐞", failure: "✗", fail: "✗", success: "✓", check: "✓", done: "✓", question: "?", help: "?", faq: "?", example: "▸", quote: "❝", cite: "❝", abstract: "≡", summary: "≡", tldr: "≡", todo: "☐", idea: "💡" };
@@ -719,6 +742,7 @@ function renderMarkdown(text, srcPath, container, opts = {}) {
   }
   MLFilePreview.keepMedia(container);
   container.innerHTML = html;
+  scopeNoteIds(container);
   if (fm) {
     const props = propsEl(fm.split("\n"));
     if (props.childNodes.length) container.prepend(props);
@@ -744,19 +768,37 @@ function splitFigureCaptions(text) {
   return out.join("\n");
 }
 
+// The first or last text node under *root* that isn't only whitespace.
+function edgeTextNode(root, first) {
+  const walk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let hit = null;
+  for (let n = walk.nextNode(); n; n = walk.nextNode()) {
+    if (!n.data.trim()) continue;
+    hit = n;
+    if (first) break;
+  }
+  return hit;
+}
+
+// The caption's kind, its body (a copy of the paragraph's nodes without the
+// "Figure:" lead-in or a trailing {#id}) and the id.  The edits go through text
+// nodes, so markup in the caption stays whole.
 function nbCaptionParts(p) {
-  const text = p.textContent.trim();
-  const m = NB_CAP_RE.exec(text);
+  const m = NB_CAP_RE.exec(p.textContent.trim());
   if (!m) return null;
-  let inner = p.innerHTML.replace(/^\s*(?:Figure|Table|Chart|Fig\.)\s*[:.]?\s+/i, "");
-  const idm = /\s*\{#([A-Za-z][\w:.\-]*)\}\s*$/.exec(text);
+  const body = document.createDocumentFragment();
+  for (const c of p.childNodes) body.append(c.cloneNode(true));
+  const lead = edgeTextNode(body, true);
+  if (lead) lead.data = lead.data.replace(/^\s*(?:Figure|Table|Chart|Fig\.)\s*[:.]?\s+/i, "");
   let id = "";
+  const tail = edgeTextNode(body, false);
+  const idm = tail && /\s*\{#([A-Za-z][\w:.\-]*)\}\s*$/.exec(tail.data);
   if (idm) {
     id = idm[1];
-    inner = inner.replace(/\s*\{#[^}]+\}\s*$/, "");
+    tail.data = tail.data.slice(0, idm.index);
   }
   const kind = /^fig/i.test(m[1]) ? "Figure" : m[1];
-  return { kind, html: inner, id };
+  return { kind, body, id };
 }
 
 // Turn caption lines into <figcaption>, and chart/table blocks into rendered
@@ -802,11 +844,22 @@ function decorateFigures(root, figState) {
       fig.append(target);
       if (target !== prev) prev.remove();
     }
-    fig.id = parts.id || ((counter === "table" ? "tbl-" : "fig-") + n);
+    fig.id = parts.id ? noteId(parts.id) : ((counter === "table" ? "tbl-" : "fig-") + n);
     const cap = el("figcaption");
-    cap.innerHTML = `<span class="fig-kind">${esc(parts.kind)} ${n}.</span> ` + parts.html;
+    cap.append(el("span", "fig-kind", `${parts.kind} ${n}.`), " ", parts.body);
     fig.append(cap);
     node.remove();
+  }
+}
+
+// Remove *p*'s nodes up to and including its first line break (a <br> or a
+// newline in a text node).
+function dropFirstLine(p) {
+  for (const c of [...p.childNodes]) {
+    if (c.nodeType === Node.TEXT_NODE && c.data.includes("\n")) { c.data = c.data.slice(c.data.indexOf("\n") + 1); return; }
+    const br = c.nodeName === "BR";
+    c.remove();
+    if (br) return;
   }
 }
 
@@ -817,7 +870,7 @@ function postProcess(root, srcPath, depth, opts = {}) {
     let explicit = null;
     const m = /\s*\{#([A-Za-z][\w:.\-]*)\}\s*$/.exec(h.textContent);
     if (m) { explicit = m[1]; h.textContent = h.textContent.slice(0, m.index).trim(); }
-    let id = explicit || "h-" + slugify(h.textContent);
+    let id = explicit ? noteId(explicit) : "h-" + slugify(h.textContent);
     const n = used.get(id) || 0;
     used.set(id, n + 1);
     if (n) id += "-" + n;
@@ -835,8 +888,10 @@ function postProcess(root, srcPath, depth, opts = {}) {
     title.append(el("span", "ci", CALLOUT_ICONS[type] || "✎"), el("span", "", m[3] || type[0].toUpperCase() + type.slice(1)));
     div.append(title);
     // Remove the marker line from the first paragraph; keep the rest of it.
-    const firstText = p.innerHTML.replace(/^\s*\[![\w-]+\][+-]?[^\n<]*(<br>|\n)?/, "");
-    if (firstText.trim()) { const np = el("p"); np.innerHTML = firstText; div.append(np); }
+    const np = el("p");
+    np.append(...p.childNodes);
+    dropFirstLine(np);
+    if (np.textContent.trim() || np.querySelector("*")) div.append(np);
     [...bq.children].slice(1).forEach(c => div.append(c));
     bq.replaceWith(div);
   });
@@ -940,7 +995,7 @@ function postProcess(root, srcPath, depth, opts = {}) {
     a.dataset.path = hit || "";
     if (!hit) { a.classList.add("wikilink", "missing"); a.title = "Missing: " + href; }
     const hash = href.includes("#") ? href.split("#")[1] : "";
-    if (hash) a.dataset.heading = decodeURIComponent(hash).replace(/-/g, " ");
+    if (hash) a.dataset.heading = safeDecode(hash).replace(/-/g, " ");
   });
   root.querySelectorAll("img[src]").forEach(img => {
     const src = img.getAttribute("src");
@@ -1062,7 +1117,8 @@ function tablePane(t) {
 function scrollToHeading(pane, heading) {
   const want = heading.toLowerCase();
   const heads = [...pane.querySelectorAll("h1,h2,h3,h4,h5,h6")];
-  const h = pane.querySelector("#" + CSS.escape(heading)) ||
+  const h = pane.querySelector("#" + CSS.escape(noteId(heading))) ||
+    pane.querySelector("#" + CSS.escape(heading)) ||
     heads.find(x => x.textContent.toLowerCase().trim() === want) ||
     heads.find(x => x.textContent.toLowerCase().trim() === want.replace(/-/g, " ")) ||
     pane.querySelector("#h-" + CSS.escape(slugify(heading)));
@@ -1079,7 +1135,7 @@ function onDocClick(e, t) {
   }
   const a = e.target.closest("a");
   if (!a) return;
-  if (a.dataset.anchor != null) { e.preventDefault(); scrollToHeading(e.currentTarget.parentElement, decodeURIComponent(a.dataset.anchor)); return; }
+  if (a.dataset.anchor != null) { e.preventDefault(); scrollToHeading(e.currentTarget.parentElement, safeDecode(a.dataset.anchor)); return; }
   if (a.classList.contains("ext")) return;
   if (a.dataset.path !== undefined || a.classList.contains("wikilink")) {
     e.preventDefault();

@@ -230,9 +230,9 @@ function renderJobDetail(j) {
       <div class="job-detail-item"><span class="job-detail-label">Dispatched</span><span class="job-detail-value">${fmtTime(j.dispatch_time)}</span></div>
       <div class="job-detail-item"><span class="job-detail-label">Started</span><span class="job-detail-value">${fmtTime(j.start_time)}</span></div>
       <div class="job-detail-item"><span class="job-detail-label">Finished</span><span class="job-detail-value">${fmtTime(j.finish_time)}</span></div>
-      <div class="job-detail-item"><span class="job-detail-label">Exit code</span><span class="job-detail-value ${j.exit_code ? 'muted' : ''}">${exitStr}</span></div>
-      <div class="job-detail-item"><span class="job-detail-label">Retries</span><span class="job-detail-value ${j.retry_count === 0 ? 'muted' : ''}">${retryStr}</span></div>
-      <div class="job-detail-item"><span class="job-detail-label">Priority</span><span class="job-detail-value">${j.priority}</span></div>
+      <div class="job-detail-item"><span class="job-detail-label">Exit code</span><span class="job-detail-value ${j.exit_code ? 'muted' : ''}">${escHtml(exitStr)}</span></div>
+      <div class="job-detail-item"><span class="job-detail-label">Retries</span><span class="job-detail-value ${j.retry_count === 0 ? 'muted' : ''}">${escHtml(retryStr)}</span></div>
+      <div class="job-detail-item"><span class="job-detail-label">Priority</span><span class="job-detail-value">${escHtml(j.priority ?? "")}</span></div>
       ${resources ? `<div class="job-detail-item"><span class="job-detail-label">Resources</span><span class="job-detail-value">${escHtml(resources)}</span></div>` : ""}
       ${j.artifact_id ? `<div class="job-detail-item"><span class="job-detail-label">Code</span><span class="job-detail-value"><a class="code-btn" href="${pageHref("code.html", { experiment: j.experiment_id, run: j.run_id })}" title="The code this run used"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m5.5 4.5-3.5 3.5 3.5 3.5M10.5 4.5 14 8l-3.5 3.5"/></svg>Code <span class="snap">${escHtml(j.artifact_id.slice(0, 17))}</span></a></span></div>` : ""}
     </div>
@@ -242,8 +242,11 @@ function renderJobDetail(j) {
 
 function toggleJobDetail(expId, runId) {
   const key = `${expId}/${runId}`;
-  const detailRow = document.getElementById(`job-detail-${expId}-${runId}`);
-  const toggleEl  = document.getElementById(`job-toggle-${expId}-${runId}`);
+  // Matched on both data attributes, so "a-b" + "c" and "a" + "b-c" stay apart.
+  const which = `[data-exp-id="${CSS.escape(expId)}"][data-run-id="${CSS.escape(runId)}"]`;
+  const tbody = document.getElementById("exp-tbody");
+  const detailRow = tbody.querySelector(`tr.job-detail-row${which}`);
+  const toggleEl  = tbody.querySelector(`tr.run-row${which} .job-toggle`);
   if (!detailRow) return;
   const isOpen = expandedJobs.has(key);
   if (isOpen) {
@@ -298,7 +301,7 @@ function refsHtml(expId, runId) {
 function runTimeHtml(j) {
   if (j.status !== "running" || j.eta_seconds == null) return fmtElapsed(j.elapsed);
   const tip = j.last_step != null && j.total_steps != null
-    ? `Step ${j.last_step.toLocaleString()} of ${j.total_steps.toLocaleString()}, at its average pace so far` : "At its average pace so far";
+    ? `Step ${fmtCount(j.last_step)} of ${fmtCount(j.total_steps)}, at its average pace so far` : "At its average pace so far";
   return `<span class="run-eta" title="${escHtml(tip)}">~${fmtEta(j.eta_seconds)} left</span>`;
 }
 
@@ -312,7 +315,7 @@ function runsHtml(expId) {
     const key = `${expId}/${j.run_id}`;
     const isOpen = expandedJobs.has(key);
     return `<tr class="run-row" style="cursor:pointer" data-exp-id="${escHtml(expId)}" data-run-id="${escHtml(j.run_id)}" ${act("toggleJobDetail", expId, j.run_id)}>
-      <td class="mono"><span class="job-toggle" id="${escHtml(`job-toggle-${expId}-${j.run_id}`)}">${isOpen ? "▼" : "▶"}</span>${runNameHtml(j)}</td>
+      <td class="mono"><span class="job-toggle">${isOpen ? "▼" : "▶"}</span>${runNameHtml(j)}</td>
       <td${j.reason ? ` title="${escHtml(j.reason)}"` : ""}>${badge(j.status)}</td>
       <td colspan="2">${j.worker_id ? escHtml(j.worker_id.split(":")[0]) : "—"}</td>
       <td>${runTimeHtml(j)}</td>
@@ -323,7 +326,7 @@ function runsHtml(expId) {
           manage: act("toggleRunMenu", expId, j.run_id) })}
       </div></td>
     </tr>
-    <tr id="${escHtml(`job-detail-${expId}-${j.run_id}`)}" class="job-detail-row" data-exp-id="${escHtml(expId)}" data-run-id="${escHtml(j.run_id)}" style="display:${isOpen ? "" : "none"}">
+    <tr class="job-detail-row" data-exp-id="${escHtml(expId)}" data-run-id="${escHtml(j.run_id)}" style="display:${isOpen ? "" : "none"}">
       <td colspan="10">${isOpen ? renderJobDetail(j) : ""}</td>
     </tr>`;
   }).join("");

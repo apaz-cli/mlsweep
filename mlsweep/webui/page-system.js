@@ -383,7 +383,9 @@ function allGpusOf(w) {
                        ...(w.removed_gpus || [])]);
   for (const k of Object.keys(w.gpu_stats || {})) ids.add(+k);
   for (const k of Object.keys(w.gpu_runs || {})) ids.add(+k);
-  return [...ids].sort((a, b) => a - b);
+  // GPU indices go into the tiles' HTML, so only plain integers count.
+  const nums = new Set([...ids].map(finiteNum).filter(Number.isInteger));
+  return [...nums].sort((a, b) => a - b);
 }
 
 // The worker's scratch filesystem: " · 120.00 GB free of 1800.00 GB", or "" if unknown.
@@ -462,7 +464,7 @@ function runChip(w, r) {
   const eta = etaText(r);
   const pct = r.total_steps && r.last_step != null ? Math.min(100, Math.max(0, 100 * r.last_step / r.total_steps)) : null;
   const progress = r.last_step != null && r.total_steps != null
-    ? `\nStep ${r.last_step.toLocaleString()} of ${r.total_steps.toLocaleString()}` : "";
+    ? `\nStep ${fmtCount(r.last_step)} of ${fmtCount(r.total_steps)}` : "";
   return `<div class="run-chip${j?.status === "dispatched" ? " starting" : ""}" data-act="" ${live ? 'draggable="true"' : ""}
       data-exp="${escHtml(r.experiment_id)}" data-run="${escHtml(r.run_id)}"
       title="${escHtml(r.run_id)} · ${escHtml(r.experiment_id)}${progress}${live ? "\nDrag onto another GPU to restart it there" : ""}">
@@ -481,14 +483,20 @@ function shortGpuName(name) {
   return name.replace(/^(NVIDIA|AMD)\s+/i, "").replace(/^(GeForce|Radeon)\s+/i, "").trim();
 }
 
+// Worker-reported numbers are coerced here: the tile is HTML, and a string
+// in any of them would be markup.
 function gpuTile(w, g) {
+  g = finiteNum(g);
+  if (!Number.isInteger(g)) return "";
   const st = gpuState(w, g);
-  const runs = (w.gpu_runs || {})[g] || [];
+  const runsRaw = (w.gpu_runs || {})[g];
+  const runs = Array.isArray(runsRaw) ? runsRaw : [];
   const stat = (w.gpu_stats || {})[g] || (w.gpu_stats || {})[String(g)];
-  const util = stat?.util_pct ?? null;
-  const memUsed = stat?.mem_used_mb ?? -1, memTotal = stat?.mem_total_mb ?? -1;
-  const memPct = memTotal > 0 ? Math.round(100 * memUsed / memTotal) : 0;
-  const cap = w.max_jobs_per_gpu || 0;
+  const utilRaw = finiteNum(stat?.util_pct);
+  const util = utilRaw === null ? null : Math.round(Math.min(100, Math.max(0, utilRaw)));
+  const memUsed = finiteNum(stat?.mem_used_mb) ?? -1, memTotal = finiteNum(stat?.mem_total_mb) ?? -1;
+  const memPct = memTotal > 0 ? Math.min(100, Math.max(0, Math.round(100 * memUsed / memTotal))) : 0;
+  const cap = Math.max(0, Math.floor(finiteNum(w.max_jobs_per_gpu) || 0));
   const pins = (w.pins || []).filter(p => p.gpus.includes(g));
   const live = w.status === "connected";
   const sel = selectedGpus.get(w.worker_id)?.has(g);
@@ -885,7 +893,7 @@ const INFLIGHT_SORT = {
 function inFlightEtaHtml(j) {
   if (j.eta_seconds == null) return "—";
   const tip = j.last_step != null && j.total_steps != null
-    ? `Step ${j.last_step.toLocaleString()} of ${j.total_steps.toLocaleString()}, at its average pace so far` : "At its average pace so far";
+    ? `Step ${fmtCount(j.last_step)} of ${fmtCount(j.total_steps)}, at its average pace so far` : "At its average pace so far";
   return `<span title="${escHtml(tip)}">~${fmtEta(j.eta_seconds)}</span>`;
 }
 

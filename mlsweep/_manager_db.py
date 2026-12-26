@@ -2305,6 +2305,9 @@ async def update_job_status(
     if status == "pending":
         # As a retry or requeue does: nothing of the last dispatch may linger.
         set_clauses.append(_CLEAR_DISPATCH)
+    elif status in FINISHED_JOB_STATUSES and "finish_time" not in kwargs:
+        # Like any other end of a run, so ?since= replays it.
+        kwargs = {**kwargs, "finish_time": _now_epoch()}
     for col, val in kwargs.items():
         set_clauses.append(f"{col} = ?")
         values.append(val)
@@ -2440,7 +2443,7 @@ async def end_jobs(
         """,
         (status, reason, now, now, now, *params),
     )
-    await db.execute(f"DELETE FROM job_nodes WHERE {where}", params)
+    await _delete_nodes_of(db, rows)
     await db.commit()
     return [_row_to_job(r) for r in rows]
 
@@ -2481,6 +2484,18 @@ def _keys_clause(keys: Sequence[tuple[str, str]]) -> tuple[str, tuple[str, ...]]
         "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)))"
     )
     return where, (json.dumps([list(k) for k in keys]),)
+
+
+async def _delete_nodes_of(db: aiosqlite.Connection, rows: Sequence[aiosqlite.Row]) -> None:
+    """Drop the multi-node rows of the jobs in *rows*, the ones an UPDATE changed.
+
+    A finished run keeps its node rows so late node output pushes still find
+    them, so a cancel or requeue that left a job alone must leave them too.
+    """
+    if not rows:
+        return
+    where, params = _keys_clause([(str(r["experiment_id"]), str(r["run_id"])) for r in rows])
+    await db.execute(f"DELETE FROM job_nodes WHERE {where}", params)
 
 
 async def _reopen_experiments(db: aiosqlite.Connection, experiment_ids: set[str]) -> None:
@@ -2527,7 +2542,7 @@ async def cancel_jobs(
         """,
         (now, now, why, *params),
     )
-    await db.execute(f"DELETE FROM job_nodes WHERE {where}", params)
+    await _delete_nodes_of(db, rows)
     cancelled = [_row_to_job(r) for r in rows]
     await add_run_events(db, [
         RunEvent(j.experiment_id, j.run_id, "cancelled", source,
@@ -2577,7 +2592,7 @@ async def requeue_jobs(
             """,
             (_now_epoch(), *params),
         )
-    await db.execute(f"DELETE FROM job_nodes WHERE {where}", params)
+    await _delete_nodes_of(db, [*requeued, *failed])
     await db.commit()
     return [_row_to_job(r) for r in requeued], [_row_to_job(r) for r in failed]
 
@@ -2711,13 +2726,16 @@ async def apply_result_rules(
     if not xfail:
         return []
     in_ids, ids_param = _in_list("run_id", xfail)
-    await db.execute(
-        f"UPDATE jobs SET status = 'xfailed' WHERE experiment_id = ? "
-        f"AND status IN ('pending', 'failed') AND {in_ids}",
-        (experiment_id, ids_param),
-    )
+    # A finish time, so ?since= replays the change.  Only the rows that changed
+    # are returned; the caller announces each as xfailed.
+    changed = {r[0] for r in await _exec_all(
+        db,
+        f"UPDATE jobs SET status = 'xfailed', finish_time = ? WHERE experiment_id = ? "
+        f"AND status IN ('pending', 'failed') AND {in_ids} RETURNING run_id",
+        (_now_epoch(), experiment_id, ids_param),
+    )}
     await db.commit()
-    return xfail
+    return [rid for rid in dict.fromkeys(xfail) if rid in changed]
 
 
 async def update_job_priority(
@@ -3034,10 +3052,12 @@ async def move_jobs(
     rows = await _exec_all(
         db,
         f"UPDATE jobs SET experiment_id = ?, move_to = NULL WHERE experiment_id = ? "
-        f"AND {in_ids} AND ({_FINISHED_IN} OR status = 'pending') RETURNING run_id",
+        f"AND {in_ids} AND ({_FINISHED_IN} OR status = 'pending') RETURNING run_id, status",
         (target, source, ids_param),
     )
     moved = [r[0] for r in rows]
+    if any(r[1] == "pending" for r in rows):
+        await _reopen_experiments(db, {target})
     if moved:
         in_moved, moved_param = _in_list("run_id", moved)
         await db.execute(
@@ -3665,6 +3685,14 @@ class DbWriter:
         ] = asyncio.PriorityQueue()
         self._seq = itertools.count()
         self._stream: list[tuple[str, tuple[Any, ...]]] | None = None  # see _stream_row
+        # Called with the experiment ids whose runs were deleted or moved, so
+        # in-memory state built from their runs (pruning rungs, cached metric
+        # values) is rebuilt.  The manager sets it to ManagerState.forget_runs.
+        self.on_runs_removed: Callable[[set[str]], None] | None = None
+
+    def _runs_removed(self, experiment_ids: set[str]) -> None:
+        if self.on_runs_removed is not None and experiment_ids:
+            self.on_runs_removed(experiment_ids)
 
     async def run(self) -> None:
         """Actor loop — run as a long-lived asyncio task."""
@@ -3821,11 +3849,16 @@ class DbWriter:
 
     async def delete_experiment(self, experiment_id: str) -> bool:
         db = self._db
-        return await self._enqueue(lambda: delete_experiment(db, experiment_id))
+        existed: bool = await self._enqueue(lambda: delete_experiment(db, experiment_id))
+        self._runs_removed({experiment_id})
+        return existed
 
     async def move_jobs(self, source: str, target: str, run_ids: Sequence[str]) -> list[str]:
         db = self._db
-        return await self._enqueue(lambda: move_jobs(db, source, target, run_ids))
+        moved: list[str] = await self._enqueue(lambda: move_jobs(db, source, target, run_ids))
+        if moved:
+            self._runs_removed({source, target})
+        return moved
 
     async def set_move_to(self, source: str, run_ids: Sequence[str], target: str | None) -> list[str]:
         db = self._db
@@ -3833,7 +3866,10 @@ class DbWriter:
 
     async def purge_jobs(self, experiment_id: str, run_ids: Sequence[str]) -> list[str]:
         db = self._db
-        return await self._enqueue(lambda: purge_jobs(db, experiment_id, run_ids))
+        purged: list[str] = await self._enqueue(lambda: purge_jobs(db, experiment_id, run_ids))
+        if purged:
+            self._runs_removed({experiment_id})
+        return purged
 
     async def delete_orphans(self, artifact_ids: Sequence[str]) -> dict[str, int]:
         db = self._db
@@ -4578,10 +4614,13 @@ async def get_capture_events_at(
     """The events at each (session_id, seq) in *wanted*, in one query."""
     if not wanted:
         return {}
-    where = " OR ".join("(session_id = ? AND seq = ?)" for _ in wanted)
+    # One JSON parameter, as in _keys_clause: an OR term per pair overflows
+    # SQLite's expression depth limit past about a thousand pairs.
     rows = await _exec_all(
-        db, f"SELECT session_id, seq, data FROM capture_events WHERE {where}",
-        tuple(v for pair in wanted for v in pair))
+        db,
+        "SELECT session_id, seq, data FROM capture_events WHERE (session_id, seq) IN ("
+        "SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))",
+        (json.dumps([[str(sid), int(seq)] for sid, seq in wanted]),))
     return {(str(r[0]), int(r[1])): json.loads(r[2]) for r in rows}
 
 

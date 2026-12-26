@@ -665,6 +665,9 @@ def manager_create_experiment(
             **({"controls": controls} if controls else {}),
             **({"capture_session": capture_session} if capture_session else {}),
         },
+        # A big sweep takes the manager a while to insert. Giving up early would
+        # report a failure for a sweep the manager may still commit.
+        timeout=_SUBMIT_TIMEOUT,
     )
     if status in (200, 201) and isinstance(resp, dict):
         with_jobs = f" with {len(jobs)} job(s)" if jobs else ""
@@ -672,7 +675,50 @@ def manager_create_experiment(
                     f"(campaign {campaign}){with_jobs}")
         # The bulk route answers {"experiment", "jobs"}; the plain one, the experiment.
         return resp["experiment"] if jobs else resp
+    if status == 0:
+        # No answer: the request may have landed anyway. Resubmitting would then
+        # make the sweep twice, so look before calling it a failure.
+        landed = confirm_submitted(manager, token, experiment_id, campaign,
+                                   [str(j["run_id"]) for j in jobs or []])
+        if landed is not None:
+            sweep_print(f"  {_YELLOW}OK{_RESET}    Submitted, but the manager's answer timed out. "
+                        f"{experiment_id} is there with all {len(jobs or [])} job(s).")
+            return landed
+        sweep_print(f"  {_RED}FAIL{_RESET}  Create experiment: no answer from the manager, and "
+                    f"{experiment_id} doesn't have these runs yet. Check `mlsweep status {experiment_id}` "
+                    f"before submitting again, in case the manager is still saving them.")
+        return None
     _report_failure("Create experiment", status, resp)
+    return None
+
+
+_SUBMIT_TIMEOUT = 600
+
+
+def confirm_submitted(
+    manager: str, token: str, experiment_id: str, campaign: str | None, run_ids: list[str],
+    tries: int = 3, delay: float = 5.0,
+) -> dict[str, Any] | None:
+    """The experiment, if it exists on the manager with every one of *run_ids*, else None.
+
+    Asks *tries* times, *delay* seconds apart, since a manager that was slow to
+    answer may still be saving the sweep.
+    """
+    for attempt in range(tries):
+        if attempt:
+            time.sleep(delay)
+        exp = _get_experiment(manager, token, experiment_id, campaign)
+        if not exp:
+            continue
+        if not run_ids:
+            return exp
+        status, resp = _http_request(
+            "GET", _manager_url(manager, _with_campaign(f"/api/experiments/{experiment_id}/jobs", campaign)),
+            token, quiet=True)
+        if status == 200 and isinstance(resp, list):
+            have = {str(j.get("run_id")) for j in resp if isinstance(j, dict)}
+            if have.issuperset(run_ids):
+                return exp
     return None
 
 
@@ -1116,35 +1162,27 @@ def _wait_until_settled(
     interval: int = 10,
     campaign: str | None = None,
 ) -> bool:
-    """Block until an experiment has no pending/dispatched/running jobs.
+    """Block until an experiment settles, as ``mlsweep wait`` decides it.
 
-    Returns True when at least one job finished as ``failed`` (so callers can
-    exit non-zero), False for a clean settle.  Progress goes to stderr so that
-    ``--json`` output on stdout stays parseable.
+    Returns True when the wait ended in failure (a failed run, or the manager
+    paused the experiment for someone to look at), so callers can exit
+    non-zero.  Exits 1 if the manager can't list the experiment's runs
+    (unreachable, a refused token, an unknown experiment).  Progress goes to
+    stderr so that ``--json`` output on stdout stays parseable.
     """
+    from mlsweep.ctl import WAIT_EXIT_FAILURE, wait_outcome
+
     print(f"Waiting for {experiment_id} to settle (Ctrl+C to stop)...", file=sys.stderr, flush=True)
     while True:
-        status, resp = _http_request(
-            "GET", _manager_url(manager, _with_campaign(f"/api/experiments/{experiment_id}/summary", campaign)),
-            token, quiet=True)
-        if status == 404:
-            print(f"Error: no experiment {experiment_id}. Check the ID with `mlsweep ls`.",
-                  file=sys.stderr, flush=True)
-            sys.exit(1)
-        if status == 200 and isinstance(resp, dict):
-            counts = resp.get("job_counts") or {}
-            active = sum(int(counts.get(s, 0)) for s in _ACTIVE_JOB_STATUSES)
-            # Runs added after a `stop`, or left by a stop from an older version, never start.
-            if active == int(counts.get("pending", 0)) and resp.get("status") == "aborted":
-                active = 0
-            # A Bayesian sweep adds runs as results come in, so a gap between them isn't the end.
-            if active == 0 and not awaits_more_runs(manager, token, experiment_id, campaign):
-                failed = int(counts.get("failed", 0)) > 0
-                if failed:
-                    print("  experiment settled with failures.", file=sys.stderr, flush=True)
-                else:
-                    print("  experiment settled.", file=sys.stderr, flush=True)
-                return failed
+        jobs = manager_list_experiment_jobs(manager, token, experiment_id, campaign=campaign)
+        verdict = wait_outcome(experiment_id, jobs, "done", 0.0,
+                               lambda: _get_experiment(manager, token, experiment_id, campaign))
+        if verdict is not None:
+            if verdict.outcome == "unknown":
+                print(verdict.message, file=sys.stderr, flush=True)
+                sys.exit(1)
+            print(f"  {verdict.message}", file=sys.stderr, flush=True)
+            return verdict.code == WAIT_EXIT_FAILURE
         time.sleep(interval)
 
 
@@ -1254,6 +1292,36 @@ def fetch_or_point_local(
         sweep_print("        (pass --output-dir to make a copy)")
     else:
         manager_download_experiment(manager, token, experiment_id, output_dir, campaign=campaign)
+
+
+DOWNLOAD_MARK = ".mlsweep_download.json"
+
+
+def manager_identity(manager: str, token: str) -> str:
+    """The random ID of the manager's folder (``mlsweep_dir_id``), or "" if it gives none."""
+    status, health = _http_request("GET", _manager_url(manager, "/api/health"), token,
+                                   timeout=10, quiet=True)
+    ident = health.get("mlsweep_dir_id") if status == 200 and isinstance(health, dict) else None
+    return ident if isinstance(ident, str) else ""
+
+
+def mark_download(out: Path, manager: str, token: str) -> None:
+    """Record which manager a download in ~/.mlsweep/downloads came from, for ``gc --downloads``."""
+    ident = manager_identity(manager, token)
+    if ident:
+        try:
+            (out / DOWNLOAD_MARK).write_text(json.dumps({"manager_dir_id": ident, "manager": manager}) + "\n")
+        except OSError:
+            pass
+
+
+def download_source(path: Path) -> str:
+    """The ``manager_dir_id`` a download was marked with, or "" for an unmarked one."""
+    try:
+        ident = json.loads((path / DOWNLOAD_MARK).read_text()).get("manager_dir_id")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return ident if isinstance(ident, str) else ""
 
 
 def manager_download_experiment(
@@ -2014,14 +2082,17 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
         sweep_print("")
 
     failed = False
+    finished = False
     try:
         for event in ws.iter_events():
             event_type = event.get("type", "unknown")
             run_id = event.get("run_id", "")
-            # A run skipped by a skip rule (xfailed) did not fail.
-            if event_type == "job_done" and not event.get("success", False) \
-                    and event.get("status") != "xfailed":
+            # Only a failure counts. A run that was pruned, cancelled or skipped
+            # by a skip rule (xfailed) ends with its status; a failure may carry none.
+            if event_type == "job_done" and job_done_failed(event):
                 failed = True
+            if event_type == "experiment_done":
+                finished = True
 
             if emit_json:
                 emit_line(event)
@@ -2067,11 +2138,20 @@ def _watch_cmd(args: list[str], prog: str = "mlsweep_run watch", connect: Any = 
     except KeyboardInterrupt:
         if not emit_json:
             sweep_print(f"\n  {_YELLOW}Interrupted{_RESET}")
+        finished = True  # stopped by the user, not cut off
     finally:
         ws.close()
 
     if failed:
         sys.exit(1)
+    if not finished:
+        sweep_print(f"  {_RED}FAIL{_RESET}  The manager's stream ended before {parsed.experiment_id} finished.")
+        sys.exit(1)
+
+
+def job_done_failed(event: Mapping[str, Any]) -> bool:
+    """Whether a ``job_done`` event reports a failed run (not pruned, cancelled or xfailed)."""
+    return not event.get("success", False) and (event.get("status") or "failed") == "failed"
 
 
 # ===============================================================================
@@ -2155,6 +2235,8 @@ def _fetch_cmd(args: list[str], prog: str = "mlsweep_run fetch") -> None:
     output_dir = parsed.output_dir or str(_mlsweep_dir() / "downloads" / parsed.experiment)
     fetch_or_point_local(manager, token, parsed.experiment, output_dir,
                          explicit_output_dir=parsed.output_dir is not None, campaign=campaign)
+    if parsed.output_dir is None and Path(output_dir).is_dir():
+        mark_download(Path(output_dir), manager, token)
 
     if had_failure:
         sys.exit(1)
@@ -2272,13 +2354,22 @@ def _main() -> None:
                         help="Print the result as JSON: the submitted experiment, or with --validate "
                              "and --dry-run the runs it would make. Not with --stream or --fetch.")
 
-    args, extra = parser.parse_known_args(argv)
+    # Only what follows the first bare -- reaches the training runs. Before it,
+    # an unknown flag is an error, so a typo like --dryrun can't submit jobs.
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1:]
+    else:
+        extra = []
+    args = parser.parse_args(argv)
     if args.compare:
         args.validate = True
     if args.json and (args.stream or args.fetch):
         parser.error("--json prints one result; it can't be used with --stream or --fetch")
-    if extra and extra[0] == "--":
-        extra = extra[1:]
+    if (args.wandb_project or args.wandb_entity or args.tensorboard_dir) and not args.stream:
+        parser.error("--wandb-project, --wandb-entity and --tensorboard-dir only log while --stream "
+                     "watches the sweep. To copy finished runs, use `mlsweep export wandb` or "
+                     "`mlsweep export tensorboard` instead.")
     if args.validate:  # checks the sweep locally, so no campaign is needed
         campaign = None if args.all_campaigns else _selected_campaign(args)
     else:

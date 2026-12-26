@@ -8,11 +8,16 @@ pull, commit, merge, push.  ``commit_all`` records what the dashboard wrote.
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import json
 import os
+import secrets
 import shutil
 import socket
+import stat
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -313,50 +318,223 @@ def _set_identity(repo: Path, name: str | None, email: str | None) -> None:
         git(repo, "config", "user.email", email)
 
 
+def credential_scope(url: str) -> str:
+    """The config section our credential helper lives in: only requests to *url* use it."""
+    return f"credential.{url}.helper"
+
+
+def _configure_credentials(config: list[str], url: str) -> list[list[str]]:
+    """``git config`` argument lists that leave exactly our scoped helper for *url*.
+
+    *config* is prefixed to each list (``[]`` for the repo's own config, or
+    ``["--file", PATH]``).  The empty value drops helpers from the user's global
+    config, which might answer first.  Earlier versions set both values for every
+    URL, which sent the manager's token to any remote, so those entries go.
+    """
+    key = credential_scope(url)
+    return [
+        [*config, "--fixed-value", "--unset-all", "credential.helper", ""],
+        [*config, "--fixed-value", "--unset-all", "credential.helper", _CREDENTIAL_HELPER],
+        [*config, "--unset-all", key],
+        [*config, "--add", key, ""],
+        [*config, "--add", key, _CREDENTIAL_HELPER],
+    ]
+
+
+_NOFOLLOW_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_CONFIG_MAX = 1 << 20
+
+
+def _open_inside(root: Path, rel: tuple[str, ...]) -> int:
+    """A directory fd for *root*/*rel*, refusing a symlink anywhere below *root*.
+
+    Walked one component at a time with ``O_NOFOLLOW``, so a link swapped in
+    after a check cannot redirect the open.
+    """
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in rel:
+            if part in ("", ".", ".."):
+                raise GitError(f"{root / Path(*rel)} is not a plain path")
+            try:
+                nxt = os.open(part, _NOFOLLOW_DIR, dir_fd=fd)
+            except OSError as exc:
+                raise GitError(f"{root / Path(*rel)} is not a plain directory: {exc.strerror}") from None
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_private(dir_fd: int, name: str, limit: int = _CONFIG_MAX) -> bytes | None:
+    """The regular file *name* in *dir_fd*, or None if it is missing or not a plain file."""
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dir_fd)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > limit:
+            return None
+        return f.read(limit + 1)[:limit]
+
+
+def _write_private(dir_fd: int, name: str, data: bytes) -> None:
+    """Replace *name* in *dir_fd* with *data*, mode 0600, never following a symlink.
+
+    The bytes go to a new file first and are renamed over *name*, so a symlink
+    planted at *name* is replaced, and its target is left alone.
+    """
+    tmp = f".{name}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                 dir_fd=dir_fd)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(data)
+        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp, dir_fd=dir_fd)
+        raise
+
+
+def _relative_inside(path: Path, root: Path) -> tuple[str, ...]:
+    """*path*'s components under *root*, without resolving symlinks."""
+    path = Path(os.path.abspath(path.expanduser()))
+    root = Path(os.path.abspath(root.expanduser()))
+    try:
+        return path.relative_to(root).parts
+    except ValueError:
+        raise GitError(f"{path} is not inside {root}") from None
+
+
 def clone_repo(url: str, dest: str | Path, *, token: str, name: str | None = None,
-               email: str | None = None) -> None:
+               email: str | None = None, within: str | Path | None = None,
+               staging: str | Path | None = None) -> None:
     """Clone the manager's notes into *dest*, so plain ``git pull`` and ``git push`` work.
 
     The token goes in a private file that only this clone's credential helper reads.
+
+    *within* marks *dest* as being in a folder someone else can write (the
+    terminal sandbox's workspace).  Then git never runs there: the clone is made
+    in a new folder under *staging*, which must be private and on the same
+    filesystem, and renamed into place once it is complete.
     """
+    if within is not None:
+        _clone_staged(url, Path(dest), token=token, name=name, email=email,
+                      within=Path(within), staging=Path(staging or within).expanduser())
+        return
     dest = Path(dest).expanduser().resolve()
     if dest.exists() and any(dest.iterdir()):
         raise GitError(f"{dest} exists and is not empty")
     existed = dest.exists()
     dest.mkdir(parents=True, exist_ok=True)
     try:
-        git(dest, "init", "-q")
-        fd = os.open(git_dir(dest) / TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(token)
-        # The empty value drops helpers from the user's global config, which might answer first.
-        git(dest, "config", "--add", "credential.helper", "")
-        git(dest, "config", "--add", "credential.helper", _CREDENTIAL_HELPER)
-        git(dest, "config", "pull.rebase", "false")
-        git(dest, "remote", "add", "origin", url)
-        git(dest, "fetch", "-q", "origin")
-        refs = git_text(dest, "ls-remote", "--symref", "origin", "HEAD")
-        branch = refs.split("refs/heads/", 1)[1].split()[0] if "refs/heads/" in refs else "main"
-        git(dest, "checkout", "-q", "-b", branch, "--track", f"origin/{branch}")
-        have_name, have_email = _identity(dest)
-        _set_identity(dest, name or have_name, email or have_email)
+        _clone_into(url, dest, token=token, name=name, email=email)
     except GitError:
         shutil.rmtree(dest if not existed else git_dir(dest), ignore_errors=True)
         raise
 
 
+def _clone_into(url: str, dest: Path, *, token: str, name: str | None, email: str | None) -> None:
+    git(dest, "init", "-q")
+    gd = os.open(git_dir(dest), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        _write_private(gd, TOKEN_FILE, token.encode())
+    finally:
+        os.close(gd)
+    for args in _configure_credentials([], url):
+        git(dest, "config", *args, check="--unset-all" not in args)
+    git(dest, "config", "pull.rebase", "false")
+    git(dest, "remote", "add", "origin", url)
+    git(dest, "fetch", "-q", "origin")
+    refs = git_text(dest, "ls-remote", "--symref", "origin", "HEAD")
+    branch = refs.split("refs/heads/", 1)[1].split()[0] if "refs/heads/" in refs else "main"
+    git(dest, "checkout", "-q", "-b", branch, "--track", f"origin/{branch}")
+    have_name, have_email = _identity(dest)
+    _set_identity(dest, name or have_name, email or have_email)
+
+
+def _clone_staged(url: str, dest: Path, *, token: str, name: str | None, email: str | None,
+                  within: Path, staging: Path) -> None:
+    rel = _relative_inside(dest, within)
+    if not rel:
+        raise GitError(f"cannot clone into {within} itself")
+    staging.mkdir(parents=True, exist_ok=True)
+    tmp = Path(tempfile.mkdtemp(prefix=".notes-clone-", dir=staging))
+    try:
+        _clone_into(url, tmp, token=token, name=name, email=email)
+        parent = _open_inside(within, rel[:-1])
+        try:
+            with contextlib.suppress(OSError):
+                # An empty folder or a stray link at dest is replaced; anything else stays.
+                st = os.stat(rel[-1], dir_fd=parent, follow_symlinks=False)
+                if stat.S_ISDIR(st.st_mode):
+                    os.rmdir(rel[-1], dir_fd=parent)
+                elif stat.S_ISLNK(st.st_mode):
+                    os.unlink(rel[-1], dir_fd=parent)
+            try:
+                os.rename(tmp, rel[-1], dst_dir_fd=parent)
+            except OSError as exc:
+                if exc.errno == errno.EXDEV:
+                    raise GitError(f"{staging} and {dest} are on different filesystems") from None
+                raise GitError(f"{dest} exists and is not empty") from None
+        finally:
+            os.close(parent)
+    finally:
+        if tmp.exists():
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def update_clone(dest: str | Path, url: str, *, token: str, name: str | None = None,
-                 email: str | None = None) -> bool:
-    """If *dest* is already a clone of *url*, refresh its token and identity and return True."""
-    dest = Path(dest).expanduser().resolve()
-    if not is_repo(dest) or remote_url(dest) != url:
-        return False
-    fd = os.open(git_dir(dest) / TOKEN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(token)
-    if name or email:
-        have_name, have_email = _identity(dest)
-        _set_identity(dest, name or have_name, email or have_email)
+                 email: str | None = None, within: str | Path | None = None) -> bool:
+    """If *dest* is already a clone of *url*, refresh its token, credential helper and
+    identity, and return True.
+
+    *within* marks *dest* as being in a folder someone else can write (the
+    terminal sandbox's workspace).  Then *dest* and its ``.git`` must be plain
+    directories below *within*, git never runs there, and every file is read and
+    written without following symlinks.  ``.git/config`` is edited as a private
+    copy and renamed back.
+    """
+    if within is not None:
+        rel = _relative_inside(Path(dest), Path(within))
+        try:
+            gd = _open_inside(Path(within), (*rel, ".git"))
+        except GitError:
+            return False
+    else:
+        dest = Path(dest).expanduser().resolve()
+        if not is_repo(dest) or remote_url(dest) != url:
+            return False
+        gd = os.open(git_dir(dest), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        current = _read_private(gd, "config")
+        if current is None:
+            return False
+        with tempfile.TemporaryDirectory(prefix="mlsweep-notes-") as scratch:
+            copy = Path(scratch) / "config"
+            copy.write_bytes(current)
+            cfg = ["--file", str(copy)]
+            if git_text(scratch, "config", *cfg, "--get", "remote.origin.url", check=False) != url:
+                return False
+            for args in _configure_credentials(cfg, url):
+                git(scratch, "config", *args, check="--unset-all" not in args)
+            if name or email:
+                have_name = git_text(scratch, "config", *cfg, "--get", "user.name", check=False)
+                have_email = git_text(scratch, "config", *cfg, "--get", "user.email", check=False)
+                fallback = f"{os.environ.get('USER', 'user')}@{socket.gethostname()}"
+                git(scratch, "config", *cfg, "user.name", name or have_name or fallback)
+                git(scratch, "config", *cfg, "user.email", email or have_email or fallback)
+            edited = copy.read_bytes()
+        if edited != current:
+            _write_private(gd, "config", edited)
+        _write_private(gd, TOKEN_FILE, token.encode())
+    finally:
+        os.close(gd)
     return True
 
 

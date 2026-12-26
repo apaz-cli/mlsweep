@@ -481,6 +481,8 @@ Both examples above produce identical behavior. The choice is purely about which
 
 The manager applies both rules whenever a run finishes. Jobs still pending that a rule makes unnecessary are marked `xfailed` and never run. Jobs already running are left to finish, so the fewer that run at once (`--max-concurrent`, or fewer GPUs), the more skipping saves. Skipping applies to grid sweeps. See [Singular dims in bayes mode](#singular-dims-in-bayes-mode) for Bayesian sweeps.
 
+Skip rules go by a dim's key alone. Branches of one subdim may repeat a key (`.adam` and `.sgd` can each have an `.lr`), but when either copy is `monotonic` or `singular`, both copies need the same values and settings. Otherwise validation refuses the file and names both places.
+
 ## Singular Skipping (Skip on Success)
 
 When a dimension has `"singular": True` and a run succeeds, the sweep will automatically skip all other values in that dimension (with all other dimensions held constant). Values are tried in declaration order; the first success locks in the value and the rest are skipped. Singular dimensions vary slowest in the cartesian product so other dimensions are fully explored first. The sweep displays "expected" runs treating singular dimensions as contributing only 1 value.
@@ -515,7 +517,9 @@ the dashboard shows too.
 To stop a run, the worker sends it SIGTERM, and SIGKILL 30 seconds later if it is
 still going. A script that saves a checkpoint on SIGTERM keeps it: the run's
 artifacts, log and metrics reach the manager as for a run that exited by itself,
-and its job is marked.
+and its job is marked. `mlsweep cancel`, a requeue and a worker
+removal stop runs the same way. When a run ends, the worker also stops any
+processes it left behind in its process group.
 
 `mlsweep controls EXP` shows them, and changes them while the sweep runs:
 
@@ -740,7 +744,7 @@ OPTIONS = {
 | `"uniform"` | `suggest_float(log=False)` | Dropout, clip norm |
 | `"int_uniform"` | `suggest_int()` | Integer params |
 
-To use a continuous dim in grid mode, add `"samples": N` to pre-sample N values at load time. The dimension then behaves like a discrete value dim. The `"samples"` key is forbidden in bayes mode.
+To use a continuous dim in grid mode, add `"samples": N` to pre-sample N values at load time. The dimension then behaves like a discrete value dim. The `"samples"` key is forbidden in bayes mode. An `int_uniform` dim draws N different integers, so N can't be more than the integers in `[min, max]`.
 
 ```python
 # Grid mode — pre-samples 8 random LR values at load time:
@@ -876,6 +880,8 @@ For example:
 
 The `.` signals "this segment is a subdim of the preceding segment." For three-level nesting: `sweep_optmuon.lrs0.1.subX_bs...`
 
+When two dims at one level both pick branches with children, each child's segment is dotted onto the dim whose branch it came from: `sweep_ax.lr1_bp.wd3`. Before this was fixed, every child was dotted onto both parents (`sweep_ax.lr1.wd3_bp.lr1.wd3`). So such a sweep now names its runs differently. `--append` of the same file to an older experiment would add those runs again under the new names; check with `--compare` first, which matches runs by command line.
+
 ## Invocation
 
 `mlsweep_run` submits a sweep to a running `mlsweep_manager` daemon. Start the manager first, then submit:
@@ -1003,8 +1009,10 @@ The `--json` result has `experiment_ids`, `campaign` when no IDs were given,
 with each one's counts, and `cursor`.
 
 `--interval` controls the poll period (default `10` seconds). `mlsweep fetch
---wait` and `mlsweep best --wait` also exit non-zero when the experiment settles
-with failures.
+--wait` and `mlsweep best --wait` stop waiting when `mlsweep wait` would. They
+exit non-zero when the experiment settles with failures, when the manager pauses
+it, and when they can't list its runs (the manager is down, refuses the token,
+or has no such experiment).
 
 ### Comparing a sweep file with an experiment
 
@@ -1081,7 +1089,7 @@ mlsweep best --experiment EXP_ID --campaign baseline          # reach into anoth
 
 | Command | What the campaign does |
 |---------|------------------------|
-| `run` | Creates the experiment in the campaign. A new sweep can't use `--all-campaigns`. `--resume` needs the experiment to be in the campaign. |
+| `run` | Creates the experiment in the campaign. A new sweep can't use `--all-campaigns`. `--append` needs the experiment to be in the campaign. |
 | `ls`, `status` | List only the campaign's experiments. `ls --all-campaigns` tags each experiment with its campaign. |
 | `watch`, `fetch`, `best`, `wait`, `logs`, `metrics`, `cancel`, `retry`, `resume`, `stop`, `pause`, `unpause`, `campaign move` | Refuse an experiment filed elsewhere. They exit 1, change nothing, and name the experiment's campaign. |
 
@@ -1143,7 +1151,7 @@ Monitor / Control / Campaigns / Docs). Individual binaries remain as aliases.
 | `worker` | Start a worker daemon (alias of `mlsweep_worker`). |
 | `lint [SWEEP.py...]` | Check sweep files, or with none every sweep file and experiment (see [Checking a sweep file](#checking-a-sweep-file)). `--strict`, `--json`. |
 | `gen_makefile` | Write a standard `Makefile` (adds `make sweep-*` targets). |
-| `watch <exp_id>` | Live terminal status for an experiment (`--events` / `--json` stream one JSON event per line). |
+| `watch <exp_id>` | Live terminal status for an experiment (`--events` / `--json` stream one JSON event per line). It exits 0 when the experiment finishes with no failed run. A failed run, or a stream that ends before the experiment finishes, exits 1. Pruned, cancelled and skipped runs are not failures. |
 | `fetch` | Download + summarize + rank an experiment's results (leaderboard). |
 | `best` | Show the top runs of an experiment by metric. |
 | `wait <exp_id>` | Block until an experiment settles, fails, or stalls. Exit codes: `0` clean, `1` failure, `2` timeout, `3` stalled. |
@@ -1195,7 +1203,8 @@ prints the submitted experiment (`experiment_id`, `campaign`, `runs`, `snapshot`
 or with `--validate` and `--dry-run` the runs it would make.
 
 `cancel`, `retry`, and `resume` exit non-zero if any targeted run fails, so
-scripts can detect partial failures.
+scripts can detect partial failures. `cancel` and `retry` exit 1 without changing
+anything when a run ID they are given isn't in the experiment.
 
 Every subcommand that talks to the manager takes `--campaign NAME` and
 `--all-campaigns` (see [Campaigns](#campaigns)), and `--context NAME`.
@@ -1273,14 +1282,14 @@ only means no IDs are offered.
 | `--description <text>` | What the experiment is for. Overrides the sweep file's [`DESCRIPTION`](#description). `--note` is the older name and still works. |
 | `--max-retries N` | Max automatic retries of a run lost with its worker (default: 2). A run that exits with an error is not retried automatically. `mlsweep retry` is not counted and resets the count. |
 | `--setup-command <cmd>` | Shell command executed before training in the worker workspace. |
-| `--wandb-project P` | W&B project name (enables W&B logging). |
+| `--wandb-project P` | W&B project name (enables W&B logging). Needs `--stream`. For finished runs, use `mlsweep export wandb`. |
 | `--wandb-entity E` | W&B entity/team. |
-| `--tensorboard-dir D` | TensorBoard output directory (enables TensorBoard logging). |
-| `--` | Pass extra arguments to every training run (e.g., `-- --training.steps 1000`). |
+| `--tensorboard-dir D` | TensorBoard output directory (enables TensorBoard logging). Needs `--stream`. For finished runs, use `mlsweep export tensorboard`. |
+| `--` | Pass the arguments after it to every training run (e.g., `-- --training.steps 1000`). Only arguments after `--` reach the runs. An unknown flag before it is an error. |
 
 ## GPU Management
 
-The controller respects `CUDA_VISIBLE_DEVICES`. If the environment variable is set, GPU indices are parsed from it (including ranges like `0-3`). Otherwise, visible GPUs are discovered via `nvidia-smi` or `amd-smi`. If no GPUs are found, GPU 0 is used as a fallback.
+GPUs belong to workers. `mlsweep run` and the manager own none. Each worker finds its GPUs when it starts. If `CUDA_VISIBLE_DEVICES` (or `HIP_VISIBLE_DEVICES`) is set in the worker's environment, it uses the indices listed there, ranges like `0-3` included, and a set but empty value hides every GPU. Otherwise it asks `nvidia-smi`, then `amd-smi`. A worker that finds no GPUs offers none. It also opens a CUDA context on each GPU and leaves out any that fail (`--no-device-probe` turns this off). `mlsweep_worker -g 4,5` narrows the list to those devices, and `-j N` sets how many runs may share one GPU on that worker (default 1).
 
 ## Remote Execution
 
@@ -1392,7 +1401,7 @@ The worker inherits the shell environment and adds the following variables befor
 | Variable | Always set? | Value |
 |----------|-------------|-------|
 | `MLSWEEP_RUN_DIR` | yes | Path to `artifacts/` inside the run's scratch directory. Write checkpoints here; the worker pushes them to the output dir when the run ends and on `logger.sync()`. |
-| `MLSWEEP_RUN_NAME` | yes | The run's unique name (e.g. `my_sweep_lr1e-3_bs32`). |
+| `MLSWEEP_RUN_NAME` | yes | The run's unique name (e.g. `my_sweep_lr0.001_bs32`). |
 | `EXP_EXPERIMENT` | yes | The experiment name. |
 | `EXP_TAGS` | when non-empty | Comma-separated `key=value` pairs for this run's combo (e.g. `lr=0.001,bs=32`). |
 | `MLSWEEP_WORKER_SOCKET` | yes | Unix socket path for `MLSweepLogger` communication with the worker daemon. |
@@ -1426,7 +1435,6 @@ The experiment directory also contains:
 {output_dir}/{experiment_name}/
     sweep.log          # plain-text copy of the sweep runner's terminal output
     sweep_manifest.json  # run list with dimension values (written before dispatch)
-    sweep_status.json    # per-run completion status (used by --resume)
 ```
 
 ## Useful Examples

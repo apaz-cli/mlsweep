@@ -613,7 +613,7 @@ function nbBlock(pre, kind, raw, figState) {
   if (meta) {
     const counter = kind === "table" ? "table" : "fig";
     const n = ++figState[counter];
-    figure.id = meta.id || ((counter === "table" ? "tbl-" : "fig-") + n);
+    figure.id = meta.id ? noteId(meta.id) : ((counter === "table" ? "tbl-" : "fig-") + n);
     figure.append(card);
     const cap = el("figcaption");
     const label = counter === "table" ? "Table" : "Figure";
@@ -657,16 +657,39 @@ function nbBlock(pre, kind, raw, figState) {
 
 // ── evidence links ───────────────────────────────────────────────────────────
 
+// What a link's text claims, as the lint reads it (_notes_lint._claimed_number):
+// { values, half }, the values it can mean and half a unit of its last digit.
+// "1.2M" is 1.2e6 (to within 0.05e6), "5k" is 5000, and "42%" is 42 or 0.42.
+// Null when the text is anything but one number ("2.3x", "about 3").
+const NB_CLAIM_RE = /^\s*[~≈]?\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s*(%|[kKMBG])?\s*$/;
+const NB_CLAIM_SCALE = { k: 1e3, K: 1e3, M: 1e6, B: 1e9, G: 1e9 };
 function nbClaimed(text) {
-  const cleaned = String(text).replace(/,/g, "").replace(/[^0-9eE+.\-]/g, "");
-  const n = Number(cleaned);
-  return cleaned !== "" && Number.isFinite(n) ? n : null;
+  const m = NB_CLAIM_RE.exec(String(text).replace(/,/g, "").replace(/\u2212/g, "-"));
+  if (!m) return null;
+  const [, num, suffix] = m;
+  const value = Number(num);
+  if (!Number.isFinite(value)) return null;
+  const [mantissa, exp] = num.toLowerCase().split("e");
+  const decimals = mantissa.includes(".") ? mantissa.split(".")[1].length : 0;
+  const half = 0.5 * 10 ** ((exp ? parseInt(exp, 10) : 0) - decimals);
+  if (suffix === "%") return { values: [value, value / 100], half };
+  const scale = NB_CLAIM_SCALE[suffix || ""] || 1;
+  return { values: [value * scale], half: half * scale };
+}
+
+// Whether *got* matches the claim, with the lint's tolerance: half a percent
+// (at least 0.005), or the rounding of the digits shown when that is wider.
+function nbClaimMatches(claimed, got) {
+  const tolerance = Math.max(Math.abs(got) * 0.005, 0.005);
+  // A percentage's 0.42 reading is rounded a hundredth as finely.
+  return claimed.values.some((v, k) => Math.abs(got - v) <= Math.max(tolerance, claimed.half / (k ? 100 : 1)));
 }
 
 function nbEvidenceMark(a, ev) {
   a.querySelectorAll(".ev-mark").forEach(m => m.remove());
   a.classList.remove("ev-ok", "ev-bad", "ev-unknown");
-  const claimed = nbClaimed(a.textContent);
+  const said = a.textContent.trim();
+  const claimed = nbClaimed(said);
   const mark = el("span", "ev-mark");
   a.append(mark);
   if (!ev || !ev.ok) {
@@ -687,13 +710,12 @@ function nbEvidenceMark(a, ev) {
     a.title = `${where} = ${nbNum(ev.value)}`;
     return;
   }
-  const tolerance = Math.max(Math.abs(got) * 0.005, 0.005);
-  const ok = Math.abs(got - claimed) <= tolerance;
+  const ok = nbClaimMatches(claimed, got);
   a.classList.add(ok ? "ev-ok" : "ev-bad");
   mark.textContent = ok ? "✓" : "⚠";
   a.title = ok
     ? `${where} = ${nbNum(got)}${ev.exact ? "" : " (nearest logged step)"} · matches the note`
-    : `${where} = ${nbNum(got)}, but the note says ${nbNum(claimed)}. Click for the experiment.`;
+    : `${where} = ${nbNum(got)}, but the note says ${said}. Click for the experiment.`;
 }
 
 // Resolve `mlsweep:` link refs the cache lacks (or has stale), in one request.

@@ -9,6 +9,10 @@ launcher that imports ``mlsweep.worker`` from the directory it sits in.
 
 The bundle id is the version plus a hash of the files, so a changed file
 gives a new directory and an unchanged one reuses what the host already has.
+The root is a directory only its user may write (``private_dir``), and a
+bundle directory is used only after its files hash to its id (``verified``):
+on a shared host the path is easy to guess, and another user must not be able
+to plant code there.
 Directories of other ids stay until no worker runs from them (see
 ``remove_unused``): a worker holds a shared lock on its own directory's
 ``.in-use`` for as long as it runs from it.
@@ -23,6 +27,7 @@ import io
 import os
 import shlex
 import shutil
+import stat
 import threading
 import time
 import zipfile
@@ -47,6 +52,63 @@ COMPLETE = ".complete"  # written last into a fully unpacked directory
 IN_USE = ".in-use"      # locked shared by each worker running from the directory
 
 _ZIP_TIME = (1980, 1, 1, 0, 0, 0)  # fixed, so the same files always give the same zip
+_HASH_CHARS = 16  # of the sha256 in a bundle id
+# Not part of a bundle's content: the markers, and what Python caches beside the code.
+_NOT_CONTENT = (COMPLETE, IN_USE)
+
+
+def private_dir(path: str) -> str:
+    """Make *path* a directory only this user can use, or raise OSError.
+
+    Created with mode 0700.  One that exists must be a real directory (not a
+    symlink) owned by this user; its mode is narrowed to 0700 if it was wider.
+    A path in a shared temp dir is easy to guess, so another user could have
+    made it first to plant files there.
+    """
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    st = os.lstat(path)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise OSError(f"{path} is not a directory owned by this user; remove it or set TMPDIR elsewhere")
+    if stat.S_IMODE(st.st_mode) & 0o077:
+        os.chmod(path, 0o700)
+    return path
+
+
+def _digest(entries: Iterable[tuple[str, bytes]]) -> str:
+    """The content hash of a bundle from (name, sha256 of the file) pairs, in any order."""
+    h = hashlib.sha256()
+    for name, file_hash in sorted(entries):
+        h.update(name.encode() + b"\0" + file_hash)
+    return h.hexdigest()[:_HASH_CHARS]
+
+
+def dir_digest(path: str) -> str:
+    """The content hash of the bundle unpacked at *path* (see ``_digest``)."""
+    entries: list[tuple[str, bytes]] = []
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [d for d in dirnames if d != "__pycache__"]
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, path).replace(os.sep, "/")
+            if rel in _NOT_CONTENT:
+                continue
+            with open(full, "rb") as f:
+                entries.append((rel, hashlib.sha256(f.read()).digest()))
+    return _digest(entries)
+
+
+def verified(path: str, bundle_id: str) -> bool:
+    """Whether *path* holds the complete bundle *bundle_id*: unpacked, and its files hash to the id."""
+    want = bundle_id.rsplit("-", 1)[-1]
+    if len(want) != _HASH_CHARS or not os.path.isfile(os.path.join(path, COMPLETE)):
+        return False
+    try:
+        return dir_digest(path) == want
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -81,16 +143,15 @@ def build(package_dir: Path | None = None, version: str | None = None) -> Bundle
     contents.append((f"mlsweep-{ver}.dist-info/METADATA",
                      f"Metadata-Version: 2.1\nName: mlsweep\nVersion: {ver}\n".encode()))
     contents.append((LAUNCHER, _LAUNCHER_SOURCE.encode()))
-    h = hashlib.sha256()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         for name, data in contents:
-            h.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
             info = zipfile.ZipInfo(name, date_time=_ZIP_TIME)
             info.external_attr = 0o644 << 16
             info.compress_type = zipfile.ZIP_DEFLATED
             zf.writestr(info, data)
-    bundle = Bundle(id=f"{ver}-{h.hexdigest()[:16]}", data=buf.getvalue())
+    digest = _digest((name, hashlib.sha256(data).digest()) for name, data in contents)
+    bundle = Bundle(id=f"{ver}-{digest}", data=buf.getvalue())
     with _cache_lock:
         _cache.clear()  # only the latest is ever wanted
         _cache[key] = bundle
@@ -102,13 +163,16 @@ def unpack(data: bytes, root: str, bundle_id: str) -> str:
 
     Safe against concurrent unpacks of the same bundle: each writes its own
     temporary directory and renames it into place, and a loser drops its copy.
+    *root* must be this user's own (see ``private_dir``), and the files must
+    hash to the id; a directory there whose files do not is replaced.
     """
     if not bundle_id or "/" in bundle_id or bundle_id.startswith("."):
         raise ValueError(f"not a bundle id: {bundle_id!r}")
     target = os.path.join(root, bundle_id)
-    if os.path.isfile(os.path.join(target, COMPLETE)):
+    os.makedirs(os.path.dirname(root) or ".", exist_ok=True)
+    private_dir(root)
+    if verified(target, bundle_id):
         return target
-    os.makedirs(root, exist_ok=True)
     tmp = f"{target}.tmp-{os.getpid()}-{threading.get_ident()}"
     shutil.rmtree(tmp, ignore_errors=True)
     with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -118,13 +182,16 @@ def unpack(data: bytes, root: str, bundle_id: str) -> str:
                 raise ValueError(f"unsafe path in the bundle: {name!r}")
         zf.extractall(tmp)
     Path(tmp, COMPLETE).touch()
-    if os.path.isdir(target) and not os.path.isfile(os.path.join(target, COMPLETE)):
-        shutil.rmtree(target, ignore_errors=True)  # an unpack that died half way, before the rename
+    if not verified(tmp, bundle_id):
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise ValueError(f"the bundle's files do not match its id {bundle_id!r}")
+    if os.path.isdir(target) and not verified(target, bundle_id):
+        shutil.rmtree(target, ignore_errors=True)  # half unpacked, or not the files the id names
     try:
         os.rename(tmp, target)
     except OSError:
         shutil.rmtree(tmp, ignore_errors=True)  # another unpack got there first
-    if not os.path.isfile(os.path.join(target, COMPLETE)):
+    if not verified(target, bundle_id):
         raise OSError(f"could not unpack the worker code into {target}")
     return target
 
@@ -197,32 +264,62 @@ _BOOT = """\
 import sys
 bid, root, args = sys.argv[1], sys.argv[2], sys.argv[3:]
 data = sys.stdin.buffer.read()
-import io, os, shutil, zipfile
+import hashlib, io, os, shutil, stat, zipfile
+def digest(d):
+    names = []
+    for dp, dns, fns in os.walk(d):
+        dns[:] = [n for n in dns if n != "__pycache__"]
+        for f in fns:
+            rel = os.path.relpath(os.path.join(dp, f), d).replace(os.sep, "/")
+            if rel not in (".complete", ".in-use"):
+                names.append(rel)
+    h = hashlib.sha256()
+    for n in sorted(names):
+        with open(os.path.join(d, n), "rb") as f:
+            h.update(n.encode() + b"\\0" + hashlib.sha256(f.read()).digest())
+    return h.hexdigest()[:%d]
+def good(d):
+    try:
+        return os.path.isfile(os.path.join(d, ".complete")) and digest(d) == bid.rsplit("-", 1)[-1]
+    except OSError:
+        return False
+os.makedirs(os.path.dirname(root) or ".", exist_ok=True)
+try:
+    os.mkdir(root, 0o700)
+except FileExistsError:
+    pass
+st = os.lstat(root)
+if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+    sys.exit("mlsweep: %%s is not a directory owned by this user; remove it or set TMPDIR elsewhere" %% root)
+if stat.S_IMODE(st.st_mode) & 0o077:
+    os.chmod(root, 0o700)
 target = os.path.join(root, bid)
-if not os.path.isfile(os.path.join(target, ".complete")):
+if not good(target):
     if not data:
         sys.exit("mlsweep: the worker code did not arrive on stdin")
-    os.makedirs(root, exist_ok=True)
-    tmp = "%s.tmp-%d" % (target, os.getpid())
+    tmp = "%%s.tmp-%%d" %% (target, os.getpid())
     shutil.rmtree(tmp, ignore_errors=True)
     try:
         zipfile.ZipFile(io.BytesIO(data)).extractall(tmp)
         open(os.path.join(tmp, ".complete"), "w").close()
     except Exception as e:
         shutil.rmtree(tmp, ignore_errors=True)
-        sys.exit("mlsweep: could not unpack the worker code into %s: %s" % (tmp, e))
-    if os.path.isdir(target) and not os.path.isfile(os.path.join(target, ".complete")):
+        sys.exit("mlsweep: could not unpack the worker code into %%s: %%s" %% (tmp, e))
+    if not good(tmp):
+        shutil.rmtree(tmp, ignore_errors=True)
+        sys.exit("mlsweep: the worker code that arrived does not match its id %%s" %% bid)
+    if os.path.isdir(target) and not good(target):
         shutil.rmtree(target, ignore_errors=True)
     try:
         os.rename(tmp, target)
     except OSError:
         shutil.rmtree(tmp, ignore_errors=True)
-    if not os.path.isfile(os.path.join(target, ".complete")):
-        sys.exit("mlsweep: could not unpack the worker code into %s" % target)
+    if not good(target):
+        sys.exit("mlsweep: could not unpack the worker code into %%s" %% target)
 del data
 launcher = os.path.join(target, "mlsweep_worker")
 os.execv(sys.executable, [sys.executable, launcher] + args)
-"""
+""" % _HASH_CHARS
 
 
 def interpreter_candidates(venv: str | None) -> list[str]:

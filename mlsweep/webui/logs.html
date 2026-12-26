@@ -69,6 +69,10 @@ body { display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
 .json-line .jsep { color: var(--text-muted); margin: 0 6px; }
 .json-line .jmore { color: var(--text-muted); margin-left: 8px; font-size: 11px; }
 .json-line pre { margin: 2px 0 4px 16px; padding: 6px 10px; border-left: 2px solid var(--border-strong); white-space: pre; overflow-x: auto; font: inherit; }
+/* A long log shows its tail */
+.log-trunc { white-space: normal; color: var(--text-muted); font-style: italic; padding: 0 0 6px; border-bottom: 1px solid var(--border); margin-bottom: 6px; }
+.log-trunc button { font: inherit; font-style: normal; background: none; border: none; padding: 0; color: var(--accent-text); cursor: pointer; }
+.log-trunc button:hover { text-decoration: underline; }
 /* No selection */
 #no-sel { flex: 1; display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 13px; }
 </style>

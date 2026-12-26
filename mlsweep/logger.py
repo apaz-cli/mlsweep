@@ -36,6 +36,12 @@ import threading
 import time
 from typing import Any, Callable
 
+# The longest a send to the worker may take.  The worker reads its loggers on
+# their own threads, which stop only for a moment during a switch to new code.
+# A send that takes longer than this is dropped and the connection redone, so
+# a stalled worker never stalls training for longer.  A dropped metric is lost:
+# the worker never saw it, so neither metrics.jsonl nor a replay has it.
+_SEND_TIMEOUT = 60.0
 
 def _as_step(step: Any) -> int:
     """*step* as an int.  Accepts numpy/torch integers and whole floats (5.0)."""
@@ -142,11 +148,15 @@ class MLSweepLogger:
         if not self._sock_path:
             return None
         if self._sock is None:
+            s: socket.socket | None = None
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                s.settimeout(_SEND_TIMEOUT)
                 s.connect(self._sock_path)
                 self._sock = s
             except OSError:
+                if s is not None:
+                    s.close()
                 return None
         return self._sock
 
@@ -154,11 +164,14 @@ class MLSweepLogger:
         sock = self._get_sock()
         if sock is None:
             return
-        line = json.dumps(msg) + "\n"
+        try:
+            line = json.dumps(msg) + "\n"
+        except (TypeError, ValueError):
+            return
         with self._lock:
             try:
                 sock.sendall(line.encode())
-            except OSError:
+            except OSError:  # socket.timeout included: what was sent of the line is discarded by the worker
                 try:
                     sock.close()
                 except OSError:

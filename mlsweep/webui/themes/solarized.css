@@ -8,6 +8,8 @@
   --tok-com: color-mix(in srgb, var(--text) 64%, var(--surface));
   --ok: #5f7a00; --warn: #a66a00; --bad: #c4282a; --info: #1d7a75; --violet: #6c71c4;
   --tok-kw: #5f7a00; --tok-str: #1d7a75; --tok-num: #a66a00;
+  /* Solarized's whites are its light backgrounds, so light logs show them as its grays. */
+  --ansi-white: #657b83; --ansi-bright-white: #839496;
 }
 [data-theme=dark] {
   --bg: #002b36; --chrome: #073642; --surface: #002b36;
@@ -17,12 +19,13 @@
   --btn-bg: #073642;
   --log-bg: #00222b;
   --tok-kw: #859900; --tok-str: #2aa198; --tok-num: #d33682;
+  --ansi-white: #eee8d5; --ansi-bright-white: #fdf6e3;
 }
 :root {
   --series-1: #268bd2; --series-2: #dc322f; --series-3: #859900; --series-4: #b58900; --series-5: #6c71c4;
   --series-6: #2aa198; --series-7: #d33682; --series-8: #cb4b16; --series-9: #93a1a1; --series-10: #586e75;
   --ansi-black: #073642; --ansi-red: #dc322f; --ansi-green: #859900; --ansi-yellow: #b58900;
-  --ansi-blue: #268bd2; --ansi-magenta: #d33682; --ansi-cyan: #2aa198; --ansi-white: #eee8d5;
+  --ansi-blue: #268bd2; --ansi-magenta: #d33682; --ansi-cyan: #2aa198;
   --ansi-bright-black: #586e75; --ansi-bright-red: #cb4b16; --ansi-bright-green: #586e75; --ansi-bright-yellow: #657b83;
-  --ansi-bright-blue: #839496; --ansi-bright-magenta: #6c71c4; --ansi-bright-cyan: #93a1a1; --ansi-bright-white: #fdf6e3;
+  --ansi-bright-blue: #839496; --ansi-bright-magenta: #6c71c4; --ansi-bright-cyan: #93a1a1;
 }

@@ -16,10 +16,11 @@ values live in memory and are rebuilt from the stored metrics after a restart.
 
 from __future__ import annotations
 
+import asyncio
 import difflib
 import statistics
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from mlsweep._sweep import prune_rungs
 
@@ -47,6 +48,43 @@ class PruneTracker:
     buffered: list[tuple[str, int, int, float]] = field(default_factory=list)
     runs: dict[str, _Run] = field(default_factory=dict)
     values: dict[int, dict[str, float]] = field(default_factory=dict)  # rung step → run_id → value
+    # The stored metrics, ``{run_id: (attempt, rows)}``, once ``read_stored`` has
+    # read and parsed them.  Loading the tracker waits for this.
+    stored: dict[str, tuple[int, list[dict[str, Any]]]] | None = None
+    _reading: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        super().__setattr__(name, value)
+        if name == "loaded" and value:
+            super().__setattr__("stored", None)  # read into the rungs now; not kept
+
+    def read_stored(self, db: Any, experiment_id: str, on_done: Callable[[], None]) -> None:
+        """Read and parse the experiment's stored metrics into ``stored``, in the background.
+
+        This runs without the manager's lock.  After a restart the stored
+        metrics of every finished run are read and decompressed, which would
+        otherwise hold up every result, hello and request.  Metrics arriving
+        meanwhile go to ``buffered``, since the tracker is not loaded yet.
+        *on_done* (a scheduler pass) is called once ``stored`` is set.  A
+        failed read is retried by a later call.
+        """
+        if self.stored is not None or self._reading is not None:
+            return
+        from mlsweep._manager_db import latest_metric_rows, parse_metric_rows
+
+        async def read() -> None:
+            try:
+                rows = await latest_metric_rows(db, experiment_id)
+                self.stored = await asyncio.to_thread(
+                    lambda: {rid: (attempt, parse_metric_rows(r)) for rid, (attempt, r) in rows.items()})
+            except Exception as e:
+                print(f"  reading the stored metrics of {experiment_id} for PRUNE failed: {e!r}")
+                return
+            finally:
+                self._reading = None
+            on_done()
+
+        self._reading = asyncio.ensure_future(read())
 
     def _better(self, a: float, b: float) -> bool:
         return a < b if self.spec["goal"] == "minimize" else a > b
@@ -67,7 +105,9 @@ class PruneTracker:
         (used for finished runs read back after a restart).
         """
         run = self.runs.get(run_id)
-        if run is None or run.attempt != attempt:
+        # A finished run read back is observed as -attempt, and its values
+        # buffered while it still ran come as +attempt.  Both are one attempt.
+        if run is None or abs(run.attempt) != abs(attempt):
             run = self._start(run_id, attempt)
         if run.stopped:
             return None

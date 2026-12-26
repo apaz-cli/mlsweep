@@ -11,31 +11,42 @@ const MLStepTimer = (() => {
   const runs = new Map();
   const mounts = [];
 
+  // The step numbers come from the run's logger and end up in HTML, so
+  // anything that isn't a finite number reads as unknown.
+  const num = v => {
+    if (v == null || v === "" || typeof v === "boolean") return null;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : null;
+  };
+
   function seed(job) {
-    if (job.last_step == null) return;
+    const step = num(job.last_step);
+    if (step == null) return;
     const prev = runs.get(job.run_id);
-    if (prev && prev.step >= job.last_step) {   // the WebSocket is already ahead
-      if (prev.total == null) prev.total = job.total_steps ?? null;
+    if (prev && prev.step >= step) {   // the WebSocket is already ahead
+      if (prev.total == null) prev.total = num(job.total_steps);
       return;
     }
     runs.set(job.run_id, {
-      step: job.last_step,
-      secs: job.step_seconds ?? null,
-      at: Date.now() - (job.step_age_seconds || 0) * 1000,
-      total: job.total_steps ?? null,
-      eta: job.eta_seconds ?? null,
+      step,
+      secs: num(job.step_seconds),
+      at: Date.now() - (num(job.step_age_seconds) || 0) * 1000,
+      total: num(job.total_steps),
+      eta: num(job.eta_seconds),
       etaAt: Date.now(),
     });
   }
 
   function onMetric(evt) {
+    const step = num(evt.step);
     const prev = runs.get(evt.run_id);
-    const secs = evt.step_seconds ?? prev?.secs ?? null;
-    const r = !prev || evt.step > prev.step ? { step: evt.step, at: Date.now() } : prev;
+    if (step == null && !prev) return;
+    const secs = num(evt.step_seconds) ?? prev?.secs ?? null;
+    const r = !prev || (step != null && step > prev.step) ? { step, at: Date.now() } : prev;
     r.secs = secs;
-    r.total = evt.total_steps ?? prev?.total ?? null;
+    r.total = num(evt.total_steps) ?? prev?.total ?? null;
     // An older manager sends no estimate: keep counting down the last one.
-    if ("eta_seconds" in evt) { r.eta = evt.eta_seconds; r.etaAt = Date.now(); }
+    if ("eta_seconds" in evt) { r.eta = num(evt.eta_seconds); r.etaAt = Date.now(); }
     else if (r !== prev) { r.eta = prev?.eta ?? null; r.etaAt = prev?.etaAt ?? Date.now(); }
     runs.set(evt.run_id, r);
     tick(evt.run_id);

@@ -573,7 +573,7 @@ async function runLint() {
   if (linting) return;
   linting = true;
   $("lint-run").disabled = true; $("lint-run").textContent = "Running…";
-  $("lint-summary").textContent = "Checking links, experiment and run IDs, chart specs, evidence numbers, code links and merge leftovers…";
+  $("lint-summary").textContent = "Checking links, experiment and run IDs, chart specs, code links and merge leftovers, and evidence numbers the manager can look up…";
   try {
     S.lint = await api("/api/notes/lint");
     renderLint();

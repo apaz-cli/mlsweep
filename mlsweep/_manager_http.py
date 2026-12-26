@@ -25,6 +25,7 @@ import dataclasses
 import hashlib
 import hmac
 import importlib.metadata
+import io
 import ipaddress
 import itertools
 import json
@@ -141,6 +142,7 @@ DIR_KEY: web.AppKey[Path] = web.AppKey("mlsweep_dir", Path)
 SOCKETS_KEY: web.AppKey["weakref.WeakSet[Any]"] = web.AppKey("mlsweep_sockets")
 EXPORTS_KEY: web.AppKey[dict[str, WandbExport]] = web.AppKey("mlsweep_exports")
 EXPORT_TASKS_KEY: web.AppKey[set[asyncio.Task[Any]]] = web.AppKey("mlsweep_export_tasks")
+EXPORT_MAX_KEY: web.AppKey[int] = web.AppKey("mlsweep_export_max_bytes", int)
 THROTTLE_KEY: web.AppKey["_AuthThrottle"] = web.AppKey("mlsweep_auth_throttle", object)  # type: ignore[arg-type]
 
 _MAX_JSON_BODY_BYTES = 128 * 1024 * 1024
@@ -150,6 +152,8 @@ _MAX_CODE_META_BYTES = 4 * 1024 * 1024
 _MAX_WS_MESSAGE_BYTES = 1024 * 1024
 # Zip exports build a temp file first; more than this at once wait their turn.
 _ZIP_SLOTS = asyncio.Semaphore(4)
+# Largest zip export, in GB, unless MLSWEEP_EXPORT_MAX_GB says otherwise.
+_DEFAULT_EXPORT_MAX_GB = 20.0
 
 _audit = logging.getLogger("mlsweep.audit")
 
@@ -289,15 +293,92 @@ def _experiment_runs(state: ManagerState, experiment_id: str) -> list[Any]:
     return [r for r in state.runs.values() if r.experiment_id == experiment_id]
 
 
+class _ExportTooLarge(Exception):
+    """A zip export grew past the manager's export size cap."""
+
+
+class _CappedFile(io.FileIO):
+    """A file that refuses writes that would make it larger than *cap* bytes."""
+
+    def __init__(self, path: str, cap: int) -> None:
+        super().__init__(path, "w+b")
+        self._cap = cap
+        # Set once a write is refused.  zipfile can turn the exception into
+        # another one while it closes, so the caller checks this flag too.
+        self.over = False
+
+    def write(self, b: Any) -> int:
+        if self.over or self.tell() + len(memoryview(b)) > self._cap:
+            self.over = True
+            raise _ExportTooLarge
+        return super().write(b)
+
+
+def _export_tmp_dir(mlsweep_dir: Path) -> Path:
+    """``<mlsweep_dir>/tmp``, where zip exports are built (0700, created on demand)."""
+    d = mlsweep_dir / "tmp"
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return d
+
+
+def _sweep_export_tmp(mlsweep_dir: Path, *, min_age: float = 3600.0, now: float | None = None) -> int:
+    """Remove export zips left in ``<mlsweep_dir>/tmp`` by an earlier manager.
+
+    Only files older than *min_age* seconds go, so a download another manager
+    on the same directory is serving right now is left alone.
+    """
+    d = mlsweep_dir / "tmp"
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        entries = list(d.glob("export-*.zip"))
+    except OSError:
+        return 0
+    for p in entries:
+        try:
+            if now - p.lstat().st_mtime >= min_age:
+                p.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+def _export_max_bytes_default() -> int:
+    """The export size cap from ``MLSWEEP_EXPORT_MAX_GB``, 20 GB when unset or invalid."""
+    try:
+        gb = float(os.environ.get("MLSWEEP_EXPORT_MAX_GB", "") or _DEFAULT_EXPORT_MAX_GB)
+    except ValueError:
+        gb = _DEFAULT_EXPORT_MAX_GB
+    if not math.isfinite(gb) or gb <= 0:
+        gb = _DEFAULT_EXPORT_MAX_GB
+    return int(gb * 1e9)
+
+
 async def _serve_temp_zip(
-    fill: Callable[[str], Awaitable[Any]], dl_name: str,
-) -> web.FileResponse:
-    """Create a temp zip, let *fill* write it, then serve it as an attachment."""
-    fd, tmp_path = tempfile.mkstemp(suffix=".zip", prefix="mlsweep_")
+    request: web.Request, fill: Callable[[Any], Awaitable[Any]], dl_name: str,
+) -> web.StreamResponse:
+    """Build a zip in ``<mlsweep_dir>/tmp``, let *fill* write it, then serve it.
+
+    *fill* gets a writable file object to open with ``zipfile.ZipFile``.  A
+    zip that would grow past the export cap is dropped and answered with 413.
+    """
+    mlsweep_dir: Path = request.config_dict[DIR_KEY]
+    cap: int = request.config_dict[EXPORT_MAX_KEY]
+    fd, tmp_path = tempfile.mkstemp(suffix=".zip", prefix="export-", dir=_export_tmp_dir(mlsweep_dir))
     os.close(fd)
+    out: _CappedFile | None = None
     try:
         async with _ZIP_SLOTS:
-            await fill(tmp_path)
+            with _CappedFile(tmp_path, cap) as out:
+                await fill(out)
+    except Exception:
+        os.unlink(tmp_path)
+        if out is None or not out.over:
+            raise
+        return _error_response(
+            f"export is larger than the manager's {cap / 1e9:g} GB limit (MLSWEEP_EXPORT_MAX_GB); "
+            "export fewer runs, or raise the limit and restart the manager", status=413)
     except BaseException:
         os.unlink(tmp_path)
         raise
@@ -323,14 +404,14 @@ def _regular_files(root: Path) -> list[Path]:
     return found
 
 
-def _zip_directory(tmp_path: str, source_dir: Path) -> None:
+def _zip_directory(tmp_path: Any, source_dir: Path) -> None:
     """Write all files under *source_dir* into a new zip at *tmp_path* (sync, for executor)."""
     with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for p in _regular_files(source_dir):
             zf.write(p, p.relative_to(source_dir))
 
 
-def _zip_experiment_artifacts(tmp_path: str, exp_dir: Path, run_ids: Sequence[str]) -> None:
+def _zip_experiment_artifacts(tmp_path: Any, exp_dir: Path, run_ids: Sequence[str]) -> None:
     """Write the artifacts of every run in *run_ids* into a zip (sync, for executor).
 
     A run ID with a ``/`` lives in a nested directory, so runs are found by
@@ -459,7 +540,14 @@ def _job_insert_refused(exc: sqlite3.IntegrityError) -> web.Response:
 
 
 def _is_number(value: Any) -> TypeGuard[float]:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    """A finite JSON number.  json.loads accepts NaN and Infinity, which SQLite stores as NULL."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
+
+
+def _is_int(value: Any) -> TypeGuard[int]:
+    """An integer that is not a bool (``true`` is an ``int`` in Python)."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _limit_param(request: web.Request) -> int | None:
@@ -986,7 +1074,8 @@ async def handle_create_experiment(request: web.Request) -> web.Response:
         except Exception as exc:
             # Leave nothing behind, so the same ID can be submitted again.
             await state.db_writer.delete_experiment(experiment_id)
-            return _error_response(f"could not start the Bayesian sweep: {exc}", status=500)
+            logger.error("could not start Bayesian sweep %s", experiment_id, exc_info=exc)
+            return _error_response("could not start the Bayesian sweep; see the manager's log", status=500)
     state.request_schedule()
     return _json_response(exp, status=201)
 
@@ -1259,7 +1348,7 @@ async def handle_update_experiment_max_concurrent(request: web.Request) -> web.R
     experiment_id = request.match_info["experiment_id"]
     body = await _json_body(request)
     value = body.get("max_concurrent")
-    if value is None or not isinstance(value, int) or value < 0:
+    if not _is_int(value) or value < 0:
         return _error_response("'max_concurrent' (int >= 0) is required")
     exp = await state.db_writer.update_experiment_max_concurrent(experiment_id, value)
     if exp is None:
@@ -1695,7 +1784,7 @@ async def handle_update_job_status(request: web.Request) -> web.Response:
     # Only result columns may be set alongside the status.
     kwargs = {k: v for k, v in body.items() if k in ("exit_code", "elapsed")}
     if any(v is not None and not _is_number(v) for v in kwargs.values()):
-        return _error_response("'exit_code' and 'elapsed' must be numbers")
+        return _error_response("'exit_code' and 'elapsed' must be finite numbers")
 
     db: aiosqlite.Connection = request.config_dict[DB_KEY]
     async with state.lock:
@@ -1730,7 +1819,7 @@ async def handle_update_job_priority(request: web.Request) -> web.Response:
 
     priority = body.get("priority")
     if not _is_number(priority):
-        return _error_response("'priority' (a number) is required")
+        return _error_response("'priority' (a finite number) is required")
     experiment_id = body.get("experiment_id", "")
     if not experiment_id:
         return _error_response("'experiment_id' is required")
@@ -2242,7 +2331,7 @@ async def handle_patch_job(request: web.Request) -> web.Response:
 
     priority = body.get("priority")
     if not _is_number(priority):
-        return _error_response("'priority' (a number) is required")
+        return _error_response("'priority' (a finite number) is required")
 
     # Verify job exists and belongs to experiment
     job = await get_job(db, run_id, experiment_id)
@@ -2358,7 +2447,7 @@ async def handle_zip_job_artifacts(request: web.Request) -> web.StreamResponse:
         return _error_response("no artifacts", status=404)
     loop = asyncio.get_running_loop()
     return await _serve_temp_zip(
-        lambda tmp_path: loop.run_in_executor(None, _zip_directory, tmp_path, artifacts_dir),
+        request, lambda tmp_path: loop.run_in_executor(None, _zip_directory, tmp_path, artifacts_dir),
         f"{run_id[:12]}-artifacts.zip",
     )
 
@@ -2374,7 +2463,7 @@ async def handle_zip_experiment_artifacts(request: web.Request) -> web.StreamRes
     run_ids = [j.run_id for j in await list_jobs_by_experiment(request.config_dict[DB_KEY], experiment_id)]
     loop = asyncio.get_running_loop()
     return await _serve_temp_zip(
-        lambda tmp_path: loop.run_in_executor(None, _zip_experiment_artifacts, tmp_path, exp_dir, run_ids),
+        request, lambda tmp_path: loop.run_in_executor(None, _zip_experiment_artifacts, tmp_path, exp_dir, run_ids),
         f"{experiment_id[:16]}-artifacts.zip",
     )
 
@@ -2396,14 +2485,14 @@ async def _zip_per_run(
     if not jobs:
         return _error_response(f"no jobs in experiment {experiment_id!r}", status=404)
 
-    async def fill(tmp_path: str) -> None:
+    async def fill(tmp_path: Any) -> None:
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for job in jobs:
                 text = await fetch(db, job.run_id, experiment_id)
                 if text:
                     await asyncio.to_thread(zf.writestr, f"{job.run_id}.{ext}", text)
 
-    return await _serve_temp_zip(fill, f"{experiment_id[:16]}-{label}.zip")
+    return await _serve_temp_zip(request, fill, f"{experiment_id[:16]}-{label}.zip")
 
 
 async def _metrics_jsonl(db: Any, run_id: str, experiment_id: str) -> str | None:
@@ -2492,7 +2581,7 @@ async def inspect_file_response(file_path: Path, st: os.stat_result) -> web.Resp
         except InspectError as exc:
             return _error_response(str(exc), status=422)
         except OSError as exc:
-            return _error_response(f"could not read file: {exc.strerror or exc}", status=500)
+            return _internal_error(exc)
         _INSPECT_CACHE[key] = info
         while len(_INSPECT_CACHE) > _INSPECT_CACHE_SIZE:
             _INSPECT_CACHE.popitem(last=False)
@@ -2619,7 +2708,7 @@ async def handle_export_tensorboard(request: web.Request) -> web.StreamResponse:
             parts.insert(0, campaign_parts[scope.campaign_of[job.experiment_id]])
         return "/".join(parts)
 
-    async def fill(tmp_path: str) -> None:
+    async def fill(tmp_path: Any) -> None:
         wrote = False
         with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for job in jobs:
@@ -2640,7 +2729,7 @@ async def handle_export_tensorboard(request: web.Request) -> web.StreamResponse:
 
     name = {"experiment": (scope.experiment_id or "")[:16], "campaign": scope.campaign or ""}
     try:
-        return await _serve_temp_zip(fill, f"{name.get(scope.kind, 'mlsweep')}-tensorboard.zip")
+        return await _serve_temp_zip(request, fill, f"{name.get(scope.kind, 'mlsweep')}-tensorboard.zip")
     except _NoMetrics:
         return _error_response("no metrics", status=404)
 
@@ -3135,7 +3224,7 @@ async def handle_patch_worker_concurrency(request: web.Request) -> web.Response:
     body = await _json_body(request)
 
     value = body.get("max_jobs_per_gpu")
-    if value is None or not isinstance(value, int) or value < 0:
+    if not _is_int(value) or value < 0:
         return _error_response("'max_jobs_per_gpu' (int >= 0) is required")
 
     async with state.lock:
@@ -3564,8 +3653,10 @@ async def handle_ws_experiment(request: web.Request) -> web.StreamResponse:
         if since_str is not None:
             try:
                 since_epoch = float(since_str)
+                if not math.isfinite(since_epoch):
+                    raise ValueError(since_str)
             except (ValueError, TypeError):
-                await ws.send_json({"error": "invalid 'since' parameter — must be a Unix timestamp"})
+                await ws.send_json({"error": "invalid 'since' parameter. It must be a Unix timestamp."})
                 await ws.close()
                 return ws
 
@@ -3635,6 +3726,9 @@ async def handle_ws_experiment(request: web.Request) -> web.StreamResponse:
                     data = json.loads(msg.data)
                 except json.JSONDecodeError:
                     await ws.send_json({"error": "invalid JSON"})
+                    continue
+                if not isinstance(data, dict):
+                    await ws.send_json({"error": "a command must be a JSON object"})
                     continue
 
                 cmd = data.get("type", "")
@@ -3749,6 +3843,7 @@ def create_app(
     *,
     mlsweep_dir: str | Path = "~/.mlsweep",
     wandb: WandbSource | None = None,
+    export_max_bytes: int | None = None,
 ) -> web.Application:
     """Create and return an aiohttp ``Application``.
 
@@ -3766,6 +3861,8 @@ def create_app(
         ``<mlsweep_dir>/webui/`` if it exists.
     wandb:
         Where W&B exports get wandb; by default the installed package.
+    export_max_bytes:
+        Largest zip export.  By default ``MLSWEEP_EXPORT_MAX_GB`` (20 GB).
     """
     app = web.Application(
         middlewares=[audit_middleware, error_middleware, auth_middleware, id_middleware, campaign_middleware],
@@ -3777,6 +3874,8 @@ def create_app(
     app[STATE_KEY] = state
     app[TOKEN_KEY] = token
     app[DIR_KEY] = Path(mlsweep_dir).expanduser().resolve()
+    app[EXPORT_MAX_KEY] = export_max_bytes if export_max_bytes is not None else _export_max_bytes_default()
+    _sweep_export_tmp(app[DIR_KEY])
     app[EXPORTS_KEY] = {}
     app[EXPORT_TASKS_KEY] = set()
     app[WANDB_KEY] = wandb or WandbSource()

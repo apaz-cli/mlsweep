@@ -28,9 +28,11 @@ import aiosqlite
 
 from mlsweep._manager_db import (
     ExperimentRecord,
-    get_metrics_for_run,
+    latest_metric_rows,
     list_optimizer_experiments,
+    metric_rows_for_run,
     optimizer_job_rows,
+    parse_metric_rows,
 )
 from mlsweep._manager_state import ManagerState
 from mlsweep._shared import _RED, _RESET, _YELLOW
@@ -89,16 +91,37 @@ class Progress:
 _RUN_NUMBER = re.compile(r"_bayes_(\d+)$")
 
 
+def _cache_key(exp_id: str, spec: dict[str, Any], row: Any) -> tuple[str, int, int, str, str]:
+    # A run moved to another experiment keeps its job_key.  The experiment and
+    # the ranking spec are part of the key so moving cannot reuse the source
+    # experiment's cached value for a different metric or goal.
+    return (exp_id, row["job_key"], row["attempt"], spec["metric"], spec["goal"])
+
+
+def _point(metrics: list[dict[str, Any]], spec: dict[str, Any]) -> tuple[int, float | None]:
+    steps = [int(r["step"]) for r in metrics if spec["metric"] in r]
+    return (max(steps, default=0), best_metric(metrics, spec["metric"], spec["goal"]))
+
+
+def _uncached(state: ManagerState, exp_id: str, spec: dict[str, Any], rows: list[Any]) -> list[Any]:
+    """The finished rows whose metric value ``read_progress`` would have to read."""
+    return [r for r in rows
+            if (r["status"] == "done" and _cache_key(exp_id, spec, r) not in state.run_values)
+            or (r["status"] == "pruned" and _cache_key(exp_id, spec, r) not in state.pruned_points)]
+
+
+async def _parsed_metrics(db: aiosqlite.Connection, run_id: str, exp_id: str) -> list[dict[str, Any]]:
+    packed = await metric_rows_for_run(db, run_id, exp_id)
+    return await asyncio.to_thread(parse_metric_rows, packed)
+
+
 async def _run_value(
     db: aiosqlite.Connection, state: ManagerState, exp_id: str, spec: dict[str, Any], row: Any,
 ) -> float | None:
     """A finished run's metric value.  Cached, since it can't change until the next attempt."""
-    # A run moved to another experiment keeps its job_key.  The experiment and
-    # the ranking spec are part of the key so moving cannot reuse the source
-    # experiment's cached value for a different metric or goal.
-    key = (exp_id, row["job_key"], row["attempt"], spec["metric"], spec["goal"])
+    key = _cache_key(exp_id, spec, row)
     if key not in state.run_values:
-        metrics = await get_metrics_for_run(db, row["run_id"], exp_id)
+        metrics = await _parsed_metrics(db, row["run_id"], exp_id)
         state.run_values[key] = best_metric(metrics, spec["metric"], spec["goal"])
     return state.run_values[key]
 
@@ -107,22 +130,107 @@ async def _pruned_point(
     db: aiosqlite.Connection, state: ManagerState, exp_id: str, spec: dict[str, Any], row: Any,
 ) -> tuple[int, float | None]:
     """A pruned run's last metric step and best value up to it.  Cached like ``_run_value``."""
-    key = (exp_id, row["job_key"], row["attempt"], spec["metric"], spec["goal"])
+    key = _cache_key(exp_id, spec, row)
     if key not in state.pruned_points:
-        metrics = await get_metrics_for_run(db, row["run_id"], exp_id)
-        steps = [int(r["step"]) for r in metrics if spec["metric"] in r]
-        state.pruned_points[key] = (max(steps, default=0), best_metric(metrics, spec["metric"], spec["goal"]))
+        state.pruned_points[key] = _point(await _parsed_metrics(db, row["run_id"], exp_id), spec)
     return state.pruned_points[key]
+
+
+async def _read_values(
+    db: aiosqlite.Connection, state: ManagerState, exp_id: str, spec: dict[str, Any], rows: list[Any],
+    generation: int,
+) -> None:
+    """Fill the metric-value caches for *rows* without the manager's lock.
+
+    After a restart every finished run of a sweep is uncached, and reading and
+    decompressing all their metrics under the lock would hold up every result,
+    hello and request.  Values are stored only for the attempt the read saw,
+    and not at all if runs were deleted or moved meanwhile (see
+    ``ManagerState.forget_runs``) since *generation* was read.  The next pass
+    acts on them under the lock.
+    """
+    stored = await latest_metric_rows(db, exp_id)
+    wanted = {r["run_id"]: r for r in rows}
+
+    def compute() -> list[tuple[str, tuple[str, int, int, str, str], Any]]:
+        out: list[tuple[str, tuple[str, int, int, str, str], Any]] = []
+        for rid, row in wanted.items():
+            attempt, packed = stored.get(rid, (row["attempt"], []))
+            if attempt != row["attempt"]:
+                continue  # it ran again since; the pass reads it afresh
+            metrics = parse_metric_rows(packed)
+            if row["status"] == "done":
+                out.append(("value", _cache_key(exp_id, spec, row), best_metric(metrics, spec["metric"], spec["goal"])))
+            else:
+                out.append(("point", _cache_key(exp_id, spec, row), _point(metrics, spec)))
+        return out
+
+    computed = await asyncio.to_thread(compute)
+    if state.runs_generation != generation:
+        return
+    for kind, key, value in computed:
+        (state.run_values if kind == "value" else state.pruned_points)[key] = value
+
+
+def _start_reading_values(
+    db: aiosqlite.Connection, state: ManagerState, exp_id: str, spec: dict[str, Any], rows: list[Any],
+) -> None:
+    """Run ``_read_values`` in the background, once per experiment at a time.
+
+    A read that fails is kept in ``state.optimizer_read_errors`` for the next
+    pass to raise, so the sweep is paused as any optimizer error pauses it.
+    """
+    if exp_id in state.optimizer_reads:
+        return
+    generation = state.runs_generation
+
+    async def read() -> None:
+        try:
+            await _read_values(db, state, exp_id, spec, rows, generation)
+        except Exception as e:
+            state.optimizer_read_errors[exp_id] = e
+        finally:
+            state.optimizer_reads.pop(exp_id, None)
+            state.request_schedule()
+
+    state.optimizer_reads[exp_id] = asyncio.ensure_future(read())
+
+
+def _bayes_module(state: ManagerState) -> Any | None:
+    """``mlsweep._bayes``, or None while its first import runs in a thread.
+
+    Importing optuna takes a while, and nothing may wait on it under the lock.
+    The import asks for a scheduler pass when it ends.  If it failed, this
+    raises its error, once, and the next call tries again.
+    """
+    fut = state.bayes_import
+    if fut is None:
+        fut = state.bayes_import = asyncio.ensure_future(
+            asyncio.to_thread(importlib.import_module, "mlsweep._bayes"))
+        fut.add_done_callback(lambda _: state.request_schedule())
+    if not fut.done():
+        return None
+    exc = fut.exception()
+    if exc is not None:
+        state.bayes_import = None
+        raise exc
+    return fut.result()
 
 
 async def read_progress(
     db: aiosqlite.Connection, state: ManagerState, experiment_id: str, spec: dict[str, Any],
+    rows: list[Any] | None = None,
 ) -> Progress:
-    """Group an experiment's runs into trials, in the order the trials were made."""
+    """Group an experiment's runs into trials, in the order the trials were made.
+
+    *rows* are its ``optimizer_job_rows``, if the caller has them already.
+    """
     singular = spec_singular_dims(spec)
     trials: dict[Any, Trial] = {}
     progress = Progress()
-    for row in await optimizer_job_rows(db, experiment_id):
+    if rows is None:
+        rows = list(await optimizer_job_rows(db, experiment_id))
+    for row in rows:
         combo = json.loads(row["combo"])
         trial = trials.setdefault(lex_key(combo, singular), Trial(combo))
         progress.run_ids.append(row["run_id"])
@@ -189,15 +297,29 @@ async def _set_status_locked(
 
 
 async def advance_optimizer_locked(
-    db: aiosqlite.Connection, state: ManagerState, exp: ExperimentRecord,
+    db: aiosqlite.Connection, state: ManagerState, exp: ExperimentRecord, bayes: Any = None,
 ) -> None:
-    """Bring one running experiment up to date: add trials, pause it, or complete it."""
-    # In a thread: a first import of optuna takes a while, and the event loop has workers to serve.
-    bayes: Any = await asyncio.to_thread(importlib.import_module, "mlsweep._bayes")
+    """Bring one running experiment up to date: add trials, pause it, or complete it.
+
+    *bayes* is the imported ``mlsweep._bayes`` (imported here in a thread if
+    None).  If metric values of finished runs are not cached yet, they are
+    read in the background without the lock, and the pass that read asks for
+    advances the experiment.
+    """
+    if bayes is None:
+        bayes = await asyncio.to_thread(importlib.import_module, "mlsweep._bayes")
 
     assert exp.optimize is not None
     spec: dict[str, Any] = json.loads(exp.optimize)
-    progress = await read_progress(db, state, exp.experiment_id, spec)
+    error = state.optimizer_read_errors.pop(exp.experiment_id, None)
+    if error is not None:
+        raise error
+    rows = list(await optimizer_job_rows(db, exp.experiment_id))
+    uncached = _uncached(state, exp.experiment_id, spec, rows)
+    if uncached:
+        _start_reading_values(db, state, exp.experiment_id, spec, uncached)
+        return
+    progress = await read_progress(db, state, exp.experiment_id, spec, rows)
     # A pruned trial spent its share of the budget too.
     told = progress.count("complete") + progress.count("pruned")
     running = progress.count("running")
@@ -256,9 +378,22 @@ async def give_up_locked(
 
 async def advance_optimizers_locked(db: aiosqlite.Connection, state: ManagerState) -> None:
     """Advance every running Bayesian experiment.  One that errors is paused, not retried forever."""
-    for exp in await list_optimizer_experiments(db):
+    exps = await list_optimizer_experiments(db)
+    if not exps:
+        return
+    bayes: Any = None
+    import_error: Exception | None = None
+    try:
+        bayes = _bayes_module(state)
+    except Exception as e:
+        import_error = e
+    if bayes is None and import_error is None:
+        return  # still importing; the import asks for another pass
+    for exp in exps:
         try:
-            await advance_optimizer_locked(db, state, exp)
+            if import_error is not None:
+                raise import_error
+            await advance_optimizer_locked(db, state, exp, bayes)
         except Exception as e:
             print(f"  {_RED}ERROR{_RESET} optimizer of {exp.experiment_id} failed: {e!r}")
             traceback.print_exc()

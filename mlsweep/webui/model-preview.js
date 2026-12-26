@@ -15,6 +15,8 @@ const MLModelPreview = (() => {
 
   function fmtCount(n) {
     if (n == null) return "?";
+    n = Number(n);
+    if (!Number.isFinite(n)) return "?";
     const units = [[1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
     for (const [v, u] of units) if (n >= v) return (n / v).toFixed(n >= v * 100 ? 0 : 1).replace(/\.0$/, "") + u;
     return String(n);
@@ -33,14 +35,16 @@ const MLModelPreview = (() => {
 
   // ── Summary ────────────────────────────────────────────────────────────────
   function summaryChips(info) {
+    // The counts come from parsing a file a run wrote; only numbers go into the HTML.
+    const num = v => { const n = Number(v); return Number.isFinite(n) ? n : 0; };
     const chips = [`<span class="mp-chip mp-format">${escHtml(FORMAT_NAMES[info.format] || info.format)}</span>`];
-    chips.push(`<span class="mp-chip" title="${info.total_params.toLocaleString()} elements">${fmtCount(info.total_params)} elements</span>`);
-    chips.push(`<span class="mp-chip">${info.tensor_count.toLocaleString()} ${info.format === "npy" ? "array" : "tensors"}</span>`);
+    chips.push(`<span class="mp-chip" title="${num(info.total_params).toLocaleString()} elements">${fmtCount(num(info.total_params))} elements</span>`);
+    chips.push(`<span class="mp-chip">${num(info.tensor_count).toLocaleString()} ${info.format === "npy" ? "array" : "tensors"}</span>`);
     if (info.total_tensor_bytes) chips.push(`<span class="mp-chip">${fmtSize(info.total_tensor_bytes)} of data</span>`);
     const dtypes = Object.entries(info.dtypes || {}).sort((a, b) => b[1] - a[1]);
     for (const [d, n] of dtypes.slice(0, 6)) {
-      const pct = info.total_params ? Math.round(100 * n / info.total_params) : 0;
-      chips.push(`<span class="mp-chip mp-dtype" title="${n.toLocaleString()} elements">${escHtml(d)}${dtypes.length > 1 ? ` ${pct}%` : ""}</span>`);
+      const pct = num(info.total_params) ? Math.round(100 * num(n) / num(info.total_params)) : 0;
+      chips.push(`<span class="mp-chip mp-dtype" title="${num(n).toLocaleString()} elements">${escHtml(d)}${dtypes.length > 1 ? ` ${pct}%` : ""}</span>`);
     }
     return `<div class="mp-chips">${chips.join("")}</div>`;
   }
@@ -116,7 +120,7 @@ const MLModelPreview = (() => {
       `<span class="mp-tname" title="${escHtml(t.name)}">${escHtml(label)}</span>` +
       `<span class="mp-tdtype">${escHtml(t.dtype)}${t.kind && t.kind !== "tensor" ? ` <span class="mp-kind">${escHtml(t.kind)}</span>` : ""}</span>` +
       `<span class="mp-tshape">${escHtml(fmtShape(t.shape))}</span>` +
-      `<span class="mp-tnumel" title="${t.numel.toLocaleString()} elements${t.bytes != null ? ", " + fmtSize(t.bytes) : ""}">${fmtCount(t.numel)}</span>` + vals;
+      `<span class="mp-tnumel" title="${Number(t.numel).toLocaleString()} elements${t.bytes != null ? ", " + fmtSize(t.bytes) : ""}">${fmtCount(t.numel)}</span>` + vals;
     return row;
   }
 
@@ -124,7 +128,7 @@ const MLModelPreview = (() => {
     const d = el("details", "mp-group");
     const s = el("summary", null,
       `<span class="mp-gname">${escHtml(node.name)}</span>` +
-      `<span class="mp-gmeta">${node.count.toLocaleString()} · ${fmtCount(node.numel)}</span>`);
+      `<span class="mp-gmeta">${Number(node.count).toLocaleString()} · ${fmtCount(node.numel)}</span>`);
     d.appendChild(s);
     const body = el("div", "mp-gbody");
     d.appendChild(body);

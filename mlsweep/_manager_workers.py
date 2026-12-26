@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
@@ -53,7 +54,6 @@ from mlsweep._manager_db import (
     get_worker,
     idle_running_experiments,
     last_log_seq,
-    latest_metric_rows,
     list_active_jobs,
     list_controlled_experiments,
     list_job_nodes,
@@ -62,7 +62,6 @@ from mlsweep._manager_db import (
     list_workers,
     missing_metric_counts,
     multinode_progress,
-    parse_metric_rows,
     running_jobs_started_before,
 )
 from mlsweep._sweep import format_duration, metric_value, run_on_gpus
@@ -766,6 +765,11 @@ async def declare_worker_dead(
         wc = state.workers.get(worker_id)
         keys = {run.key for run in state.runs_on(worker_id)}
         keys |= {j.key for j in await list_active_jobs(db, worker_id)}
+        # A run whose result from this worker is being recorded (waiting for the
+        # end of its log, see _await_stream) has ended.  Requeuing it would spend
+        # a retry, or fail a run that succeeded.  The result is recorded with
+        # what arrived, once _await_stream sees the worker dead.
+        keys -= {run.key for run in state.runs_on(worker_id) if worker_id in run.results_pending}
         # Cancels go out before the worker is marked dead (dead workers get no messages).
         await requeue_runs_locked(db, state, sorted(keys), lost=not shutdown,
                                   why=f"worker {worker_id} {'was removed' if shutdown else 'died: ' + reason}")
@@ -841,6 +845,7 @@ async def _handle_worker_hello(
             shutdown=True,
         )
         return
+    _clean_hello(msg)
     results: list[MsgResult] = []
     async with state.lock:
         if wc.conn_gen != gen:
@@ -881,7 +886,7 @@ async def _handle_worker_hello(
         for r in msg.resuming:
             if not current(r):
                 _send(wc, MsgCancel(run_id=r["run_id"], experiment=r["experiment"],
-                                    attempt=r.get("attempt", 0)))
+                                    kill_after=STOP_GRACE_SECONDS, attempt=r.get("attempt", 0)))
         for r in msg.completed:
             if not current(r):
                 attempt = r.get("attempt", 0)
@@ -894,6 +899,11 @@ async def _handle_worker_hello(
             report = resuming.get(key) or completed.get(key)
             if report is None:
                 lost.append(job)
+                # The worker may still hold this attempt where its hello does not
+                # say (an older worker leaves out the attempts waiting for an
+                # earlier one to end).  It must not start once the job is requeued.
+                _send(wc, MsgCancel(run_id=job.run_id, experiment=job.experiment_id,
+                                    kill_after=STOP_GRACE_SECONDS, attempt=job.attempt))
                 continue
             await _adopt_run_locked(db, state, wc, job, report, running=key in resuming)
             if key in completed:
@@ -952,6 +962,91 @@ async def _handle_worker_hello(
     for result in results:
         await _handle_result_off_loop(db, state, wc, result)
     state.request_schedule()
+
+
+# ── Checking what a worker sends ───────────────────────────────────────────────
+#
+# Messages are decoded from JSON as sent, so any field can hold any JSON value.
+# What is kept and shown (GPU lists, stats, step counts) is checked here: a
+# number must be a finite int or float, and entries that are not are dropped.
+
+_MAX_GPU_INDEX = 4096
+_MAX_STAT_TEXT = 200
+
+
+def _gpu_list(value: Any) -> list[int]:
+    if not isinstance(value, list):
+        return []
+    return sorted({g for g in value if isinstance(g, int) and not isinstance(g, bool) and 0 <= g < _MAX_GPU_INDEX})
+
+
+def _finite(value: Any) -> int | float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value):
+        return value
+    return None
+
+
+def _clean_report(r: Any) -> dict[str, Any] | None:
+    """A ``resuming`` or ``completed`` entry of a hello, or None if it names no run."""
+    if not isinstance(r, dict) or not isinstance(r.get("run_id"), str) or not isinstance(r.get("experiment"), str):
+        return None
+    out = dict(r)
+    attempt = r.get("attempt", 0)
+    out["attempt"] = attempt if isinstance(attempt, int) and not isinstance(attempt, bool) and attempt >= 0 else 0
+    if "gpu_ids" in r:
+        out["gpu_ids"] = _gpu_list(r["gpu_ids"])
+    if "pid" in r:
+        pid = r["pid"]
+        out["pid"] = pid if isinstance(pid, int) and not isinstance(pid, bool) and pid >= 0 else 0
+    return out
+
+
+def _clean_hello(msg: MsgWorkerHello) -> None:
+    """Make *msg*'s fields the types the manager keeps, in place (see above)."""
+    msg.gpus = _gpu_list(msg.gpus)
+    msg.unhealthy_gpus = _gpu_list(msg.unhealthy_gpus)
+    msg.pending_gpus = _gpu_list(msg.pending_gpus)
+    msg.unhealthy_reasons = ({str(k): str(v)[:_MAX_STAT_TEXT] for k, v in msg.unhealthy_reasons.items()}
+                             if isinstance(msg.unhealthy_reasons, dict) else {})
+    msg.topo = ({k: v for k, v in msg.topo.items()
+                 if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)}
+                if isinstance(msg.topo, dict) else {})
+    msg.resuming = [c for r in (msg.resuming if isinstance(msg.resuming, list) else [])
+                    if (c := _clean_report(r)) is not None]
+    msg.completed = [c for r in (msg.completed if isinstance(msg.completed, list) else [])
+                     if (c := _clean_report(r)) is not None]
+    jobs = msg.max_jobs_per_gpu
+    msg.max_jobs_per_gpu = jobs if isinstance(jobs, int) and not isinstance(jobs, bool) and jobs >= 0 else 1
+    if not isinstance(msg.scratch_dir, str):
+        msg.scratch_dir = ""
+    for name in ("code", "bundle"):
+        if not isinstance(getattr(msg, name), str):
+            setattr(msg, name, "")
+    msg.can_switch = msg.can_switch is True
+
+
+def _clean_gpu_stat(entry: Any) -> dict[str, Any] | None:
+    """One GPU's stats from a MsgGpuStats: numbers finite, text short; None without a GPU index."""
+    if not isinstance(entry, dict):
+        return None
+    gpu = entry.get("gpu")
+    if not isinstance(gpu, int) or isinstance(gpu, bool) or not 0 <= gpu < _MAX_GPU_INDEX:
+        return None
+    out: dict[str, Any] = {}
+    for k, v in entry.items():
+        if not isinstance(k, str):
+            continue
+        if isinstance(v, bool):
+            out[k] = v
+        elif isinstance(v, str):
+            out[k] = v[:_MAX_STAT_TEXT]
+        elif (n := _finite(v)) is not None:
+            out[k] = n
+    return out
 
 
 def _set_health(wc: WorkerConn, msg: MsgWorkerHello | MsgGpuHealth) -> None:
@@ -1026,12 +1121,44 @@ async def _handle_started(
     # and only moves a job that is still dispatched.
     run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
     if run is None:
+        _cancel_untracked(wc, msg)
         return
     run.last_progress = time.time()
     state.db_writer.mark_job_running_later(run.run_id, run.experiment_id)
     state.broadcast(run.experiment_id, {
         "type": "job_started", "run_id": run.run_id, "worker_id": wc.worker_id, "pid": msg.pid,
     })
+
+
+# (worker, experiment, run, attempt) -> when an untracked start was last cancelled.
+_untracked_cancels: dict[tuple[str, str, str, int], float] = {}
+_UNTRACKED_CANCEL_EVERY = 30.0
+
+
+def _cancel_untracked(wc: WorkerConn, msg: MsgStarted, now: float | None = None) -> bool:
+    """Cancel a run *wc* started that the manager does not have in flight there.
+
+    That is a copy nothing tracks: a dispatch the worker read after the manager
+    had given the attempt up (it requeued the job after a reconnect, say).  Left
+    alone, it would hold GPUs the manager hands to other runs.  Sent at most
+    every ``_UNTRACKED_CANCEL_EVERY`` seconds per attempt.  Returns whether a
+    cancel went out.
+    """
+    now = time.monotonic() if now is None else now
+    key = (wc.worker_id, msg.experiment, msg.run_id, msg.attempt)
+    last = _untracked_cancels.get(key)
+    if last is not None and now - last < _UNTRACKED_CANCEL_EVERY:
+        return False
+    if len(_untracked_cancels) > 10000:
+        for k, t in list(_untracked_cancels.items()):
+            if now - t >= _UNTRACKED_CANCEL_EVERY:
+                del _untracked_cancels[k]
+    _untracked_cancels[key] = now
+    print(f"  {_YELLOW}WARN{_RESET}  {wc.host} started {msg.experiment}/{msg.run_id} (attempt {msg.attempt}), "
+          "which is not in flight there; cancelling it")
+    _send(wc, MsgCancel(run_id=msg.run_id, experiment=msg.experiment,
+                        kill_after=STOP_GRACE_SECONDS, attempt=msg.attempt))
+    return True
 
 
 async def _handle_log(
@@ -1058,6 +1185,24 @@ async def _handle_log(
     state.broadcast(run.experiment_id, {
         "type": "log", "run_id": run.run_id, "seq": msg.seq, "data": msg.data,
     })
+
+
+def _metric_int(value: Any) -> int | None:
+    """A step or sequence number as sent: an int, or a float with an integral value."""
+    n = _finite(value)
+    if n is None or n != int(n) or not -(1 << 62) < n < 1 << 62:
+        return None
+    return int(n)
+
+
+def _step_seconds(value: Any) -> float | None:
+    n = opt_float(_finite(value))
+    return n if n is not None and n >= 0 else None
+
+
+def _total_steps(value: Any) -> int | None:
+    n = opt_int(_finite(value))
+    return n if n is not None and 0 < n < 1 << 62 else None
 
 
 def _take_metric(
@@ -1104,8 +1249,11 @@ async def _handle_metric(
     run = _find_run(state, wc, msg.experiment, msg.run_id, msg.attempt)
     if run is None:
         return
-    await _prune_if(state, run, _take_metric(state, wc, run, msg.step, msg.data, msg.seq,
-                                             msg.step_seconds, msg.total_steps))
+    step, seq = _metric_int(msg.step), _metric_int(msg.seq)
+    if step is None or seq is None or not isinstance(msg.data, dict):
+        return
+    await _prune_if(state, run, _take_metric(state, wc, run, step, msg.data, seq,
+                                             _step_seconds(msg.step_seconds), _total_steps(msg.total_steps)))
 
 
 async def _handle_metrics(
@@ -1119,12 +1267,12 @@ async def _handle_metrics(
     for item in msg.items:
         try:
             step, data, seq, secs, total = item
-            step, seq = int(step), int(seq)
         except (TypeError, ValueError):
             continue
-        if not isinstance(data, dict):
+        step, seq = _metric_int(step), _metric_int(seq)
+        if step is None or seq is None or not isinstance(data, dict):
             continue
-        why = _take_metric(state, wc, run, step, data, seq, opt_float(secs), opt_int(total)) or why
+        why = _take_metric(state, wc, run, step, data, seq, _step_seconds(secs), _total_steps(total)) or why
     await _prune_if(state, run, why)
 
 
@@ -1171,7 +1319,8 @@ async def _handle_result(
             # The other nodes would wait on this one forever; stop them.
             for wid in run.nodes:
                 if wid != wc.worker_id and (peer := state.workers.get(wid)) is not None:
-                    _send(peer, MsgCancel(run_id=rid, experiment=eid, attempt=run.attempt))
+                    _send(peer, MsgCancel(run_id=rid, experiment=eid,
+                                          kill_after=STOP_GRACE_SECONDS, attempt=run.attempt))
         nodes = await list_job_nodes(db, rid, eid) if run.multinode else []
     state.request_schedule()
 
@@ -1337,6 +1486,10 @@ async def _handle_gpu_health(
     db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgGpuHealth,
 ) -> None:
     """A probe finished after the hello, or a failed GPU recovered."""
+    msg.unhealthy_gpus = _gpu_list(msg.unhealthy_gpus)
+    msg.pending_gpus = _gpu_list(msg.pending_gpus)
+    msg.unhealthy_reasons = ({str(k): str(v)[:_MAX_STAT_TEXT] for k, v in msg.unhealthy_reasons.items()}
+                             if isinstance(msg.unhealthy_reasons, dict) else {})
     async with state.lock:
         _set_health(wc, msg)
         await state.db_writer.update_worker_health(wc.worker_id, json.dumps(wc.unhealthy_gpus))
@@ -1348,9 +1501,11 @@ async def _handle_gpu_stats(
     db: aiosqlite.Connection, state: ManagerState, wc: WorkerConn, msg: MsgGpuStats,
 ) -> None:
     """Keep the latest GPU utilization and scratch disk space for the UI."""
-    if msg.stats:
-        wc.gpu_stats = {s["gpu"]: s for s in msg.stats if "gpu" in s}
-    wc.scratch_disk = msg.scratch_disk
+    if msg.stats and isinstance(msg.stats, list):
+        wc.gpu_stats = {c["gpu"]: c for s in msg.stats if (c := _clean_gpu_stat(s)) is not None}
+    disk = msg.scratch_disk if isinstance(msg.scratch_disk, dict) else {}
+    wc.scratch_disk = {k: int(v) for k in ("free", "total")
+                       if isinstance(v := disk.get(k), int) and not isinstance(v, bool) and v >= 0}
 
 
 async def _handle_heartbeat(
@@ -1434,6 +1589,9 @@ def _detach_locked(state: ManagerState, keys: Sequence[RunKey]) -> None:
 
     A worker that is reconnecting misses the cancel; its next hello reports the
     run, which the database no longer expects there, so it is cancelled then.
+    The worker sends SIGTERM, then SIGKILL after ``STOP_GRACE_SECONDS``: the
+    GPUs are booked for other runs at once, so a run that ignores SIGTERM must
+    not keep them.
     """
     for key in keys:
         run = state.runs.pop(key, None)
@@ -1442,7 +1600,8 @@ def _detach_locked(state: ManagerState, keys: Sequence[RunKey]) -> None:
         for wid in run.nodes:
             wc = state.workers.get(wid)
             if wc is not None and wc.status != "dead":
-                _send(wc, MsgCancel(run_id=run.run_id, experiment=run.experiment_id, attempt=run.attempt))
+                _send(wc, MsgCancel(run_id=run.run_id, experiment=run.experiment_id,
+                                    kill_after=STOP_GRACE_SECONDS, attempt=run.attempt))
 
 
 async def cancel_runs_locked(
@@ -1703,9 +1862,10 @@ async def _load_prune_tracker_locked(
     db: aiosqlite.Connection, state: ManagerState, experiment_id: str, tracker: PruneTracker,
 ) -> list[tuple[RunKey, str]]:
     """Fill *tracker* from the stored metrics.  Returns the in-flight runs to prune, with why."""
-    stored = await latest_metric_rows(db, experiment_id)
-    parsed = await asyncio.to_thread(
-        lambda: {rid: (attempt, parse_metric_rows(rows)) for rid, (attempt, rows) in stored.items()})
+    parsed = tracker.stored
+    if parsed is None:  # read without the lock; the pass it asks for loads the tracker
+        tracker.read_stored(db, experiment_id, state.request_schedule)
+        return []
     in_flight = {r.run_id: r for r in state.runs.values() if r.experiment_id == experiment_id}
     metric = tracker.spec["metric"]
     stop: dict[RunKey, str] = {}

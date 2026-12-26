@@ -466,6 +466,10 @@ with the `X-Mlsweep-Client` header (`cli` or `dashboard`).
 `gc` finds files of deleted experiments and runs, database rows of deleted runs, code
 snapshots no run uses, and stored files that no remaining snapshot lists. Anything used in
 the last hour is left alone, in case it's about to be used again.
+`--downloads` also looks in this machine's `~/.mlsweep/downloads`, where `mlsweep fetch`
+puts results. Each download there records which manager it came from, and only this
+manager's downloads of experiments it no longer has are collected. Downloads made by
+another manager, or before mlsweep recorded the source, are left alone.
 
 The Artifacts page summarizes model and array files (safetensors, PyTorch
 `.pt`/`.pth`/`.ckpt`/`.bin`, TorchScript, pickle, NumPy `.npy`/`.npz`, GGUF and ONNX):
@@ -515,7 +519,8 @@ tries at once.
 `workers rm` disconnects a worker and takes it out of the pool, in any state, including one
 that never started. Its runs are requeued without spending a retry. The worker stops its own
 copies of them (SIGTERM, then SIGKILL after two minutes, or `MLSWEEP_WORKER_SHUTDOWN_GRACE`
-seconds) and exits. A manager restart does not relaunch it. It stays in the list of known workers, so `workers add` can bring it back. `workers forget` also drops it from that list.
+seconds) and exits. Sending the worker process SIGTERM, as `kill` or a service
+manager does, stops its runs the same way. A manager restart does not relaunch it. It stays in the list of known workers, so `workers add` can bring it back. `workers forget` also drops it from that list.
 
 `mlsweep scheduler --pause` stops the scheduler from starting new jobs anywhere, and
 `--pause WORKER` stops it on one worker. Use it to place runs by hand without the scheduler
@@ -638,7 +643,9 @@ mlsweep code checkout EXP DIR           # write EXP's code out to DIR
 
 With `--lines` or `-n`, a file prints with line numbers and stops at about 2000 tokens
 (`--budget`). The last lines give the note reference for what was shown and the command for
-the next page. Without either, the file prints raw, so `> FILE` saves it as it was. `search`
+the next page. Without either, the file prints raw, so `> FILE` saves it as it was. A raw file, `diff` and
+`--uncommitted` have no JSON form, so they refuse `--json`. `--files` and `checkout` give
+JSON with it. `search`
 matches text, or a regular expression with `-E` (given 20 seconds, after which it stops and
 keeps what it found), and gives each line with its
 `mlsweep:code/EXP/path#L12` reference. With no experiment named it searches the campaign's

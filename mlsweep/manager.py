@@ -287,6 +287,7 @@ async def _async_main(args: argparse.Namespace) -> None:
 
     state = ManagerState()
     state.db_writer = writer
+    writer.on_runs_removed = state.forget_runs
     placement = await get_setting(read_db, "placement")
     for p in PLACEMENTS:
         if p == placement:

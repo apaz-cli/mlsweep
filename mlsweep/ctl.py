@@ -700,16 +700,34 @@ def logs_cmd(argv: list[str]) -> None:
     print("\n".join(lines))
 
     if args.follow:
-        seen = len(text)
+        seen = text
         try:
             while True:
                 time.sleep(2)
                 newer = manager_get_job_logs(manager, token, args.experiment, args.run, campaign=campaign)
-                if newer and len(newer) > seen:
-                    print(newer[seen:], end="")
-                    seen = len(newer)
+                if newer is None:
+                    continue
+                out = follow_log(seen, newer)
+                if out:
+                    print(out, end="")
+                seen = newer
         except KeyboardInterrupt:
             sweep_print("\n  interrupted.")
+
+
+_LOG_RESTART_MARK = "──── the log started over (the run restarted) ────"
+
+
+def follow_log(seen: str, newer: str) -> str:
+    """What ``logs --follow`` prints when the log was *seen* and now reads *newer*.
+
+    A log that grew prints what it added.  One that shrank or no longer starts
+    with what was shown was started over (a retry), so all of it is printed,
+    after a marker line.
+    """
+    if newer.startswith(seen):
+        return newer[len(seen):]
+    return ("" if seen.endswith("\n") or not seen else "\n") + _LOG_RESTART_MARK + "\n" + newer
 
 
 # ── metrics ────────────────────────────────────────────────────────────────────
@@ -1225,6 +1243,11 @@ def _cancel_retry(argv: list[str], *, retry: bool) -> None:
         choices = ", ".join(f"--{sel} ({counts[sel]})" for sel in offered)
         sweep_print(f"Error: say which runs to {verb}: run IDs, or {choices}, or --all.")
         sys.exit(2)
+    known = {j.get("run_id") for j in jobs}
+    missing = [r for r in args.runs if r not in known]
+    if missing:  # before acting on the rest, as move and purge do
+        sweep_print(f"{_RED}Error: no such run(s) in {args.experiment}: {', '.join(missing)}{_RESET}")
+        sys.exit(1)
     targets = jobs if args.all else _select_jobs(jobs, args.runs, statuses)
 
     if not targets:
@@ -2292,10 +2315,10 @@ def _post_runs(
         _manager_url(manager, _with_campaign(f"/api/experiments/{args.experiment}/jobs/{verb}", campaign)),
         token, json_data=body,
     )
+    if status != 200 or not isinstance(resp, dict):
+        _fail(verb, status, resp)
     if args.json:
         emit(resp)
-    if status != 200:
-        _fail(verb, status, resp)
     return resp
 
 
@@ -2373,7 +2396,8 @@ def gc_cmd(argv: list[str]) -> None:
     _add_manager_args(parser)
     parser.add_argument("--yes", action="store_true", help="Delete what is listed")
     parser.add_argument("--downloads", action="store_true",
-                        help="Also check this machine's ~/.mlsweep/downloads (from `mlsweep fetch`)")
+                        help="Also check this machine's ~/.mlsweep/downloads (from `mlsweep fetch`), "
+                             "for this manager's downloads of experiments it no longer has")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
     manager, token = _manager_token(args)
@@ -2386,14 +2410,19 @@ def gc_cmd(argv: list[str]) -> None:
     local: list[tuple[str, int]] = []
     if args.downloads:
         from mlsweep._shared import _dir_size, _mlsweep_dir
+        from mlsweep.run_sweep import download_source, manager_identity
         exps = manager_list_experiments(manager, token)
         if exps is None:
             sys.exit(1)
         known = {e["experiment_id"] for e in exps}
+        # Other managers' downloads share the folder, so only this one's are
+        # collected. A download made before downloads were marked is left alone.
+        ident = manager_identity(manager, token)
         root = _mlsweep_dir() / "downloads"
-        if root.is_dir():
+        if ident and root.is_dir():
             for child in sorted(root.iterdir()):
-                if child.is_dir() and not child.is_symlink() and child.name not in known:
+                if child.is_dir() and not child.is_symlink() and child.name not in known \
+                        and download_source(child) == ident:
                     local.append((str(child), _dir_size(child)))
         if args.yes:
             import shutil
@@ -2598,7 +2627,7 @@ def _code_diff(manager: str, token: str, a: str, b: str, prefix: str | None, sta
             sys.stdout.write(line if line.endswith("\n") else line + "\n\\ No newline at end of file\n")
 
 
-def _code_checkout(manager: str, token: str, sid: str, dest_dir: str) -> None:
+def _code_checkout(manager: str, token: str, sid: str, dest_dir: str) -> dict[str, Any]:
     import tempfile
     from pathlib import Path
 
@@ -2616,6 +2645,8 @@ def _code_checkout(manager: str, token: str, sid: str, dest_dir: str) -> None:
 
         materialize(manifest, dest, store, fetch=fetch)
     sweep_print(f"Wrote {len(manifest.files)} files ({_fmt_bytes(manifest.total_bytes)}) of {sid} to {dest}")
+    return {"snapshot": sid, "dest": str(dest.resolve()), "files": len(manifest.files),
+            "size_bytes": manifest.total_bytes}
 
 
 def _print_uncommitted(manager: str, token: str, exp: str, campaign: str | None, snapshot: str | None) -> None:
@@ -2676,6 +2707,14 @@ def code_cmd(argv: list[str]) -> None:
         parser.add_argument("dest", metavar="DIR")
         parser.add_argument("--snapshot", help="Which of the experiment's code versions (ID or prefix)")
     args = parser.parse_args(argv[1:] if verb != "show" else argv)
+    if args.json:
+        if verb == "diff":
+            parser.error("--json: `code diff` prints a diff, which has no JSON form")
+        if verb == "show" and args.uncommitted:
+            parser.error("--json: --uncommitted prints a diff, which has no JSON form")
+        if verb == "show" and args.path is not None and not (args.lines or args.numbered):
+            parser.error("--json: printing a whole file has no JSON form. Add --lines A-B or -n for "
+                         "numbered lines as JSON")
     manager, token = _manager_token(args)
     campaign = _resolve_campaign(args)
     if verb == "show":
@@ -2701,8 +2740,10 @@ def code_cmd(argv: list[str]) -> None:
         b = _resolve_code_ref(manager, token, args.b, campaign, None)
         _code_diff(manager, token, a, b, args.path, args.stat)
     elif verb == "checkout":
-        _code_checkout(manager, token, _resolve_code_ref(manager, token, args.ref, campaign, args.snapshot),
-                       args.dest)
+        written = _code_checkout(manager, token, _resolve_code_ref(manager, token, args.ref, campaign, args.snapshot),
+                                 args.dest)
+        if args.json:
+            emit(written)
     elif args.uncommitted:
         _print_uncommitted(manager, token, args.ref, campaign, args.snapshot)
     elif args.path is not None or args.files is not None:
@@ -2728,9 +2769,13 @@ def code_cmd(argv: list[str]) -> None:
             return
         from mlsweep._snapshot import under_prefix
         sid, manifest = _snapshot_manifest(manager, token, sid)
-        for f in manifest.files:
-            if under_prefix(f.path, args.files):
-                print(f"{f.size:>12}  {oct(f.mode)[2:]}  {f.hash[:12]}  {f.path}")
+        listed = [f for f in manifest.files if under_prefix(f.path, args.files)]
+        if args.json:
+            emit({"snapshot": sid, "files": [{"path": f.path, "size": f.size, "mode": oct(f.mode)[2:],
+                                              "hash": f.hash} for f in listed]})
+            return
+        for f in listed:
+            print(f"{f.size:>12}  {oct(f.mode)[2:]}  {f.hash[:12]}  {f.path}")
     elif args.ref.startswith("snap:"):
         resp = _code_get(manager, token, f"/api/snapshots/{args.ref}")
         info = {k: resp[k] for k in ("artifact_id", "files", "size_bytes")}
@@ -2862,11 +2907,25 @@ def export_cmd(argv: list[str]) -> None:
             emit(resp)
         return
     last = -1
+    misses = 0
     while True:
-        time.sleep(2)
+        time.sleep(_EXPORT_POLL_SECONDS)
         status, st = _http_request("GET", _manager_url(manager, f"/api/exports/{eid}"), token, quiet=True)
+        if status == 404:
+            # The manager restarted, or forgot the export: there is nothing left to watch.
+            sweep_print(f"  {_RED}FAIL{_RESET}  The manager no longer knows W&B export {eid}. "
+                        f"Check W&B for the runs it uploaded, and start it again if needed.")
+            sys.exit(1)
         if status != 200 or not isinstance(st, dict):
+            misses += 1
+            if misses >= _EXPORT_MAX_MISSES:
+                why = "is unreachable" if status == 0 else f"answered HTTP {status}"
+                sweep_print(f"  {_RED}FAIL{_RESET}  Stopped watching W&B export {eid}: the manager {why} "
+                            f"{misses} times in a row. The export may still be running there. "
+                            f"`mlsweep export cancel {eid}` stops it.")
+                sys.exit(1)
             continue
+        misses = 0
         if st["done"] != last:
             last = st["done"]
             sweep_print(f"  {st['done']}/{st['total']} uploaded")
@@ -2878,6 +2937,10 @@ def export_cmd(argv: list[str]) -> None:
             if not ok:
                 sys.exit(1)
             return
+
+
+_EXPORT_POLL_SECONDS = 2.0
+_EXPORT_MAX_MISSES = 15  # about 30 s without an answer
 
 
 def _parse_ints(s: str | None) -> list[int] | None:

@@ -25,7 +25,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 from mlsweep._file_kinds import MD_EXT, kind_of
 from mlsweep._file_kinds import sniff_kind as sniff_kind  # re-exported for _notes_http
@@ -536,7 +536,10 @@ def search(root: Path, files: list[Entry], query: str, *, limit: int = 100,
 def relative_href(src: str, target: str) -> str:
     """A markdown link from the file *src* to the file *target*."""
     rel = os.path.relpath(target, str(PurePosixPath(src).parent) or ".").replace(os.sep, "/")
-    return rel.replace(" ", "%20")
+    # Percent-encoded, so #, ? and % in a name stay part of the path (parse_href decodes
+    # it).  Letters outside ASCII stay readable; spaces and controls of any script do not.
+    return "".join(c if ord(c) > 127 and unicodedata.category(c)[0] not in "ZC"
+                   else quote(c, safe="/", errors="surrogateescape") for c in rel)
 
 
 def rewrite_links(

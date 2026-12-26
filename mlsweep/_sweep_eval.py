@@ -123,7 +123,14 @@ def load_sweeps(
 
 def _load_here(paths: Sequence[str], check_description: bool) -> list[Loaded]:
     out = []
+    before = set(sys.modules)
+    path_before = set(sys.path)
+    prev: Path | None = None
     for path in paths:
+        folder = Path(path).resolve().parent
+        if prev is not None and folder != prev:
+            _forget_folder(prev, before, path_before)
+        prev = folder
         try:
             mod = _load_module(path)
         except (Exception, SystemExit) as exc:  # a sys.exit() at import fails that file only
@@ -131,6 +138,29 @@ def _load_here(paths: Sequence[str], check_description: bool) -> list[Loaded]:
             continue
         out.append(Loaded(path, mod, None, lint_module(mod, path, check_description=check_description)))
     return out
+
+
+def _forget_folder(folder: Path, keep: set[str], keep_path: set[str]) -> None:
+    """Drop the modules that sweeps in *folder* imported from it, and the folder from sys.path.
+
+    Sweeps in another folder may have a helper of the same name (``_common.py``),
+    which would otherwise come from the cache.  Modules loaded before linting
+    began (*keep*), and mlsweep's own, stay, as do sys.path entries that were
+    there already (*keep_path*).
+    """
+    for name, mod in list(sys.modules.items()):
+        if name in keep or name == "mlsweep" or name.startswith("mlsweep."):
+            continue
+        file = getattr(mod, "__file__", None)
+        if not file:
+            continue
+        try:
+            inside = Path(file).resolve().is_relative_to(folder)
+        except (OSError, ValueError):
+            continue
+        if inside:
+            del sys.modules[name]
+    sys.path[:] = [p for p in sys.path if p in keep_path or Path(p or ".").resolve() != folder]
 
 
 # ── Parent side ────────────────────────────────────────────────────────────────

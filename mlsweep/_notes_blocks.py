@@ -63,7 +63,7 @@ TABLE_KEYS = {
 _NUM_RE = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$")
 _EVIDENCE_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,127}$")
 _EVIDENCE_AT_RE = re.compile(r"^[A-Za-z0-9_.+%\-]{1,32}$")
-_EVIDENCE_METRIC_RE = re.compile(r"^[^\s@#|\[\]()]{1,256}$")
+_EVIDENCE_METRIC_RE = re.compile(r"^[^\s#|\[\]()]{1,256}$")
 _FIG_ID_RE = re.compile(r"\s*\{#([A-Za-z][\w:.\-]*)\}\s*$")
 
 
@@ -482,9 +482,7 @@ def _extract(
             continue
         x = _number(row.get(x_key))
         if x is None:
-            x = _number(row.get("step"))
-        if x is None:
-            continue
+            continue   # not at its step: that would put two scales on one axis
         if x_min is not None and x < x_min:
             continue
         if x_max is not None and x > x_max:
@@ -696,10 +694,11 @@ def assemble_chart(
         xs = [p[0] for p in pts]
         ys = _ema([p[1] for p in pts], smooth)
         prepared.append((ref, xs, ys))
+    what = f"`{metric}`" if x_key == "step" else f"`{metric}` with a numeric `{x_key}`"
     if missing:
-        warnings.append(f"{missing} run(s) logged no numeric `{metric}`")
+        warnings.append(f"{missing} run(s) logged no numeric {what}")
     if not prepared:
-        warnings.append(f"no numeric `{metric}` logged for the selected runs")
+        warnings.append(f"no numeric {what} logged for the selected runs")
         return {"kind": "chart", "spec": spec, "metric": metric, "x": x_key,
                 "title": _block_title(spec, runs, [metric], "chart", experiment_names),
                 "series": [], "warnings": warnings}
@@ -926,6 +925,19 @@ async def build_table(db: Connection, raw: str | dict[str, Any]) -> dict[str, An
 # ── evidence links ───────────────────────────────────────────────────────────
 
 
+def _evidence_at_ok(at: str) -> bool:
+    """True if *at* is a step selector ``pick_evidence`` understands."""
+    if not _EVIDENCE_AT_RE.match(at):
+        return False
+    if at in ("final", "last", "latest", "min", "max", "mean"):
+        return True
+    try:
+        n = float(at.removesuffix("%"))
+    except ValueError:
+        return False
+    return math.isfinite(n)
+
+
 def parse_evidence_ref(ref: str) -> tuple[str, str, str, str]:
     """``EXP/RUN/METRIC[@STEP]`` (an optional ``mlsweep:`` prefix) as its parts.
 
@@ -937,10 +949,14 @@ def parse_evidence_ref(ref: str) -> tuple[str, str, str, str]:
         text = text[len("mlsweep:"):]
     at = "final"
     if "@" in text:
-        text, at = text.rsplit("@", 1)
-        at = at.strip().lower()
-        if not _EVIDENCE_AT_RE.match(at):
-            raise SpecError(f"bad reference `@{at}`")
+        # Only a final @ part that reads as a step selector is one, so a metric
+        # named like ``val/nll@r5`` can be cited (as is, or with ``@STEP`` after it).
+        head, tail = text.rsplit("@", 1)
+        tail = tail.strip().lower()
+        if not tail:
+            raise SpecError("nothing after `@`")
+        if _evidence_at_ok(tail):
+            text, at = head, tail
     parts = text.split("/")
     if len(parts) < 3:
         raise SpecError("expected experiment/run/metric@step")

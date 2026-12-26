@@ -41,6 +41,11 @@ MLChrome.sidebar(document.getElementById("sidebar"));
 
 // ── the URL ──────────────────────────────────────────────────────────────────
 
+// A note's link can carry a stray "%"; then the path is taken as written.
+function decodePath(s) {
+  try { return decodeURIComponent(s); } catch { return s; }
+}
+
 function parseRef(raw) {
   let text = String(raw || "").trim().replace(/^mlsweep:/i, "").replace(/^code\//, "");
   if (!text) return null;
@@ -50,7 +55,7 @@ function parseRef(raw) {
   const slash = text.indexOf("/");
   return {
     target: slash < 0 ? text : text.slice(0, slash),
-    path: slash < 0 ? "" : decodeURIComponent(text.slice(slash + 1)).replace(/^\/+|\/+$/g, ""),
+    path: slash < 0 ? "" : decodePath(text.slice(slash + 1)).replace(/^\/+|\/+$/g, ""),
     lines: frag.replace(/L/gi, ""),
   };
 }

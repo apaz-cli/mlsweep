@@ -48,6 +48,7 @@ from mlsweep._manager_http import (
     STATE_KEY,
     _bad_request,
     _error_response,
+    _internal_error,
     _json_body,
     _json_dumps,
     _json_response,
@@ -336,7 +337,7 @@ async def handle_snapshot_usage(request: web.Request) -> web.Response:
     return _json_response(usage)
 
 
-def _zip_snapshot(tmp_path: str, manifest: Manifest, store: ObjectStore) -> None:
+def _zip_snapshot(tmp_path: Any, manifest: Manifest, store: ObjectStore) -> None:
     with zipfile.ZipFile(tmp_path, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
         for d in manifest.dirs:
             zf.writestr(zipfile.ZipInfo(d.rstrip("/") + "/"), b"")
@@ -359,7 +360,7 @@ async def handle_snapshot_zip(request: web.Request) -> web.StreamResponse:
     name = request.query.get("name") or artifact_id.replace(":", "-")[:17]
     safe = "".join(c if c.isalnum() or c in "._-" else "_" for c in name)[:100] or "code"
     return await _serve_temp_zip(
-        lambda tmp: asyncio.to_thread(_zip_snapshot, tmp, manifest, store), f"{safe}.zip")
+        request, lambda tmp: asyncio.to_thread(_zip_snapshot, tmp, manifest, store), f"{safe}.zip")
 
 
 @code_routes.get("/api/snapshots/{artifact_id}/files/{path:.+}")
@@ -413,7 +414,7 @@ async def handle_inspect_snapshot_file(request: web.Request) -> web.Response:
         except FileNotFoundError:
             return _not_found("object")
         except OSError as exc:
-            return _error_response(f"could not read file: {exc.strerror or exc}", status=500)
+            return _internal_error(exc)
         _INSPECT_CACHE[entry.hash] = info
         while len(_INSPECT_CACHE) > _INSPECT_CACHE_SIZE:
             _INSPECT_CACHE.popitem(last=False)

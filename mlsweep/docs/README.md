@@ -73,7 +73,7 @@ OPTIONS = {
 }
 ```
 
-Running this produces 9 runs named `my_sweep_lr1e-4_bs32`, `my_sweep_lr1e-4_bs64`, etc.
+Running this produces 9 runs named `my_sweep_lr0.0001_bs32`, `my_sweep_lr0.0001_bs64`, etc.
 
 Each run receives its flags appended to `COMMAND`: `python train.py --optimizer.lr 0.0001 --training.batch_size 32`.
 
@@ -150,7 +150,7 @@ The token is also saved to `~/.mlsweep/manager.token` so local workers find it a
 ### 2. Submit a sweep
 
 ```sh
-mlsweep run sweeps/my_sweep.py --manager http://localhost:7891 --stream   # submit + live status
+mlsweep run sweeps/my_sweep.py --stream   # submit + live status
 mlsweep run sweeps/my_sweep.py --validate                                # print all combos, no submission
 mlsweep lint sweeps/my_sweep.py                                          # check for misspelled settings and flag clashes
 mlsweep lint                                                             # every sweep file here and every experiment
@@ -262,8 +262,8 @@ All flags below assume `--manager http://localhost:7891`:
 | `--experiment NAME` | Custom experiment name |
 | `--campaign NAME` | Campaign to submit under (else the context's, else `$MLSWEEP_CAMPAIGN`; required) |
 | `--priority N` | Higher values run sooner (default: 0) |
-| `--wandb-project P` | Stream metrics to W&B |
-| `--tensorboard-dir D` | Write TensorBoard logs |
+| `--wandb-project P` | Stream metrics to W&B (with `--stream`) |
+| `--tensorboard-dir D` | Write TensorBoard logs (with `--stream`) |
 | `--color` | Enable ANSI color in human-readable output (default: off) |
 
 Colored output is off by default so piping and logging stay clean. Pass
@@ -335,20 +335,20 @@ that is down only means no IDs are offered.
 
 ### Using with W&B
 
-mlsweep can log all runs to Weights & Biases with no changes to your training script.
+mlsweep can log all runs to Weights & Biases with no changes to your training script. These flags log only while `--stream` keeps `mlsweep run` attached, so they need `--stream`.
 
 ```sh
 pip install 'mlsweep[wandb]'
 export WANDB_API_KEY=your_key_here
-mlsweep run sweeps/my_sweep.py --manager http://localhost:7891 --wandb-project my-project
-mlsweep run sweeps/my_sweep.py --manager http://localhost:7891 --wandb-project my-project --wandb-entity my-team
+mlsweep run sweeps/my_sweep.py --stream --wandb-project my-project
+mlsweep run sweeps/my_sweep.py --stream --wandb-project my-project --wandb-entity my-team
 ```
 
 ### Using with TensorBoard
 
 ```sh
 pip install 'mlsweep[tensorboard]'
-mlsweep run sweeps/my_sweep.py --manager http://localhost:7891 --tensorboard-dir ./tb_logs
+mlsweep run sweeps/my_sweep.py --stream --tensorboard-dir ./tb_logs
 tensorboard --logdir ./tb_logs
 ```
 

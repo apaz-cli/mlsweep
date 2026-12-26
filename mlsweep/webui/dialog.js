@@ -64,7 +64,7 @@
 /* mlContextMenu: what a right-click offers */
 .ml-ctx { position: fixed; z-index: 1100; min-width: 210px; max-width: 340px; background: var(--surface); border: 1px solid var(--border-input); border-radius: var(--radius-lg); box-shadow: var(--shadow-md); padding: 4px; font-family: var(--font-sans); animation: ml-fade-in 0.08s ease; }
 .ml-ctx-item { display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; background: none; border: 0; border-radius: var(--radius-md); padding: 6px 10px; font-size: 12.5px; color: var(--text); cursor: pointer; }
-.ml-ctx-item:hover, .ml-ctx-item.on { background: var(--btn-hover); }
+.ml-ctx-item:hover, .ml-ctx-item.on, .ml-ctx-item:focus { background: var(--btn-hover); outline: none; }
 .ml-ctx-item .l { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ml-ctx-item .h { font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
 .ml-ctx-item.danger { color: var(--bad); }
@@ -395,9 +395,15 @@ a.ml-ctx-item { text-decoration: none; box-sizing: border-box; }
   // mlContextMenu(event, items) shows a right-click menu at the pointer;
   // mlMenuAt(x, y, items) shows the same menu at a point (a button's corner).
   // items: [{ label, hint?, run | href, icon?, count?, title?, danger?, disabled? } | "-" | { title } | null].
-  let ctx = null;
-  function closeCtx() { if (ctx) { ctx.remove(); ctx = null; } }
-  window.mlCloseContextMenu = closeCtx;
+  // The menu takes focus while open; Escape or choosing an item hands it back.
+  let ctx = null, ctxReturn = null;
+  function closeCtx(restore = false) {
+    if (!ctx) return;
+    const back = ctxReturn;
+    ctx.remove(); ctx = null; ctxReturn = null;
+    if (restore === true && back && back.isConnected && typeof back.focus === "function") back.focus({ preventScroll: true });
+  }
+  window.mlCloseContextMenu = () => closeCtx();
   window.mlContextMenu = function (event, items) {
     event.preventDefault();
     event.stopPropagation();
@@ -435,7 +441,9 @@ a.ml-ctx-item { text-decoration: none; box-sizing: border-box; }
       b.append(l);
       if (it.hint) { const h = document.createElement("span"); h.className = "h"; h.textContent = it.hint; b.append(h); }
       if (it.count != null) { const c = document.createElement("span"); c.className = "c"; c.textContent = it.count; b.append(c); }
-      b.onclick = () => { closeCtx(); if (it.run) it.run(); };
+      b.tabIndex = -1;
+      b.onmouseenter = () => { if (!b.disabled) b.focus({ preventScroll: true }); };
+      b.onclick = () => { closeCtx(true); if (it.run) it.run(); };
       menu.append(b);
     }
     while (menu.lastChild && menu.lastChild.className === "ml-ctx-sep") menu.lastChild.remove();
@@ -444,6 +452,25 @@ a.ml-ctx-item { text-decoration: none; box-sizing: border-box; }
     menu.style.left = Math.max(4, Math.min(x, innerWidth - w - 4)) + "px";
     menu.style.top = Math.max(4, Math.min(y, innerHeight - h - 4)) + "px";
     ctx = menu;
+    const active = document.activeElement;
+    ctxReturn = active && active !== document.body ? active : null;
+    const enabled = () => [...menu.querySelectorAll(".ml-ctx-item")].filter(b => !b.disabled);
+    const focusAt = i => { const all = enabled(); if (all.length) all[(i + all.length) % all.length].focus({ preventScroll: true }); };
+    menu.addEventListener("keydown", e => {
+      const all = enabled(), at = all.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") focusAt(at + 1);
+      else if (e.key === "ArrowUp") focusAt(at < 0 ? -1 : at - 1);
+      else if (e.key === "Home") focusAt(0);
+      else if (e.key === "End") focusAt(-1);
+      else if (e.key === "Escape") closeCtx(true);
+      else if (e.key === "Enter" && at >= 0) all[at].click();
+      else if (e.key === "Tab") { e.preventDefault(); focusAt(at + (e.shiftKey ? -1 : 1)); }
+      else return;
+      e.preventDefault();
+      e.stopPropagation();
+    });
+    focusAt(0);
+    if (!enabled().length) { menu.tabIndex = -1; menu.focus({ preventScroll: true }); }
   };
   // A right-click on a link, a field or selected text inside a row keeps the
   // browser's own menu (open in new tab, copy, paste); the row's menu is for
@@ -458,9 +485,9 @@ a.ml-ctx-item { text-decoration: none; box-sizing: border-box; }
   };
   document.addEventListener("mousedown", e => { if (ctx && !ctx.contains(e.target)) closeCtx(); }, true);
   document.addEventListener("keydown", e => { if (e.key === "Escape") closeCtx(); });
-  window.addEventListener("blur", closeCtx);
-  window.addEventListener("resize", closeCtx);
-  document.addEventListener("scroll", closeCtx, true);
+  window.addEventListener("blur", () => closeCtx());
+  window.addEventListener("resize", () => closeCtx());
+  document.addEventListener("scroll", () => closeCtx(), true);
 })();
 
 // Experiments as mlPick items: the current campaign's first, newest first in each group.
@@ -486,8 +513,23 @@ function escHtml(s) {
     .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
+// A finite number from worker or job data, or null.  Use it before putting a
+// reported number into HTML: a string there would be markup.
+function finiteNum(v) {
+  if (v == null || v === "" || typeof v === "boolean") return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
+// A reported count with thousands separators ("—" when it isn't a number).
+function fmtCount(v) {
+  const n = finiteNum(v);
+  return n == null ? "—" : n.toLocaleString();
+}
+
 // Human-readable byte count ("" for null).
 function fmtSize(b) {
+  b = finiteNum(b);
   if (b == null) return "";
   if (b < 1024) return b + " B";
   if (b < 1048576) return (b / 1024).toFixed(1) + " KB";

@@ -210,7 +210,7 @@ function renderExports(exports) {
     const pct = e.total ? Math.round(100 * e.done / e.total) : 0;
     const many = e.scope !== "experiment";
     const runs = e.runs.map((r, ri) => [r, ri]).filter(([r]) => r.status !== "pending").map(([r, ri]) => {
-      const detail = r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">open</a>`
+      const detail = webURL(r.url) ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">open</a>`
                    : r.error ? `<span class="err">${esc(r.error)}</span>`
                    : `<span>${esc(r.status)}</span>`;
       const name = many ? `${r.experiment} / ${r.run_id}` : r.run_id;
@@ -220,7 +220,7 @@ function renderExports(exports) {
       <div class="export-top">
         <span class="badge badge-${esc(e.status)}">${esc(e.status)}</span>
         <span class="export-dest" title="${esc(e.scope_label)} → ${esc(dest)}">${esc(e.scope_label)} → <code>${esc(dest)}</code></span>
-        <span class="card-note">${e.done}/${e.total}</span>
+        <span class="card-note">${esc(e.done)}/${esc(e.total)}</span>
         ${e.status === "running" ? `<button class="btn-sm" data-cancel="${esc(e.export_id)}">Cancel</button>` : ""}
       </div>
       <div class="bar"><div class="bar-fill" style="width:${pct}%"></div></div>
@@ -255,7 +255,7 @@ exportList.addEventListener("contextmenu", ev => {
   const exp = r ? r.experiment_id : null;
   mlContextMenu(ev, [
     r ? { title: r.run_id } : null,
-    r?.url ? { label: "Open in W&B", run: () => window.open(r.url, "_blank", "noopener") } : null,
+    webURL(r?.url) ? { label: "Open in W&B", run: () => window.open(r.url, "_blank", "noopener") } : null,
     ...(r && exp ? MLViews.runItems(exp, r.run_id) : []),
     r ? { label: "Copy run ID", run: () => copyText(r.run_id, "Copied the run ID") } : null,
     r?.url ? { label: "Copy W&B link", run: () => copyText(r.url, "Copied the link") } : null,
@@ -269,25 +269,39 @@ exportList.addEventListener("contextmenu", ev => {
 });
 
 // Every recent upload is listed, whatever the scope.  Poll every 2s while
-// one is running; stop once all have finished.
+// one is running; stop once all have finished.  A failed poll tries again,
+// waiting twice as long each time up to 30s.
 let pollSeq = 0;
+let pollFailures = 0;
 async function pollExports() {
   const seq = ++pollSeq;
   if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+  const retry = () => {
+    if (seq !== pollSeq) return;
+    pollFailures++;
+    const wait = Math.min(30000, 2000 * 2 ** (pollFailures - 1));
+    pollTimer = setTimeout(() => { if (seq === pollSeq) pollExports(); }, wait);
+  };
   try {
     const r = await apiFetch("/api/exports");
     if (seq !== pollSeq) return;   // a newer poll (or a scope change) owns the list
-    if (!r.ok) return;
+    if (!r.ok) { retry(); return; }
     const exports = await r.json();
     if (seq !== pollSeq) return;
     // Keep a <details> the user toggled open or shut across re-renders.
     const open = [...exportList.querySelectorAll("details")].map(d => d.open);
     renderExports(exports);
     exportList.querySelectorAll("details").forEach((d, i) => { if (i < open.length) d.open = open[i]; });
+    pollFailures = 0;
     if (exports.some(e => e.status === "running")) {
       pollTimer = setTimeout(() => { if (seq === pollSeq) pollExports(); }, 2000);
     }
-  } catch {}
+  } catch { retry(); }
+}
+
+// A W&B link the page will open: http or https only.
+function webURL(u) {
+  return typeof u === "string" && /^https?:\/\//i.test(u);
 }
 
 // ── Init ──────────────────────────────────────────────────────────────────────

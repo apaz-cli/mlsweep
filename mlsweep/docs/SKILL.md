@@ -48,7 +48,7 @@ Do what the user asked: keep going through steps 2 to 6 if they said to, otherwi
 
 To hear about each run as it finishes, use `mlsweep wait <id> --until any-done --since <cursor> --json` in a loop, passing the previous result's `cursor` each time. It exits 0 with `outcome: run_finished` and the finished runs, or with the sweep's final outcome once it settles. Leave out `<id>` to hear about every run in the campaign, including experiments submitted later. Each run in the result then names its `experiment_id`.
 
-Every `--json` command prints exactly one JSON value on stdout, and everything else on stderr. A failure is `{"error": ..., "exit_code": N}` with that exit code.
+Every `--json` command prints exactly one JSON value on stdout, and everything else on stderr. A failure is `{"error": ..., "exit_code": N}` with that exit code. A command whose result is itself a failure, like `wait` on a failed run, prints that result and no error object. `code diff`, `code --uncommitted` and printing a whole file with `code <id> PATH` have no JSON form, so they refuse `--json` (exit 2).
 
 ## Sweep files
 
@@ -97,6 +97,7 @@ These declare `OPTIMIZE = {"method": "bayes", "metric": ..., "goal": ..., "budge
 mlsweep run sweeps/my_sweep.py --validate       # list all combos, no submission
 mlsweep run sweeps/my_sweep.py                  # submit (--note TEXT, --max-concurrent N, --experiment NAME)
 mlsweep run sweeps/my_sweep.py --stream         # submit + live status, stays attached
+mlsweep run sweeps/my_sweep.py -- --steps 100   # only args after -- reach every run; an unknown flag before it is an error
 mlsweep run sweeps/timing.py --on localhost=0 --exclusive --priority 10   # only that GPU, alone (WORKERS, GPU_TYPE, EXCLUSIVE)
 
 # monitor

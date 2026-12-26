@@ -9,11 +9,13 @@ tells open pages when anything changed.
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import time
 from typing import Any
 
 import aiohttp
+import yarl
 from aiohttp import web
 
 from mlsweep._manager_http import (
@@ -54,6 +56,29 @@ def _io(request: web.Request, fn: Any, *args: Any) -> asyncio.Future[Any]:
     return state.run_io(fn, *args)
 
 
+_MAX_REDIRECTS = 5
+
+
+async def _public_web_address(url: str) -> bool:
+    """True if *url* is http(s) and its host is only ever a public internet address.
+
+    A theme's own address can be anything its author chose, but a site it names
+    must not redirect the manager to loopback or the private network.
+    """
+    parts = yarl.URL(url)
+    if parts.scheme not in ("http", "https") or not parts.host:
+        return False
+    try:
+        infos = await asyncio.get_running_loop().getaddrinfo(parts.host, parts.port or 443)
+    except OSError:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0].split("%", 1)[0])
+        if not ip.is_global or ip.is_multicast:
+            return False
+    return bool(infos)
+
+
 class _WebImages:
     """Downloads the web images themes name, each once at a time.
 
@@ -86,14 +111,24 @@ class _WebImages:
         headers = {"User-Agent": "Mozilla/5.0 (compatible; mlsweep)", "Accept": "image/*"}
         data = bytearray()
         try:
-            async with (aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), headers=headers) as session,
-                        session.get(address) as resp):
-                if resp.status != 200:
-                    raise ThemeError(f"{address}: the site answered HTTP {resp.status}")
-                async for chunk in resp.content.iter_chunked(1 << 16):
-                    data += chunk
-                    if len(data) > MAX_IMAGE_BYTES:
-                        raise ThemeError(f"{address}: the image is over {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30), headers=headers) as session:
+                url = address
+                for _ in range(_MAX_REDIRECTS + 1):
+                    async with session.get(url, allow_redirects=False) as resp:
+                        if resp.status in (301, 302, 303, 307, 308) and "Location" in resp.headers:
+                            url = str(resp.url.join(yarl.URL(resp.headers["Location"])))
+                            if not await _public_web_address(url):
+                                raise ThemeError(f"{address}: the site redirected to a private address")
+                            continue
+                        if resp.status != 200:
+                            raise ThemeError(f"{address}: the site answered HTTP {resp.status}")
+                        async for chunk in resp.content.iter_chunked(1 << 16):
+                            data += chunk
+                            if len(data) > MAX_IMAGE_BYTES:
+                                raise ThemeError(f"{address}: the image is over {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
+                        break
+                else:
+                    raise ThemeError(f"{address}: the site redirected more than {_MAX_REDIRECTS} times")
         except ThemeError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as e:
@@ -121,10 +156,27 @@ async def _usable(request: web.Request, address: str) -> web.FileResponse:
     return web.FileResponse(path, headers={"Content-Type": IMAGE_TYPES[ext]})
 
 
-async def _image_problems(request: web.Request, css: str) -> list[str]:
-    """Why each image *css* names cannot be shown; [] if all can."""
+UNSAVED_IMAGE = "cannot use this image until a saved theme names it; save the theme to see why"
+
+
+def _saved_addresses(store: ThemeStore) -> set[str]:
+    """Every image address a theme on the manager names."""
+    return {a for t in store.list() for a in store.addresses(str(t["name"]))}
+
+
+async def _image_problems(request: web.Request, css: str, *, saved_only: bool = False) -> list[str]:
+    """Why each image *css* names cannot be shown; [] if all can.
+
+    With *saved_only*, an address no saved theme names is neither fetched nor
+    opened, and gets one message whatever is there, so checking a theme cannot
+    probe the manager's network or disk.
+    """
     out = []
+    saved = await _io(request, _saved_addresses, _themes(request)) if saved_only else set()
     for address in image_addresses(css):
+        if saved_only and address not in saved:
+            out.append(f"{address[:200]}: {UNSAVED_IMAGE}")
+            continue
         try:
             await _usable(request, address)
         except ThemeError as e:
@@ -201,9 +253,12 @@ async def handle_check_theme(request: web.Request) -> web.Response:
             return _error_response(f"no theme named {body['name']!r}", status=404)
     if not isinstance(css, str):
         return _error_response('send {"css": "..."} or {"name": "..."}')
-    results = await _io(request, check, css)
-    bad = problems(css)
-    images = [] if bad else await _image_problems(request, css)
+    bad = await _io(request, problems, css)
+    try:
+        results = await _io(request, check, css)
+    except ThemeError:
+        results = []   # its var()s expand too far, which problems() reports
+    images = [] if bad else await _image_problems(request, css, saved_only=True)
     return _json_response({"problems": bad, "image_problems": images, "contrast": [c.as_dict() for c in results]})
 
 

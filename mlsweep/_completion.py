@@ -32,14 +32,17 @@ _EXPERIMENT_FIRST = frozenset({
     "optimize", "controls", "stop", "pause", "unpause", "code", "logs",
 })
 
+# Each command's own subcommands (aliases left out). tests/test_review_fixes_cli.py
+# checks this against every command's --help, so it can't drift.
 _SUBCOMMANDS = {
     "context": ("list", "show", "add", "use", "rm"),
     "completion": ("bash", "zsh", "fish"),
-    "workers": ("ls", "add", "rm", "forget", "set", "update"),
+    "workers": ("ls", "add", "rm", "forget", "set", "update", "auto-update"),
     "campaign": ("ls", "move"),
-    "export": ("tensorboard", "wandb"),
-    "notes": ("clone", "lint"),
-    "capture": ("this", "on", "off", "status", "ls", "show", "search", "export", "import"),
+    "export": ("tensorboard", "wandb", "cancel"),
+    "notes": ("clone", "status", "lint", "links", "mentions", "search", "mv", "history", "show", "diff",
+              "restore"),
+    "capture": ("this", "on", "off", "watch", "status", "ls", "import", "show", "search", "export"),
     "theme": ("ls", "guide", "show", "save", "image", "check", "set", "rm"),
 }
 

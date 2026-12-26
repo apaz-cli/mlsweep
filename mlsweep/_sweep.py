@@ -473,8 +473,8 @@ def _sample_distribution(dist: str, lo: float, hi: float, n: int) -> list[Any]:
         return [math.exp(random.uniform(log_lo, log_hi)) for _ in range(n)]
     elif dist == "uniform":
         return [random.uniform(lo, hi) for _ in range(n)]
-    else:  # int_uniform
-        return [random.randint(int(lo), int(hi)) for _ in range(n)]
+    else:  # int_uniform: without replacement, so no two runs share a value (and a name)
+        return random.sample(range(math.ceil(lo), math.floor(hi) + 1), n)
 
 
 def validate_options(
@@ -552,6 +552,14 @@ def validate_options(
                     raise ValueError(
                         f"Dimension {key!r}: 'samples' (int > 0) required in grid mode"
                     )
+                if dist == "int_uniform":
+                    n_ints = math.floor(float(opt["max"])) - math.ceil(float(opt["min"])) + 1
+                    if n_samples > n_ints:
+                        raise ValueError(
+                            f"Dimension {key!r}: samples={n_samples} but int_uniform "
+                            f"[{opt['min']}, {opt['max']}] has only {n_ints} distinct values. "
+                            f"Lower 'samples' or list the values instead."
+                        )
                 flags_spec = opt.get("flags")
                 if flags_spec is not None and not isinstance(flags_spec, str):
                     raise ValueError(
@@ -669,6 +677,33 @@ def validate_options(
                     f"Subdim key {sub!r} appears under both {owner[sub]!r} and {key!r}; "
                     f"dims selected together need distinct subdim keys"
                 )
+    if _ancestor_keys:
+        return
+    # Skip rules and combos name a dim by its key alone, so branches that repeat
+    # a key share one rule. That is only sound when every copy has the same one.
+    seen: dict[str, tuple[str, Any, bool, list[Any]]] = {}
+    for path, opt in _dims_with_paths(options):
+        key = path.rsplit(".", 1)[-1]
+        rule = (opt.get("monotonic"), bool(opt.get("singular")), list(opt.get("_values", [])))
+        if key not in seen:
+            seen[key] = (path, *rule)
+            continue
+        first, *first_rule = seen[key]
+        if (rule[0] or rule[1] or first_rule[0] or first_rule[1]) and list(rule) != first_rule:
+            raise ValueError(
+                f"Dimension .{key} appears at {first} and {path} with different values or "
+                f"monotonic/singular settings. Skip rules go by dim name, so they would mix. "
+                f"Give one of them another key, or the same values and settings."
+            )
+
+
+def _dims_with_paths(options: dict[str, Any], prefix: str = "") -> Generator[tuple[str, dict[str, Any]], None, None]:
+    """Every dim spec in a validated tree, with its path (e.g. ``.opt.adam.lr``)."""
+    for key, opt in options.items():
+        path = prefix + key
+        yield path, opt
+        for branch, children in opt.get("_sub_opts_map", {}).items():
+            yield from _dims_with_paths(children, f"{path}.{branch}")
 
 
 def _subdim_keys_under(spec: dict[str, Any]) -> set[str]:
@@ -713,26 +748,31 @@ def _flatten_tokens(tokens: list[Any]) -> list[str]:
     return parts
 
 
-def _build_level_tokens(all_keys: list[str], vals: Any, options: dict[str, Any], contributing_keys: Any = (), child_tokens: Any = ()) -> list[Any]:
-    """Build name tokens for one level of the expansion tree.
+def _build_level_tokens(all_keys: list[str], vals: Any, options: dict[str, Any], child_tokens: Any = (), child_owner: dict[str, str] | None = None) -> list[tuple[str, list[Any]]]:
+    """Build name tokens for one level of the expansion tree, grouped by dim key.
 
-    contributing_keys: keys whose selected branch has child sub-dims (child_tokens
-                       are attributed to them, dotted onto this level's name part).
-    child_tokens:      name tokens from the recursive child expansion.
+    child_tokens: ``(child_key, tokens)`` pairs from the recursive child expansion.
+    child_owner:  child dim key -> the key at this level whose selected branch
+                  introduced it.  Each child's tokens are dotted onto that
+                  parent's name part only.
+
+    Returns ``(key, tokens)`` pairs, one per key at this level.
     """
-    tokens: list[Any] = []
+    owner = child_owner or {}
+    out: list[tuple[str, list[Any]]] = []
     for key, val in zip(all_keys, vals):
         nm = options[key].get("name", key[1:])
         part = _make_part(nm, val)
-        if key in contributing_keys:
+        mine = [tok for ck, toks in child_tokens if owner.get(ck) == key for tok in toks]
+        if mine:
             if part is not None:
-                tokens.append([part] + _flatten_tokens(child_tokens))
+                out.append((key, [[part] + _flatten_tokens(mine)]))
             else:
                 # No name for this dim: pass child tokens through flat
-                tokens.extend(child_tokens)
-        elif part is not None:
-            tokens.append(part)
-    return tokens
+                out.append((key, mine))
+        else:
+            out.append((key, [part] if part is not None else []))
+    return out
 
 
 def _expand_tree(options: dict[str, Any], combo_so_far: dict[str, Any], effective_so_far: dict[str, Any]) -> Generator[tuple[dict[str, Any], dict[str, Any], list[Any]], None, None]:
@@ -749,6 +789,12 @@ def _expand_tree(options: dict[str, Any], combo_so_far: dict[str, Any], effectiv
     Singular (diag) dims vary slowest in diagonal order.
     Subdims expand their selected branch's child dims as additional dims.
     """
+    for combo, effective, keyed in _expand_keyed(options, combo_so_far, effective_so_far):
+        yield combo, effective, [tok for _, toks in keyed for tok in toks]
+
+
+def _expand_keyed(options: dict[str, Any], combo_so_far: dict[str, Any], effective_so_far: dict[str, Any]) -> Generator[tuple[dict[str, Any], dict[str, Any], list[tuple[str, list[Any]]]], None, None]:
+    """``_expand_tree`` with each level's name tokens kept apart by dim key."""
     lex_keys = [k for k in options if not options[k].get("singular")]
     diag_keys = [k for k in options if options[k].get("singular")]
     all_keys = lex_keys + diag_keys
@@ -779,20 +825,18 @@ def _expand_tree(options: dict[str, Any], combo_so_far: dict[str, Any], effectiv
 
             # Collect sub-options from dims whose selected value has branch sub-dims
             sub_opts = {}
-            contributing_keys = set()
+            child_owner: dict[str, str] = {}
             for key, val in zip(all_keys, vals):
-                opt = options[key]
-                children = opt["_sub_opts_map"].get(val, {})
-                if children:
-                    sub_opts.update(children)
-                    contributing_keys.add(key)
+                children = options[key]["_sub_opts_map"].get(val, {})
+                sub_opts.update(children)
+                child_owner.update({ck: key for ck in children})
 
             if sub_opts:
-                for child_combo, child_effective, child_tokens in _expand_tree(
+                for child_combo, child_effective, child_tokens in _expand_keyed(
                     sub_opts, combo, effective
                 ):
                     yield child_combo, child_effective, _build_level_tokens(
-                        all_keys, vals, options, contributing_keys, child_tokens)
+                        all_keys, vals, options, child_tokens, child_owner)
             else:
                 yield combo, effective, _build_level_tokens(all_keys, vals, options)
 

@@ -76,8 +76,34 @@ wrapCb.addEventListener("change", () => {
 const collapseCb = document.getElementById("collapse-json");
 collapseCb.checked = !!MLPrefs.get("log_collapse_json", true);
 let logRaw  = "";     // everything shown so far, to redraw when the toggle changes
+let logEnd  = 0;      // the log's length up to the end of what is shown (logRaw may be its tail)
 let pending = "";     // the last line, until its newline arrives
 let tailEl  = null;
+let showAll = false;  // the user asked for the whole of a long log
+
+// A long log shows its last LOG_SHOW_CHARS characters, so drawing it doesn't
+// freeze the tab.  Live output trims back to that once it is twice as much.
+const LOG_SHOW_CHARS = 1_000_000;
+
+// The end of *text* that fits in the cap, from a line start.
+function logTail(text) {
+  if (showAll || text.length <= LOG_SHOW_CHARS) return text;
+  const cut = text.length - LOG_SHOW_CHARS;
+  const nl = text.indexOf("\n", cut);
+  return nl < 0 ? text.slice(cut) : text.slice(nl + 1);
+}
+
+function truncNotice(shown, total) {
+  const note = document.createElement("div");
+  note.className = "log-trunc";
+  note.append(`Showing the last ${fmtSize(shown)} of ${fmtSize(total)}. `);
+  const btn = document.createElement("button");
+  btn.textContent = "Show all";
+  btn.title = "Draw the whole log. A very long one can make the page slow.";
+  btn.addEventListener("click", () => { showAll = true; redrawLog(); });
+  note.append(btn);
+  return note;
+}
 
 function jsonOf(line) {
   const t = line.trim();
@@ -131,24 +157,40 @@ function renderChunk(text) {
 function appendLog(text) {
   if (!text) return;
   logRaw += text;
+  logEnd += text.length;
+  if (!showAll && logRaw.length > 2 * LOG_SHOW_CHARS) { redrawLog(); return; }
   renderChunk(text);
   if (autoScrollCb.checked) logOutput.scrollTop = logOutput.scrollHeight;
+}
+
+// Show *text*, the log from its start up to *end* characters (all of it when
+// they are equal), capped to its tail.
+function drawLog(text, end = text.length) {
+  resetLog();
+  const tail = logTail(text);
+  logEnd = end - tail.length;   // appendLog brings it to *end*
+  if (end > tail.length) logOutput.append(truncNotice(tail.length, end));
+  appendLog(tail);
+}
+
+function redrawLog() {
+  const atBottom = autoScrollCb.checked;
+  drawLog(logRaw, logEnd);
+  if (atBottom) logOutput.scrollTop = logOutput.scrollHeight;
 }
 
 function resetLog() {
   logOutput.innerHTML = "";
   ansiUp  = newAnsiUp();
   logRaw  = "";
+  logEnd  = 0;
   pending = "";
   tailEl  = null;
 }
 
 collapseCb.addEventListener("change", () => {
   MLPrefs.set("log_collapse_json", collapseCb.checked);
-  const text = logRaw, atBottom = autoScrollCb.checked;
-  resetLog();
-  appendLog(text);
-  if (atBottom) logOutput.scrollTop = logOutput.scrollHeight;
+  redrawLog();
 });
 
 // ── Job selection ─────────────────────────────────────────────────────────────
@@ -179,6 +221,7 @@ async function selectJob(job) {
   });
 
   // Reset output.
+  showAll = false;
   resetLog();
   autoScrollCb.checked = true;
   MLStepTimer.tick();
@@ -227,11 +270,10 @@ async function loadLogHistory(job) {
   pendingLogEvents = [];
   const scroll = logOutput.scrollTop;
   // A failed reload keeps what is already shown, and adds what streamed in
-  // meanwhile on top of it.
-  if (text != null || !logRaw) {
-    resetLog();
-    appendLog(text || "");
-  }
+  // meanwhile on top of it.  A reload (the socket reconnected) whose text
+  // carries on from what is shown only appends the rest.
+  if (text != null && continuesShown(text)) appendLog(text.slice(logEnd));
+  else if (text != null || !logRaw) drawLog(text || "");
   logOutput.dataset.run = runId;  // loaded: with no text, the page says nothing is logged yet
   for (const evt of buffered) {
     if (evt.run_id !== currentRunId) continue;
@@ -239,6 +281,13 @@ async function loadLogHistory(job) {
     if (evt.data) appendLog(evt.data);
   }
   if (!autoScrollCb.checked) logOutput.scrollTop = scroll;
+}
+
+// Whether *text*, the whole log, starts with what is already drawn.
+function continuesShown(text) {
+  if (!logRaw || text.length < logEnd) return false;
+  const k = Math.min(logRaw.length, 4096);
+  return text.slice(logEnd - k, logEnd) === logRaw.slice(logRaw.length - k);
 }
 
 function setBadge(status) {

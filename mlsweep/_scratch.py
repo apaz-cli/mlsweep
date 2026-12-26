@@ -14,6 +14,7 @@ something in it could not be deleted.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import os
@@ -25,6 +26,9 @@ from collections.abc import Callable, Iterator
 TRASH = ".trash"
 # A directory holding one of these is a run's.  The worker creates both when a run starts.
 _RUN_MARKERS = ("training.log", "metrics.jsonl")
+# What the worker puts in a run's own directory.  Any other directory there is
+# the parent of a nested run's (run ids ``a`` and ``a/b``), and is not the run's.
+RUN_ENTRIES = frozenset((*_RUN_MARKERS, "artifacts", "workspace", "venv", "artifact.tar.gz"))
 
 RunKey = tuple[str, str]
 
@@ -49,6 +53,47 @@ def discard(root: str, path: str) -> str | None:
     except OSError:
         remove_tree(path)
         return None
+
+
+def discard_run(root: str, path: str) -> str | None:
+    """Move the run directory *path* into the trash, leaving any nested run's in place.
+
+    A run id with ``/`` nests: run ``a/b`` lives inside run ``a``'s directory.
+    Discarding ``a`` must not take ``a/b`` with it, which may still be running
+    or waiting for its outputs to be pushed.  So when *path* holds directories
+    that are not a run's own (see ``RUN_ENTRIES``), only the run's own entries
+    go to the trash, in a directory of their own, and *path* stays.  Otherwise
+    the whole directory goes at once, as ``discard`` does it.
+    """
+    try:
+        entries = list(os.scandir(path))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return discard(root, path)
+    if not any(e.name not in RUN_ENTRIES and e.is_dir(follow_symlinks=False) for e in entries):
+        return discard(root, path)
+    dest = os.path.join(root, TRASH, uuid.uuid4().hex)
+    try:
+        os.makedirs(dest)
+    except OSError:
+        dest = ""
+    for e in entries:
+        if e.name not in RUN_ENTRIES:
+            continue
+        try:
+            if not dest:
+                raise OSError
+            os.rename(e.path, os.path.join(dest, e.name))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            if e.is_dir(follow_symlinks=False):
+                remove_tree(e.path)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(e.path)
+    return dest or None
 
 
 def remove_tree(path: str) -> bool:
@@ -133,17 +178,23 @@ def sweep_runs(
     for key, path in list(run_dirs(scratch)):
         if now - newest_mtime(path, 1) < max_age:
             continue
-        if claim(key, functools.partial(discard, scratch, path)):
+        if claim(key, functools.partial(discard_run, scratch, path)):
             removed.append(key)
     return removed
 
 
-def remove_empty_dirs(scratch: str, keep: Callable[[str], bool]) -> None:
+def remove_empty_dirs(
+    scratch: str, keep: Callable[[str], bool],
+    guard: Callable[[], contextlib.AbstractContextManager[object]] = contextlib.nullcontext,
+) -> None:
     """Remove empty directories under each experiment directory, and the experiment
     directories left empty, except for the experiments *keep* names.
 
-    Call it with *keep* answering under the lock that runs start under, since a
-    starting run creates its directories without that lock.
+    A starting run creates its directories without the worker's lock, after
+    it is registered under it.  So *keep* is asked, and the directories are
+    removed, inside one hold of *guard* (that lock) per experiment.  The walk
+    that finds the candidates happens before, outside it; ``rmdir`` only
+    removes a directory that is still empty.
     """
     try:
         experiments = [e.name for e in os.scandir(scratch)
@@ -151,13 +202,22 @@ def remove_empty_dirs(scratch: str, keep: Callable[[str], bool]) -> None:
     except OSError:
         return
     for experiment in experiments:
-        if keep(experiment):
+        empty: list[str] = []  # deepest first: removing them in order empties their parents
+        empty_set: set[str] = set()
+        for dirpath, dirnames, filenames in os.walk(os.path.join(scratch, experiment), topdown=False):
+            if not filenames and all(os.path.join(dirpath, d) in empty_set for d in dirnames):
+                empty.append(dirpath)
+                empty_set.add(dirpath)
+        if not empty:
             continue
-        for dirpath, _, _ in os.walk(os.path.join(scratch, experiment), topdown=False):
-            try:
-                os.rmdir(dirpath)  # only succeeds while empty
-            except OSError:
-                pass
+        with guard():
+            if keep(experiment):
+                continue
+            for dirpath in empty:
+                try:
+                    os.rmdir(dirpath)  # only succeeds while empty
+                except OSError:
+                    pass
 
 
 def unclaimed_worker_dirs(base: str, max_age: float, *, now: float) -> list[str]:

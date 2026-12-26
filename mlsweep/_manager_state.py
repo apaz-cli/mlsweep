@@ -306,6 +306,13 @@ class ManagerState:
         # (experiment_id, job_key, attempt, metric, goal).  See _manager_optimizer.
         self.run_values: dict[tuple[str, int, int, str, str], float | None] = {}
         self.pruned_points: dict[tuple[str, int, int, str, str], tuple[int, float | None]] = {}
+        # Bumped by ``forget_runs``, so a cache fill read before it is dropped.
+        self.runs_generation: int = 0
+        # Background work of the optimizer, which runs without the lock: the
+        # first import of optuna, and reads of metric values by experiment id.
+        self.bayes_import: asyncio.Future[Any] | None = None
+        self.optimizer_reads: dict[str, asyncio.Future[None]] = {}
+        self.optimizer_read_errors: dict[str, Exception] = {}
         # Run controls of running and paused experiments, by experiment id, reloaded by
         # each scheduler pass, and the pruning state of those that prune.  See _manager_controls.
         self.controls: dict[str, dict[str, Any]] = {}
@@ -318,6 +325,24 @@ class ManagerState:
             weakref.WeakValueDictionary())
         self.schedule_event: asyncio.Event = asyncio.Event()
         self.shutdown_event: asyncio.Event = asyncio.Event()
+
+    def forget_runs(self, experiment_ids: set[str]) -> None:
+        """Runs of *experiment_ids* were deleted or moved: drop what was built from them.
+
+        Their pruning trackers start over, empty and unloaded, so the next
+        scheduler pass refills them from the stored metrics.  A purged run then
+        leaves the rung population and a new run reusing its ID starts clean.
+        Metrics arriving until then are buffered as usual.  Cached metric values
+        go too, since SQLite may hand a deleted job_key to a new job.
+        """
+        self.runs_generation += 1
+        for eid in experiment_ids:
+            old = self.prune.get(eid)
+            if old is not None:
+                self.prune[eid] = type(old)(old.spec)
+        for cache in (self.run_values, self.pruned_points):
+            for key in [k for k in cache if k[0] in experiment_ids]:
+                del cache[key]
 
     def request_schedule(self) -> None:
         """Ask the scheduler task for a pass.  Safe to call from anywhere, any time."""
