@@ -59,7 +59,8 @@ def test_finds_the_commands() -> None:
 @pytest.mark.parametrize("command", _checkable())
 def test_command_and_flags_exist(command: str) -> None:
     text = _help(_subcommand(command))
-    for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", command):
+    ours = re.split(r"(?<!\S)--(?!\S)", command)[0]  # flags after a bare -- belong to the script
+    for flag in re.findall(r"(?<![\w-])--[a-z][a-z-]*", ours):
         assert re.search(rf"(?<![\w-]){flag}(?![\w-])", text), f"{flag} not in help for: {command}"
 
 
